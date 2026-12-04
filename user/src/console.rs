@@ -20,7 +20,7 @@ pub fn write(bytes: &[u8]) {
 pub fn read(buf: &mut [u8]) -> usize {
     let mut m = Message::new(CON_READ);
     m.args[0] = buf.len() as u64;
-    if is_err(call(TID_CONSOLE, &mut m)) {
+    if is_err(call(TID_CONSOLE, &mut m)) || is_err(m.label) {
         return 0;
     }
     let b = m.bytes();

@@ -354,9 +354,10 @@ pub fn deliver_irq(irq: u8) {
     let kk = k();
     let Some(tid) = kk.irq_owner[irq as usize] else { return };
     let t = &mut kk.tasks[tid];
-    if t.state == State::Receiving && t.target == abi::ANY {
+    let sender = abi::IRQ_SENDER_BASE + irq as u64;
+    if t.state == State::Receiving && (t.target == abi::ANY || t.target == sender) {
         t.msg = Message::new(irq as u64);
-        t.msg.sender = abi::IRQ_SENDER_BASE + irq as u64;
+        t.msg.sender = sender;
         t.status = 0;
         t.state = State::Ready;
         if kk.current == 0 {

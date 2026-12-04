@@ -56,6 +56,19 @@ extern "C" fn trap_handler(f: &mut TrapFrame) {
 
 fn exception(f: &mut TrapFrame) {
     let name = EXCEPTIONS[f.vector as usize];
+    match f.vector {
+        // NMI: a hardware/watchdog event, not caused by the interrupted code.
+        // Log it and resume whoever was running.
+        2 => {
+            kprintln!("kiln: NMI at rip={:#x} (ignored)", f.rip);
+            return;
+        }
+        // Double fault is an abort (running on the IST stack, state is not
+        // resumable); machine check is a hardware error. Neither is the
+        // interrupted task's fault, so don't blame it: stop the machine.
+        8 | 18 => panic!("{name} at rip={:#x} cs={:#x} err={:#x}", f.rip, f.cs, f.error),
+        _ => {}
+    }
     let detail = if f.vector == 14 {
         let cr2 = arch::read_cr2();
         let why = match (f.error & 1 != 0, f.error & 2 != 0) {

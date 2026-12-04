@@ -117,10 +117,23 @@ fn recv(from: u64, uptr: u64) -> u64 {
         return E_FAULT;
     }
 
-    // 1. Pending interrupts.
+    // Waiting for one specific interrupt: it must be a line we own.
+    if from != ANY && from >= IRQ_SENDER_BASE {
+        let irq = from - IRQ_SENDER_BASE;
+        if irq >= 16 || k.irq_owner[irq as usize] != Some(cur) {
+            return E_INVAL;
+        }
+    }
+
+    // 1. Pending interrupts (only the requested one, unless from == ANY).
     let me = &mut k.tasks[cur];
-    if me.irq_pending != 0 && (from == ANY || from >= IRQ_SENDER_BASE) {
-        let irq = me.irq_pending.trailing_zeros() as u64;
+    let wanted: u16 = match from {
+        ANY => 0xFFFF,
+        f if f >= IRQ_SENDER_BASE => 1 << (f - IRQ_SENDER_BASE),
+        _ => 0,
+    };
+    if me.irq_pending & wanted != 0 {
+        let irq = (me.irq_pending & wanted).trailing_zeros() as u64;
         me.irq_pending &= !(1 << irq);
         let mut m = Message::new(irq);
         m.sender = IRQ_SENDER_BASE + irq;

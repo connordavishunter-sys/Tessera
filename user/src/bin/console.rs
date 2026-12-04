@@ -334,16 +334,44 @@ impl Input {
             self.head = next;
         }
     }
-    fn pop(&mut self) -> Option<u8> {
-        if self.head == self.tail {
-            return None;
+    /// Copy up to `max` buffered bytes into `m` without consuming them.
+    fn peek_into(&self, m: &mut Message, max: usize) {
+        let mut i = self.tail;
+        while i != self.head && (m.len as usize) < max {
+            m.data[m.len as usize] = self.buf[i];
+            m.len += 1;
+            i = (i + 1) % self.buf.len();
         }
-        let c = self.buf[self.tail];
-        self.tail = (self.tail + 1) % self.buf.len();
-        Some(c)
+    }
+    fn consume(&mut self, n: usize) {
+        self.tail = (self.tail + n) % self.buf.len();
     }
     fn is_empty(&self) -> bool {
         self.head == self.tail
+    }
+}
+
+/// Clients blocked in CON_READ, served first come, first served.
+struct Readers {
+    q: [(u64, usize); 8],
+    len: usize,
+}
+
+impl Readers {
+    fn push(&mut self, tid: u64, max: usize) -> bool {
+        if self.len == self.q.len() {
+            return false;
+        }
+        self.q[self.len] = (tid, max);
+        self.len += 1;
+        true
+    }
+    fn front(&self) -> Option<(u64, usize)> {
+        (self.len > 0).then(|| self.q[0])
+    }
+    fn pop_front(&mut self) {
+        self.q.copy_within(1..self.len, 0);
+        self.len -= 1;
     }
 }
 
@@ -361,8 +389,7 @@ fn main() {
 
     let mut input = Input { buf: [0; 256], head: 0, tail: 0 };
     let mut kbd = Kbd { shift: false, ctrl: false, extended: false };
-    // A client blocked in CON_READ: (task id, max bytes).
-    let mut reader: Option<(u64, usize)> = None;
+    let mut readers = Readers { q: [(0, 0); 8], len: 0 };
     let mut m = Message::new(0);
 
     loop {
@@ -403,7 +430,12 @@ fn main() {
                 }
                 CON_READ => {
                     // Deferred reply: the client stays blocked until input arrives.
-                    reader = Some((sender, (m.args[0] as usize).clamp(1, MSG_DATA)));
+                    let max = (m.args[0] as usize).clamp(1, MSG_DATA);
+                    if !readers.push(sender, max) {
+                        m.label = E_INVAL; // too many waiting readers
+                        m.len = 0;
+                        reply(sender, &m);
+                    }
                 }
                 CON_CLEAR => {
                     serial_write(b"\x1b[2J\x1b[H");
@@ -430,21 +462,19 @@ fn main() {
             }
         }
 
-        if let Some((tid, max)) = reader {
-            if !input.is_empty() {
-                let mut r = Message::new(CON_READ);
-                while (r.len as usize) < max {
-                    match input.pop() {
-                        Some(c) => {
-                            r.data[r.len as usize] = c;
-                            r.len += 1;
-                        }
-                        None => break,
-                    }
-                }
-                reply(tid, &r); // fails harmlessly if the reader died
-                reader = None;
+        // Hand buffered input to waiting readers, oldest first. Input is only
+        // consumed once a reply is delivered, so a reader that is no longer
+        // waiting (it died) doesn't swallow keystrokes.
+        while let Some((tid, max)) = readers.front() {
+            if input.is_empty() {
+                break;
             }
+            let mut r = Message::new(CON_READ);
+            input.peek_into(&mut r, max);
+            if reply(tid, &r) == 0 {
+                input.consume(r.len as usize);
+            }
+            readers.pop_front();
         }
     }
 }
