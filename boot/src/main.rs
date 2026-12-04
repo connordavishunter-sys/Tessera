@@ -252,7 +252,7 @@ fn map4k(pml4: u64, va: u64, pa: u64) {
 #[unsafe(export_name = "efi_main")]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     unsafe { ST = st };
-    println!("\nmk-boot: UEFI loader starting");
+    println!("\nkiln-boot: UEFI loader starting");
     unsafe { (bs().set_watchdog_timer)(0, 0, 0, null()) };
 
     // --- Framebuffer --------------------------------------------------------
@@ -278,7 +278,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
             format,
         }
     };
-    println!("mk-boot: framebuffer {}x{} at {:#x}", fb.width, fb.height, fb.phys);
+    println!("kiln-boot: framebuffer {}x{} at {:#x}", fb.width, fb.height, fb.phys);
     if fb.phys + fb.size > PHYS_MAP_SIZE {
         panic!("framebuffer above 4 GiB is not supported");
     }
@@ -316,7 +316,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         }
     }
     println!(
-        "mk-boot: kernel {:#x}..{:#x} loaded at phys {:#x}, entry {:#x}",
+        "kiln-boot: kernel {:#x}..{:#x} loaded at phys {:#x}, entry {:#x}",
         lo, hi, kphys, entry
     );
 
@@ -358,7 +358,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     let buf_size = map_size + 16 * desc_size.max(48);
     let buf = alloc_pages(buf_size.div_ceil(PAGE as usize)) as *mut u8;
 
-    println!("mk-boot: exiting boot services, jumping to kernel");
+    println!("kiln-boot: exiting boot services, jumping to kernel");
     let mut tries = 0;
     loop {
         let mut size = buf_size;

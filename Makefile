@@ -1,4 +1,4 @@
-# mk - build the UEFI loader, kernel and user programs, and run them in QEMU.
+# kiln - build the UEFI loader, kernel and user programs, and run them in QEMU.
 #
 #   make            build build/esp/EFI/BOOT/BOOTX64.EFI
 #   make run        QEMU window (framebuffer) + serial console in this terminal
@@ -20,7 +20,7 @@ OVMF_CODE ?= $(word 1,$(subst :, ,$(OVMF_PAIR)))
 OVMF_VARS ?= $(word 2,$(subst :, ,$(OVMF_PAIR)))
 
 USER_DIR   := user/target/x86_64-unknown-none/release
-KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kernel
+KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp
 EFI        := $(ESP)/EFI/BOOT/BOOTX64.EFI

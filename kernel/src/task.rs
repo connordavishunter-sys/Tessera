@@ -12,7 +12,7 @@ const KSTACK_SIZE: usize = 16 * 1024;
 
 static CONSOLE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/console"));
 static PING_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/ping"));
-static SHELL_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/shell"));
+static GLAZE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/glaze"));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -249,7 +249,7 @@ fn load_user(tid: usize) -> bool {
     let Some(pml4) = mm::new_address_space() else { return false };
     t.pml4 = pml4;
     let Some(entry) = load_elf(pml4, t.image, &mut t.user_pages) else {
-        kprintln!("mk: bad ELF image for '{}'", name(tid));
+        kprintln!("kiln: bad ELF image for '{}'", name(tid));
         return false;
     };
     for i in 1..=mm::USER_STACK_PAGES {
@@ -281,7 +281,7 @@ fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bo
     if !load_user(tid) {
         panic!("failed to start task '{}'", name);
     }
-    kprintln!("mk: started task {} '{}' ({} pages)", tid, name, t.user_pages);
+    kprintln!("kiln: started task {} '{}' ({} pages)", tid, name, t.user_pages);
 }
 
 pub fn init(fb: Framebuffer) {
@@ -289,7 +289,7 @@ pub fn init(fb: Framebuffer) {
     spawn_idle();
     spawn(abi::TID_CONSOLE as usize, "console", CONSOLE_ELF, true, true);
     spawn(abi::TID_PING as usize, "ping", PING_ELF, false, true);
-    spawn(abi::TID_SHELL as usize, "shell", SHELL_ELF, false, true);
+    spawn(abi::TID_GLAZE as usize, "glaze", GLAZE_ELF, false, true);
 }
 
 /// Enter the first task (idle); the timer takes it from there.
@@ -298,7 +298,7 @@ pub fn start() -> ! {
     kk.current = 0;
     kk.tasks[0].state = State::Running;
     arch::set_kernel_stack(kstack_top(0));
-    kprintln!("mk: starting scheduler");
+    kprintln!("kiln: starting scheduler");
     let mut boot_rsp = 0u64;
     unsafe { switch_context(&mut boot_rsp, kk.tasks[0].ksp) };
     unreachable!()
@@ -411,10 +411,10 @@ fn reap() {
         if kk.tasks[tid].restart {
             kk.tasks[tid].restarts += 1;
             if load_user(tid) {
-                kprintln!("mk: restarted task {} '{}'", tid, name(tid));
+                kprintln!("kiln: restarted task {} '{}'", tid, name(tid));
                 continue;
             }
-            kprintln!("mk: could not restart task {} '{}'", tid, name(tid));
+            kprintln!("kiln: could not restart task {} '{}'", tid, name(tid));
         }
         kk.tasks[tid].state = State::Free;
     }

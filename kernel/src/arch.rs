@@ -304,5 +304,5 @@ pub fn init() {
     init_apic();
     init_pic();
     init_pit();
-    kprintln!("mk: GDT/TSS/IDT loaded, PIC remapped, PIT at {} Hz", TIMER_HZ);
+    kprintln!("kiln: GDT/TSS/IDT loaded, PIC remapped, PIT at {} Hz", TIMER_HZ);
 }

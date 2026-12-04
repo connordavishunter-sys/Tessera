@@ -65,7 +65,7 @@ pub struct BootInfo {
     pub mem: [MemRegion; MAX_MEM_REGIONS],
 }
 
-pub const BOOTINFO_MAGIC: u64 = 0x4D4B_424F_4F54_2121; // "MKBOOT!!"
+pub const BOOTINFO_MAGIC: u64 = 0x4B49_4C4E_424F_4F54; // "KILNBOOT"
 
 // ---------------------------------------------------------------------------
 // System calls (int 0x80; rax = number, rdi/rsi = args, result in rax)
@@ -191,7 +191,7 @@ pub struct FbMapping {
 pub const TID_IDLE: u64 = 0;
 pub const TID_CONSOLE: u64 = 1;
 pub const TID_PING: u64 = 2;
-pub const TID_SHELL: u64 = 3;
+pub const TID_GLAZE: u64 = 3;
 
 // Console server protocol (message labels).
 pub const CON_WRITE: u64 = 1;

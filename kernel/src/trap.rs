@@ -78,7 +78,7 @@ fn exception(f: &mut TrapFrame) {
 
     // A user task faulted: the kernel survives, the task dies.
     let tid = task::current();
-    kprint!("mk: task {} '{}' killed: {name} at rip={:#x}", tid, task::name(tid), f.rip);
+    kprint!("kiln: task {} '{}' killed: {name} at rip={:#x}", tid, task::name(tid), f.rip);
     match detail {
         Some((cr2, why)) => kprintln!(" ({why} at {cr2:#x})"),
         None => kprintln!(" (error code {:#x})", f.error),

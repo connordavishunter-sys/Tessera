@@ -1,21 +1,21 @@
-# mk: a tiny x86_64 microkernel and shell, written in Rust
+# kiln: a tiny x86_64 microkernel, with the glaze shell, written in Rust
 
-mk boots through UEFI from its own Rust loader. The kernel only does address
+kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver and the
-shell are ordinary user-mode tasks that talk over message passing.
+glaze shell are ordinary user-mode tasks that talk over message passing.
 
 ```
-mk - a tiny x86_64 microkernel (UEFI)
-mk> ps
+kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
+kiln> ps
  TID  NAME        STATE           CPU%  PAGES  RESTARTS
    0  idle        ready           96.3      0         0
    1  console     recv-blocked     0.0     20         0
    2  ping        recv-blocked     2.9     17         0
-   3  shell       running          0.0     21         0
-mk> crash
+   3  glaze       running          0.0     21         0
+kiln> crash
 reading kernel memory at 0xffffffff80000000 from user mode...
-[shell restarted by the kernel, restart #1]
-mk>
+[glaze restarted by the kernel, restart #1]
+kiln>
 ```
 
 ## Build and run (Linux)
@@ -33,7 +33,7 @@ You need:
 ```bash
 make            # builds build/esp/EFI/BOOT/BOOTX64.EFI
 make run        # QEMU window (framebuffer + PS/2 keyboard), serial log in this terminal
-make run-serial # headless, the shell runs in your terminal (quit: Ctrl-A then X)
+make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
 ```
 
 `make run` gives you two consoles. The QEMU window shows the framebuffer,
@@ -43,7 +43,7 @@ You can type into either one.
 The Makefile looks for OVMF in the usual distro paths. To point it somewhere
 else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
 
-### Shell commands
+### glaze commands
 
 | command | what it shows |
 |---|---|
@@ -51,8 +51,8 @@ else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
 | `stats` | uptime, free memory, context switches, IPC and syscall counts |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
-| `crash` | the shell reads kernel memory, takes a page fault, and the kernel kills and respawns it |
-| `exit` | the shell exits, and the kernel respawns it |
+| `crash` | glaze reads kernel memory, takes a page fault, and the kernel kills and respawns it |
+| `exit` | glaze exits, and the kernel respawns it |
 | `reboot`, `poweroff` | sent to the console driver, which owns those I/O ports |
 
 ## Layout
@@ -70,7 +70,7 @@ kernel/  the microkernel
 user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   ping.rs     IPC echo server (task 2)
-  shell.rs    the shell (task 3)
+  glaze.rs    the glaze shell (task 3)
 tools/genfont.py  renders the 8x16 console font from DejaVu Sans Mono
 ```
 
@@ -131,7 +131,7 @@ key arrives.
 
 - IRQs 1 (keyboard) and 4 (COM1), delivered as IPC messages
 - I/O-port access through the TSS I/O permission bitmap. The kernel switches
-  the bitmap on and off per task, so the shell gets #GP if it tries `out`.
+  the bitmap on and off per task, so glaze gets #GP if it tries `out`.
 - the framebuffer mapped into its address space
 
 **Fault isolation.** A user exception never takes the kernel down. The

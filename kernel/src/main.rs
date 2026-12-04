@@ -1,4 +1,4 @@
-//! mk: a small x86_64 microkernel.
+//! kiln: a small x86_64 microkernel.
 //!
 //! The kernel only provides
 //!   * address spaces (per-task page tables, user/kernel isolation),
@@ -7,7 +7,7 @@
 //!   * interrupt delivery to user-space drivers as IPC messages,
 //!   * I/O-port access for driver tasks (TSS I/O permission bitmap).
 //!
-//! Everything else (console, keyboard, framebuffer, shell) is a user task.
+//! Everything else (console, keyboard, framebuffer, the glaze shell) is a user task.
 //!
 //! Concurrency model: single CPU, and the kernel always runs with interrupts
 //! disabled (all IDT entries are interrupt gates), except in the idle task.
@@ -45,7 +45,7 @@ impl<T> KCell<T> {
 pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
     serial::init();
     kprintln!();
-    kprintln!("mk: microkernel booting");
+    kprintln!("kiln: microkernel booting");
     if bi.magic != BOOTINFO_MAGIC {
         panic!("bad boot info magic {:#x}", bi.magic);
     }

@@ -1,4 +1,4 @@
-//! The shell (task 3). An ordinary unprivileged task: it can only reach the
+//! glaze, the kiln shell (task 3). An ordinary unprivileged task: it can only reach the
 //! hardware by sending messages to the console server.
 #![no_std]
 #![no_main]
@@ -7,16 +7,16 @@ use ulib::*;
 
 ulib::entry!(main);
 
-const PROMPT: &str = "\x1b[1;32mmk\x1b[0m> ";
+const PROMPT: &str = "\x1b[1;32mkiln\x1b[0m> ";
 
 fn main() {
     let mut me = TaskInfo::default();
-    task_info(TID_SHELL, &mut me);
+    task_info(TID_GLAZE, &mut me);
     if me.restarts == 0 {
         banner();
     } else {
         println!(
-            "\n\x1b[1;33m[shell restarted by the kernel, restart #{}]\x1b[0m",
+            "\n\x1b[1;33m[glaze restarted by the kernel, restart #{}]\x1b[0m",
             me.restarts
         );
     }
@@ -31,7 +31,7 @@ fn main() {
 }
 
 fn banner() {
-    println!("\x1b[1;36mmk\x1b[0m - a tiny x86_64 microkernel (UEFI)");
+    println!("\x1b[1;36mkiln\x1b[0m - a tiny x86_64 microkernel (UEFI), shell: glaze");
     println!("Type 'help' for a list of commands.\n");
 }
 
@@ -122,8 +122,8 @@ fn help() {
     println!("  ps              list tasks");
     println!("  stats           uptime, memory and IPC counters");
     println!("  ping [n]        time n IPC round trips to the ping server");
-    println!("  crash           read kernel memory -> page fault -> kernel kills and restarts the shell");
-    println!("  exit            exit the shell (it gets restarted)");
+    println!("  crash           read kernel memory -> page fault -> kernel kills and restarts glaze");
+    println!("  exit            exit glaze (it gets restarted)");
     println!("  reboot          reset the machine");
     println!("  poweroff        power off (QEMU)");
 }

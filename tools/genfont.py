@@ -27,7 +27,7 @@ for c in range(32, 127):
     glyphs.append(rows)
 
 if "--preview" in sys.argv:
-    for s in "Hello, mk> ps 0123 {}[]|gjy@#":
+    for s in "Hello, kiln> ps 0123 {}[]|gjy@#":
         for r in glyphs[ord(s) - 32]:
             print("".join("#" if r & (0x80 >> x) else "." for x in range(8)))
         print()

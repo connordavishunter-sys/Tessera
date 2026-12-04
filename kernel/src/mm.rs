@@ -103,7 +103,7 @@ pub fn init(bi: &BootInfo) {
     arch::write_cr3(k);
 
     let (free, _) = frame_stats();
-    kprintln!("mk: {} MiB free in {} regions, kernel page table at {:#x}", free / 256, regions, k);
+    kprintln!("kiln: {} MiB free in {} regions, kernel page table at {:#x}", free / 256, regions, k);
 }
 
 // ---------------------------------------------------------------------------
