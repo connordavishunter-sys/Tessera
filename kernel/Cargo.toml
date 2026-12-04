@@ -1,0 +1,14 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+abi = { path = "../abi" }
+
+[profile.release]
+panic = "abort"
+strip = "debuginfo"
+
+[profile.dev]
+panic = "abort"

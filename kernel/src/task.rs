@@ -1,0 +1,421 @@
+//! Tasks, the round-robin scheduler, ELF loading and task death/restart.
+
+use crate::KCell;
+use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
+use crate::mm::{self, PAGE, PTE_U, PTE_W};
+use crate::trap::TrapFrame;
+use abi::{Framebuffer, Message, E_DEAD};
+use core::mem::size_of;
+
+pub const MAX_TASKS: usize = 16;
+const KSTACK_SIZE: usize = 16 * 1024;
+
+static CONSOLE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/console"));
+static PING_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/ping"));
+static SHELL_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/shell"));
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Free,
+    Ready,
+    Running,
+    /// Blocked in send/call until `target` receives.
+    Sending,
+    /// Blocked in recv; `target` is the accepted sender (or ANY).
+    Receiving,
+    /// Blocked in call after the message was taken, until `target` replies.
+    WaitReply,
+    /// Dead, waiting to be cleaned up (and possibly restarted).
+    Zombie,
+}
+
+pub struct Task {
+    pub state: State,
+    pub name: [u8; 16],
+    pub pml4: u64,
+    /// Saved kernel stack pointer while switched out.
+    pub ksp: u64,
+    /// Driver task: gets I/O ports, IRQs and the framebuffer.
+    pub driver: bool,
+    /// Respawn automatically when it dies.
+    pub restart: bool,
+    pub image: &'static [u8],
+
+    // IPC state
+    pub msg: Message,
+    pub target: u64,
+    pub is_call: bool,
+    pub status: u64,
+    pub irq_pending: u16,
+
+    // Accounting
+    pub cpu_ticks: u64,
+    pub restarts: u64,
+    pub user_pages: u64,
+}
+
+impl Task {
+    const EMPTY: Task = Task {
+        state: State::Free,
+        name: [0; 16],
+        pml4: 0,
+        ksp: 0,
+        driver: false,
+        restart: false,
+        image: &[],
+        msg: Message::new(0),
+        target: 0,
+        is_call: false,
+        status: 0,
+        irq_pending: 0,
+        cpu_ticks: 0,
+        restarts: 0,
+        user_pages: 0,
+    };
+}
+
+pub struct Kernel {
+    pub tasks: [Task; MAX_TASKS],
+    pub current: usize,
+    pub ticks: u64,
+    pub ctx_switches: u64,
+    pub ipc_messages: u64,
+    pub syscalls: u64,
+    pub irq_owner: [Option<usize>; 16],
+    pub fb: Option<Framebuffer>,
+}
+
+static K: KCell<Kernel> = KCell::new(Kernel {
+    tasks: [Task::EMPTY; MAX_TASKS],
+    current: 0,
+    ticks: 0,
+    ctx_switches: 0,
+    ipc_messages: 0,
+    syscalls: 0,
+    irq_owner: [None; 16],
+    fb: None,
+});
+
+pub fn k() -> &'static mut Kernel {
+    K.get()
+}
+
+pub fn current() -> usize {
+    k().current
+}
+
+pub fn name(tid: usize) -> &'static str {
+    let n = &k().tasks[tid].name;
+    let len = n.iter().position(|&c| c == 0).unwrap_or(n.len());
+    core::str::from_utf8(&n[..len]).unwrap_or("?")
+}
+
+#[repr(C, align(4096))]
+struct KStacks([[u8; KSTACK_SIZE]; MAX_TASKS]);
+static KSTACKS: KCell<KStacks> = KCell::new(KStacks([[0; KSTACK_SIZE]; MAX_TASKS]));
+
+fn kstack_top(tid: usize) -> u64 {
+    KSTACKS.get().0[tid].as_ptr() as u64 + KSTACK_SIZE as u64
+}
+
+unsafe extern "C" {
+    fn trap_return();
+    fn switch_context(old_rsp: *mut u64, new_rsp: u64);
+}
+
+/// Build a kernel stack that `switch_context` will "return" from into
+/// `trap_return`, which then `iretq`s with the given frame.
+fn init_kstack(tid: usize, tf: TrapFrame) -> u64 {
+    let top = kstack_top(tid);
+    let tf_addr = top - size_of::<TrapFrame>() as u64;
+    unsafe {
+        (tf_addr as *mut TrapFrame).write(tf);
+        let mut sp = tf_addr - 8;
+        (sp as *mut u64).write(trap_return as *const () as u64);
+        for _ in 0..6 {
+            sp -= 8;
+            (sp as *mut u64).write(0); // rbp rbx r12..r15
+        }
+        sp
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ELF loading
+// ---------------------------------------------------------------------------
+
+fn rd<T: Copy>(b: &[u8], off: usize) -> Option<T> {
+    if off + size_of::<T>() > b.len() {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const T) })
+}
+
+/// Load a static ELF executable into `pml4`. Returns the entry point.
+fn load_elf(pml4: u64, img: &[u8], pages: &mut u64) -> Option<u64> {
+    if img.get(0..4)? != b"\x7fELF" || img[4] != 2 || rd::<u16>(img, 18)? != 0x3E {
+        return None;
+    }
+    let entry: u64 = rd(img, 24)?;
+    let phoff: u64 = rd(img, 32)?;
+    let phentsize: u16 = rd(img, 54)?;
+    let phnum: u16 = rd(img, 56)?;
+    for i in 0..phnum as usize {
+        let ph = phoff as usize + i * phentsize as usize;
+        if rd::<u32>(img, ph)? != 1 {
+            continue; // not PT_LOAD
+        }
+        let flags: u32 = rd(img, ph + 4)?;
+        let off: u64 = rd(img, ph + 8)?;
+        let va: u64 = rd(img, ph + 16)?;
+        let filesz: u64 = rd(img, ph + 32)?;
+        let memsz: u64 = rd(img, ph + 40)?;
+        if va < mm::USER_BASE || va.checked_add(memsz)? > mm::USER_STACK_TOP - 0x10_0000 {
+            return None;
+        }
+        let writable = if flags & 2 != 0 { PTE_W } else { 0 };
+        let data = img.get(off as usize..(off + filesz) as usize)?;
+
+        let mut page = va & !(PAGE - 1);
+        while page < va + memsz {
+            let pa = match mm::lookup(pml4, page) {
+                Some(pte) => {
+                    let pa = mm::pte_addr(pte);
+                    mm::map(pml4, page, pa, (pte & 0xFFF) | writable);
+                    pa
+                }
+                None => {
+                    let pa = mm::alloc_frame()?;
+                    if !mm::map(pml4, page, pa, PTE_U | writable) {
+                        return None;
+                    }
+                    *pages += 1;
+                    pa
+                }
+            };
+            // Copy the part of the file data that falls into this page.
+            let start = page.max(va);
+            let end = (page + PAGE).min(va + filesz);
+            if start < end {
+                let src = &data[(start - va) as usize..(end - va) as usize];
+                let dst = mm::p2v::<u8>(pa + (start - page));
+                unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+            }
+            page += PAGE;
+        }
+    }
+    Some(entry)
+}
+
+// ---------------------------------------------------------------------------
+// Creating tasks
+// ---------------------------------------------------------------------------
+
+fn set_name(t: &mut Task, name: &str) {
+    t.name = [0; 16];
+    let n = name.len().min(15);
+    t.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+}
+
+fn spawn_idle() {
+    let t = &mut k().tasks[0];
+    set_name(t, "idle");
+    t.pml4 = mm::kernel_pml4();
+    let tf = TrapFrame {
+        rip: idle_loop as *const () as u64,
+        cs: KCODE,
+        rflags: 0x202,
+        rsp: kstack_top(0) - 8,
+        ss: KDATA,
+        ..Default::default()
+    };
+    t.ksp = init_kstack(0, tf);
+    t.state = State::Ready;
+}
+
+extern "C" fn idle_loop() -> ! {
+    loop {
+        unsafe { core::arch::asm!("sti", "hlt") };
+    }
+}
+
+/// (Re)create user task `tid` from its ELF image.
+fn load_user(tid: usize) -> bool {
+    let t = &mut k().tasks[tid];
+    t.msg = Message::new(0);
+    t.irq_pending = 0;
+    t.cpu_ticks = 0;
+    t.user_pages = 0;
+    let Some(pml4) = mm::new_address_space() else { return false };
+    t.pml4 = pml4;
+    let Some(entry) = load_elf(pml4, t.image, &mut t.user_pages) else {
+        kprintln!("mk: bad ELF image for '{}'", name(tid));
+        return false;
+    };
+    for i in 1..=mm::USER_STACK_PAGES {
+        let Some(f) = mm::alloc_frame() else { return false };
+        if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W) {
+            return false;
+        }
+        t.user_pages += 1;
+    }
+    let tf = TrapFrame {
+        rip: entry,
+        cs: UCODE,
+        rflags: 0x202, // IF set; IOPL 0 (port access comes from the TSS bitmap)
+        rsp: mm::USER_STACK_TOP - 8,
+        ss: UDATA,
+        ..Default::default()
+    };
+    t.ksp = init_kstack(tid, tf);
+    t.state = State::Ready;
+    true
+}
+
+fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bool) {
+    let t = &mut k().tasks[tid];
+    set_name(t, name);
+    t.image = image;
+    t.driver = driver;
+    t.restart = restart;
+    if !load_user(tid) {
+        panic!("failed to start task '{}'", name);
+    }
+    kprintln!("mk: started task {} '{}' ({} pages)", tid, name, t.user_pages);
+}
+
+pub fn init(fb: Framebuffer) {
+    k().fb = Some(fb);
+    spawn_idle();
+    spawn(abi::TID_CONSOLE as usize, "console", CONSOLE_ELF, true, true);
+    spawn(abi::TID_PING as usize, "ping", PING_ELF, false, true);
+    spawn(abi::TID_SHELL as usize, "shell", SHELL_ELF, false, true);
+}
+
+/// Enter the first task (idle); the timer takes it from there.
+pub fn start() -> ! {
+    let kk = k();
+    kk.current = 0;
+    kk.tasks[0].state = State::Running;
+    arch::set_kernel_stack(kstack_top(0));
+    kprintln!("mk: starting scheduler");
+    let mut boot_rsp = 0u64;
+    unsafe { switch_context(&mut boot_rsp, kk.tasks[0].ksp) };
+    unreachable!()
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+/// Pick the next ready task and switch to it. The caller sets its own state
+/// first (a still-`Running` caller is just preempted and stays runnable).
+pub fn schedule() {
+    reap();
+    let kk = k();
+    let cur = kk.current;
+    if kk.tasks[cur].state == State::Running {
+        kk.tasks[cur].state = State::Ready;
+    }
+    let mut next = 0; // idle if nothing else is ready
+    for i in 1..=MAX_TASKS {
+        let t = (cur + i) % MAX_TASKS;
+        if t != 0 && kk.tasks[t].state == State::Ready {
+            next = t;
+            break;
+        }
+    }
+    kk.tasks[next].state = State::Running;
+    if next == cur {
+        return;
+    }
+    kk.ctx_switches += 1;
+    arch::set_kernel_stack(kstack_top(next));
+    arch::set_io_allowed(kk.tasks[next].driver);
+    if kk.tasks[next].pml4 != kk.tasks[cur].pml4 {
+        arch::write_cr3(kk.tasks[next].pml4);
+    }
+    kk.current = next;
+    let old = &mut kk.tasks[cur].ksp as *mut u64;
+    let new = kk.tasks[next].ksp;
+    unsafe { switch_context(old, new) };
+}
+
+pub fn timer_tick() {
+    let kk = k();
+    kk.ticks += 1;
+    kk.tasks[kk.current].cpu_ticks += 1;
+    schedule();
+}
+
+/// A hardware interrupt for a user driver: deliver it as a message, or
+/// remember it until the driver next calls recv.
+pub fn deliver_irq(irq: u8) {
+    let kk = k();
+    let Some(tid) = kk.irq_owner[irq as usize] else { return };
+    let t = &mut kk.tasks[tid];
+    if t.state == State::Receiving && t.target == abi::ANY {
+        t.msg = Message::new(irq as u64);
+        t.msg.sender = abi::IRQ_SENDER_BASE + irq as u64;
+        t.status = 0;
+        t.state = State::Ready;
+        if kk.current == 0 {
+            schedule(); // run the driver now rather than at the next tick
+        }
+    } else {
+        t.irq_pending |= 1 << irq;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task death
+// ---------------------------------------------------------------------------
+
+/// Kill the current task. Never returns: the task's resources are released
+/// later (by `reap`, running on another task's stack).
+pub fn exit_current() -> ! {
+    let kk = k();
+    let tid = kk.current;
+    kk.tasks[tid].state = State::Zombie;
+    // Anyone blocked on the dead task gets an error.
+    for (i, t) in kk.tasks.iter_mut().enumerate() {
+        if i == tid {
+            continue;
+        }
+        let blocked = matches!(t.state, State::Sending | State::WaitReply | State::Receiving);
+        if blocked && t.target == tid as u64 {
+            t.status = E_DEAD;
+            t.state = State::Ready;
+        }
+    }
+    if !kk.tasks[tid].restart {
+        for o in kk.irq_owner.iter_mut() {
+            if *o == Some(tid) {
+                *o = None;
+            }
+        }
+    }
+    schedule();
+    unreachable!("zombie task was rescheduled");
+}
+
+/// Clean up zombies (never the current task, whose stack we are on).
+fn reap() {
+    let kk = k();
+    for tid in 1..MAX_TASKS {
+        if tid == kk.current || kk.tasks[tid].state != State::Zombie {
+            continue;
+        }
+        mm::free_address_space(kk.tasks[tid].pml4);
+        kk.tasks[tid].pml4 = 0;
+        if kk.tasks[tid].restart {
+            kk.tasks[tid].restarts += 1;
+            if load_user(tid) {
+                kprintln!("mk: restarted task {} '{}'", tid, name(tid));
+                continue;
+            }
+            kprintln!("mk: could not restart task {} '{}'", tid, name(tid));
+        }
+        kk.tasks[tid].state = State::Free;
+    }
+}

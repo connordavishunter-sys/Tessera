@@ -1,0 +1,18 @@
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "ulib"
+path = "src/lib.rs"
+
+[dependencies]
+abi = { path = "../abi" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[profile.dev]
+panic = "abort"

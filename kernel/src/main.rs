@@ -1,0 +1,64 @@
+//! mk: a small x86_64 microkernel.
+//!
+//! The kernel only provides
+//!   * address spaces (per-task page tables, user/kernel isolation),
+//!   * preemptive round-robin scheduling,
+//!   * synchronous IPC (send / recv / call / reply),
+//!   * interrupt delivery to user-space drivers as IPC messages,
+//!   * I/O-port access for driver tasks (TSS I/O permission bitmap).
+//!
+//! Everything else (console, keyboard, framebuffer, shell) is a user task.
+//!
+//! Concurrency model: single CPU, and the kernel always runs with interrupts
+//! disabled (all IDT entries are interrupt gates), except in the idle task.
+//! That is why the global state below can live in plain `KCell`s.
+#![no_std]
+#![no_main]
+
+#[macro_use]
+mod serial;
+mod arch;
+mod mm;
+mod syscall;
+mod task;
+mod trap;
+
+use abi::{BOOTINFO_MAGIC, BootInfo};
+use core::cell::UnsafeCell;
+
+/// Global kernel state cell. Sound only under the model described above
+/// (one CPU, no preemption inside the kernel); callers must not hold two
+/// overlapping `&mut` from the same cell across a context switch.
+pub struct KCell<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for KCell<T> {}
+impl<T> KCell<T> {
+    pub const fn new(v: T) -> Self {
+        KCell(UnsafeCell::new(v))
+    }
+    #[allow(clippy::mut_from_ref)]
+    pub fn get(&self) -> &mut T {
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
+    serial::init();
+    kprintln!();
+    kprintln!("mk: microkernel booting");
+    if bi.magic != BOOTINFO_MAGIC {
+        panic!("bad boot info magic {:#x}", bi.magic);
+    }
+    arch::init();
+    mm::init(bi);
+    task::init(bi.fb);
+    task::start()
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    kprintln!("\n*** KERNEL PANIC: {}", info);
+    loop {
+        unsafe { core::arch::asm!("cli; hlt") };
+    }
+}

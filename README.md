@@ -1,0 +1,154 @@
+# mk: a tiny x86_64 microkernel and shell, written in Rust
+
+mk boots through UEFI from its own Rust loader. The kernel only does address
+spaces, scheduling, IPC and interrupt delivery. The console driver and the
+shell are ordinary user-mode tasks that talk over message passing.
+
+```
+mk - a tiny x86_64 microkernel (UEFI)
+mk> ps
+ TID  NAME        STATE           CPU%  PAGES  RESTARTS
+   0  idle        ready           96.3      0         0
+   1  console     recv-blocked     0.0     20         0
+   2  ping        recv-blocked     2.9     17         0
+   3  shell       running          0.0     21         0
+mk> crash
+reading kernel memory at 0xffffffff80000000 from user mode...
+[shell restarted by the kernel, restart #1]
+mk>
+```
+
+## Build and run (Linux)
+
+You need:
+
+- [rustup](https://rustup.rs). Stable Rust is enough. `rust-toolchain.toml`
+  installs the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets on
+  first build.
+- QEMU and OVMF (UEFI firmware for QEMU):
+  - Debian/Ubuntu: `sudo apt install qemu-system-x86 ovmf`
+  - Fedora: `sudo dnf install qemu-system-x86 edk2-ovmf`
+  - Arch: `sudo pacman -S qemu-full edk2-ovmf`
+
+```bash
+make            # builds build/esp/EFI/BOOT/BOOTX64.EFI
+make run        # QEMU window (framebuffer + PS/2 keyboard), serial log in this terminal
+make run-serial # headless, the shell runs in your terminal (quit: Ctrl-A then X)
+```
+
+`make run` gives you two consoles. The QEMU window shows the framebuffer,
+and the terminal shows the serial port, which also carries the kernel log.
+You can type into either one.
+
+The Makefile looks for OVMF in the usual distro paths. To point it somewhere
+else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
+
+### Shell commands
+
+| command | what it shows |
+|---|---|
+| `help`, `echo`, `clear` (also ^L) | the basics |
+| `ps` | tasks, IPC state, CPU share, pages, restarts |
+| `stats` | uptime, free memory, context switches, IPC and syscall counts |
+| `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
+| `crash` | the shell reads kernel memory, takes a page fault, and the kernel kills and respawns it |
+| `exit` | the shell exits, and the kernel respawns it |
+| `reboot`, `poweroff` | sent to the console driver, which owns those I/O ports |
+
+## Layout
+
+```
+abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
+boot/    BOOTX64.EFI: hand-written UEFI bindings, ELF loader, page tables
+kernel/  the microkernel
+  src/arch.rs     GDT, TSS + I/O bitmap, IDT, 8259 PIC, PIT, APIC virtual-wire
+  src/trap.s      interrupt stubs, trap_return, switch_context
+  src/trap.rs     exception / IRQ / syscall dispatch
+  src/mm.rs       frame allocator, per-task page tables, user pointer checks
+  src/task.rs     tasks, round-robin scheduler, ELF loading, death and restart
+  src/syscall.rs  system calls and synchronous IPC
+user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
+  console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
+  ping.rs     IPC echo server (task 2)
+  shell.rs    the shell (task 3)
+tools/genfont.py  renders the 8x16 console font from DejaVu Sans Mono
+```
+
+The build runs in three stages: user programs, then the kernel (which embeds
+the user ELFs with `include_bytes!`), then the loader (which embeds the kernel
+ELF). The result is a single `BOOTX64.EFI`.
+
+## Design
+
+### Boot (UEFI)
+
+`boot` is a UEFI application. It uses no crates, only about 150 lines of UEFI
+struct definitions. It does the following:
+
+1. Gets the GOP framebuffer.
+2. Loads the higher-half kernel ELF into pages it allocates below 4 GiB.
+3. Builds page tables:
+   - an identity map of 0–4 GiB, needed only for the moment CR3 switches
+   - the same 4 GiB at `0xFFFF_8000_0000_0000` (the kernel's direct map)
+   - the kernel image at `0xFFFF_FFFF_8000_0000`
+4. Copies the UEFI memory map into a `BootInfo`.
+5. Calls `ExitBootServices` and jumps to the kernel with `rdi = &BootInfo`.
+
+### Kernel
+
+- **Memory.** Usable UEFI regions go onto an intrusive free list of 4 KiB
+  frames. Each task has its own PML4. The lower half is private to the task,
+  and the upper-half entries point at the kernel's shared, supervisor-only
+  tables. User programs are static ELFs linked at `0x400000`, with a 64 KiB
+  stack below `0x8000_0000`.
+- **Scheduling.** The PIT runs at 100 Hz and drives preemptive round-robin
+  scheduling. Each task has its own kernel stack, and `switch_context` swaps
+  callee-saved registers xv6-style. The idle task runs `sti; hlt` in ring 0.
+- **Kernel concurrency.** The kernel itself never runs with interrupts
+  enabled, because every IDT entry is an interrupt gate. This single-CPU model
+  is why global state is just `KCell<T>`.
+- **System calls.** System calls use `int 0x80`. `rax` holds the number,
+  `rdi` and `rsi` hold the arguments, and the result comes back in `rax`.
+
+| # | call | |
+|---|---|---|
+| 0 | `send(dst, msg)` | blocks until `dst` receives |
+| 1 | `recv(from or ANY, msg)` | blocks until a message or IRQ arrives, returns the sender |
+| 2 | `call(dst, msg)` | send, then wait for the reply as one operation |
+| 3 | `reply(dst, msg)` | never blocks; `dst` must be waiting in `call` to us |
+| 4–5 | `yield`, `exit` | |
+| 6 | `irq_register(n)` | drivers only; IRQ *n* then arrives as a message from `0x1000 + n` |
+| 7–8 | `task_info`, `sysinfo` | for `ps` and `stats` |
+| 9 | `map_framebuffer` | drivers only |
+
+**IPC** is synchronous and rendezvous-based, in the style of L4/QNX, with
+fixed 256-byte messages copied by the kernel. A server does `recv(ANY)`
+followed by `reply`. A client uses `call`. The console uses a *deferred
+reply* for `CON_READ`: it remembers the blocked reader and replies only when a
+key arrives.
+
+**Drivers in user space.** The console task gets three privileges:
+
+- IRQs 1 (keyboard) and 4 (COM1), delivered as IPC messages
+- I/O-port access through the TSS I/O permission bitmap. The kernel switches
+  the bitmap on and off per task, so the shell gets #GP if it tries `out`.
+- the framebuffer mapped into its address space
+
+**Fault isolation.** A user exception never takes the kernel down. The
+kernel logs it, marks the task a zombie and wakes anyone blocked on it with
+`E_DEAD`. Then, on another task's stack, it frees the address space and
+reloads the task from its ELF.
+
+## Limits (by design, to stay small)
+
+- It is single-CPU and uses the legacy 8259 PIC and PIT. This is fine in
+  QEMU. Real laptops would need LAPIC/HPET timers and possibly a USB keyboard
+  driver.
+- There is no dynamic task creation, filesystem or name server. Task IDs are
+  fixed constants in `abi`.
+- RAM and the framebuffer must lie below 4 GiB, the size of the direct map.
+- User programs can't use SSE: the targets are soft-float, so the kernel never
+  saves FPU state.
+
+The console font is generated from DejaVu Sans Mono (Bitstream Vera / DejaVu
+font license).

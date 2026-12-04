@@ -1,0 +1,450 @@
+//! Console server (task 1): a user-space driver for
+//!   * the UEFI GOP framebuffer (text rendering, scrolling, a little ANSI),
+//!   * the COM1 serial port (input + output),
+//!   * the PS/2 keyboard.
+//! Interrupts arrive as IPC messages from the kernel. Clients talk to it with
+//! `call`: CON_WRITE, CON_READ (deferred reply until input arrives), ...
+#![no_std]
+#![no_main]
+
+use ulib::font::{FIRST, GLYPHS, LAST};
+use ulib::io::{inb, outb, outw};
+use ulib::*;
+
+ulib::entry!(main);
+
+const COM1: u16 = 0x3F8;
+const IRQ_KBD: u64 = 1;
+const IRQ_COM1: u64 = 4;
+const CW: usize = 8;
+const CH: usize = 16;
+
+const PALETTE: [u32; 16] = [
+    0x000000, 0xCD3131, 0x0DBC79, 0xE5E510, 0x2472C8, 0xBC3FBC, 0x11A8CD, 0xC8C8C8,
+    0x666666, 0xF14C4C, 0x23D18B, 0xF5F543, 0x3B8EEA, 0xD670D6, 0x29B8DB, 0xFFFFFF,
+];
+const DEFAULT_FG: usize = 7;
+const BG: u32 = 0x101820;
+
+// ---------------------------------------------------------------------------
+// Framebuffer terminal
+// ---------------------------------------------------------------------------
+
+#[derive(PartialEq)]
+enum Esc {
+    None,
+    Esc,
+    Csi,
+}
+
+struct Term {
+    base: *mut u32,
+    stride: usize,
+    bgr: bool,
+    cols: usize,
+    rows: usize,
+    cx: usize,
+    cy: usize,
+    fg: usize,
+    bold: bool,
+    esc: Esc,
+    params: [u16; 4],
+    nparams: usize,
+}
+
+impl Term {
+    fn new(fb: &FbMapping) -> Term {
+        Term {
+            base: fb.vaddr as *mut u32,
+            stride: fb.stride as usize,
+            bgr: fb.format == 1,
+            cols: fb.width as usize / CW,
+            rows: fb.height as usize / CH,
+            cx: 0,
+            cy: 0,
+            fg: DEFAULT_FG,
+            bold: false,
+            esc: Esc::None,
+            params: [0; 4],
+            nparams: 0,
+        }
+    }
+
+    fn pixel(&self, rgb: u32) -> u32 {
+        if self.bgr {
+            rgb // memory order B,G,R,X == little-endian 0x00RRGGBB
+        } else {
+            let (r, g, b) = (rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF);
+            b << 16 | g << 8 | r
+        }
+    }
+
+    fn fill_rows(&mut self, y0: usize, y1: usize) {
+        let bg = self.pixel(BG);
+        for y in y0..y1 {
+            let row = unsafe { self.base.add(y * self.stride) };
+            for x in 0..self.cols * CW {
+                unsafe { row.add(x).write_volatile(bg) };
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.fill_rows(0, self.rows * CH);
+        self.cx = 0;
+        self.cy = 0;
+    }
+
+    fn draw_glyph(&mut self, c: u8) {
+        let glyph = if (FIRST..=LAST).contains(&c) { GLYPHS[(c - FIRST) as usize] } else { [0; 16] };
+        let color = if self.bold && self.fg < 8 { self.fg + 8 } else { self.fg };
+        let (fg, bg) = (self.pixel(PALETTE[color]), self.pixel(BG));
+        for (y, bits) in glyph.iter().enumerate() {
+            let row = unsafe { self.base.add((self.cy * CH + y) * self.stride + self.cx * CW) };
+            for x in 0..CW {
+                let p = if bits & (0x80 >> x) != 0 { fg } else { bg };
+                unsafe { row.add(x).write_volatile(p) };
+            }
+        }
+    }
+
+    /// The cursor is an XOR'ed underline, so toggling twice restores the cell.
+    fn toggle_cursor(&mut self) {
+        let mask = self.pixel(PALETTE[DEFAULT_FG]) ^ self.pixel(BG);
+        for y in CH - 2..CH {
+            let row = unsafe { self.base.add((self.cy * CH + y) * self.stride + self.cx * CW) };
+            for x in 0..CW {
+                unsafe { row.add(x).write_volatile(row.add(x).read_volatile() ^ mask) };
+            }
+        }
+    }
+
+    fn newline(&mut self) {
+        self.cx = 0;
+        self.cy += 1;
+        if self.cy == self.rows {
+            let line = CH * self.stride;
+            unsafe { core::ptr::copy(self.base.add(line), self.base, (self.rows - 1) * line) };
+            self.fill_rows((self.rows - 1) * CH, self.rows * CH);
+            self.cy = self.rows - 1;
+        }
+    }
+
+    fn sgr(&mut self) {
+        if self.nparams == 0 {
+            self.fg = DEFAULT_FG;
+            self.bold = false;
+        }
+        for &p in &self.params[..self.nparams] {
+            match p {
+                0 => {
+                    self.fg = DEFAULT_FG;
+                    self.bold = false;
+                }
+                1 => self.bold = true,
+                30..=37 => self.fg = (p - 30) as usize,
+                39 => self.fg = DEFAULT_FG,
+                90..=97 => self.fg = (p - 90 + 8) as usize,
+                _ => {}
+            }
+        }
+    }
+
+    fn put(&mut self, c: u8) {
+        match self.esc {
+            Esc::Esc => {
+                self.esc = if c == b'[' { Esc::Csi } else { Esc::None };
+                self.params = [0; 4];
+                self.nparams = 0;
+                return;
+            }
+            Esc::Csi => {
+                match c {
+                    b'0'..=b'9' => {
+                        if self.nparams == 0 {
+                            self.nparams = 1;
+                        }
+                        let p = &mut self.params[self.nparams - 1];
+                        *p = p.saturating_mul(10).saturating_add((c - b'0') as u16);
+                    }
+                    b';' => self.nparams = (self.nparams + 1).min(4),
+                    b'm' => {
+                        self.sgr();
+                        self.esc = Esc::None;
+                    }
+                    b'J' => {
+                        self.clear();
+                        self.esc = Esc::None;
+                    }
+                    b'H' => {
+                        self.cx = 0;
+                        self.cy = 0;
+                        self.esc = Esc::None;
+                    }
+                    _ => self.esc = Esc::None,
+                }
+                return;
+            }
+            Esc::None => {}
+        }
+        match c {
+            0x1B => self.esc = Esc::Esc,
+            b'\n' => self.newline(),
+            b'\r' => self.cx = 0,
+            8 => self.cx = self.cx.saturating_sub(1),
+            b'\t' => {
+                for _ in 0..(4 - self.cx % 4) {
+                    self.put(b' ');
+                }
+            }
+            c => {
+                self.draw_glyph(c);
+                self.cx += 1;
+                if self.cx == self.cols {
+                    self.newline();
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.toggle_cursor();
+        for &b in bytes {
+            self.put(b);
+        }
+        self.toggle_cursor();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serial port
+// ---------------------------------------------------------------------------
+
+fn serial_init() {
+    outb(COM1 + 1, 0x01); // interrupt on received data
+    outb(COM1 + 4, 0x0B); // DTR | RTS | OUT2 (OUT2 gates the IRQ line)
+}
+
+fn serial_putc(b: u8) {
+    while inb(COM1 + 5) & 0x20 == 0 {}
+    outb(COM1, b);
+}
+
+fn serial_write(bytes: &[u8]) {
+    for &b in bytes {
+        if b == b'\n' {
+            serial_putc(b'\r');
+        }
+        serial_putc(b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PS/2 keyboard (scan code set 1, via the controller's translation)
+// ---------------------------------------------------------------------------
+
+const KEYMAP: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+const KEYMAP_SHIFT: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+
+fn ps2_wait_write() {
+    for _ in 0..100_000 {
+        if inb(0x64) & 2 == 0 {
+            return;
+        }
+    }
+}
+
+fn ps2_wait_read() -> bool {
+    for _ in 0..100_000 {
+        if inb(0x64) & 1 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn kbd_init() {
+    while inb(0x64) & 1 != 0 {
+        inb(0x60);
+    }
+    ps2_wait_write();
+    outb(0x64, 0x20); // read controller configuration byte
+    if !ps2_wait_read() {
+        return;
+    }
+    let cfg = (inb(0x60) | 0x01 | 0x40) & !0x10; // IRQ1 on, translation on, clock on
+    ps2_wait_write();
+    outb(0x64, 0x60);
+    ps2_wait_write();
+    outb(0x60, cfg);
+    ps2_wait_write();
+    outb(0x64, 0xAE); // enable first port
+}
+
+struct Kbd {
+    shift: bool,
+    ctrl: bool,
+    extended: bool,
+}
+
+impl Kbd {
+    fn scancode(&mut self, sc: u8) -> Option<u8> {
+        if sc == 0xE0 {
+            self.extended = true;
+            return None;
+        }
+        let ext = core::mem::take(&mut self.extended);
+        match sc {
+            0x2A | 0x36 => self.shift = true,
+            0xAA | 0xB6 => self.shift = false,
+            0x1D => self.ctrl = true,
+            0x9D => self.ctrl = false,
+            _ if sc & 0x80 != 0 || ext => {}
+            _ if (sc as usize) < KEYMAP.len() => {
+                let c = if self.shift { KEYMAP_SHIFT } else { KEYMAP }[sc as usize];
+                if c == 0 {
+                    return None;
+                }
+                if self.ctrl && c.is_ascii_alphabetic() {
+                    return Some(c.to_ascii_lowercase() - b'a' + 1);
+                }
+                return Some(c);
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server loop
+// ---------------------------------------------------------------------------
+
+struct Input {
+    buf: [u8; 256],
+    head: usize,
+    tail: usize,
+}
+
+impl Input {
+    fn push(&mut self, c: u8) {
+        let next = (self.head + 1) % self.buf.len();
+        if next != self.tail {
+            self.buf[self.head] = c;
+            self.head = next;
+        }
+    }
+    fn pop(&mut self) -> Option<u8> {
+        if self.head == self.tail {
+            return None;
+        }
+        let c = self.buf[self.tail];
+        self.tail = (self.tail + 1) % self.buf.len();
+        Some(c)
+    }
+    fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+}
+
+fn main() {
+    let mut fbm = FbMapping::default();
+    let mut term = if map_framebuffer(&mut fbm) == 0 { Some(Term::new(&fbm)) } else { None };
+    if let Some(t) = term.as_mut() {
+        t.clear();
+        t.toggle_cursor();
+    }
+    serial_init();
+    kbd_init();
+    irq_register(IRQ_KBD);
+    irq_register(IRQ_COM1);
+
+    let mut input = Input { buf: [0; 256], head: 0, tail: 0 };
+    let mut kbd = Kbd { shift: false, ctrl: false, extended: false };
+    // A client blocked in CON_READ: (task id, max bytes).
+    let mut reader: Option<(u64, usize)> = None;
+    let mut m = Message::new(0);
+
+    loop {
+        let sender = recv(ANY, &mut m);
+        if is_err(sender) {
+            continue;
+        }
+        if sender >= IRQ_SENDER_BASE {
+            match sender - IRQ_SENDER_BASE {
+                IRQ_KBD => {
+                    while inb(0x64) & 1 != 0 {
+                        if let Some(c) = kbd.scancode(inb(0x60)) {
+                            input.push(c);
+                        }
+                    }
+                }
+                IRQ_COM1 => {
+                    while inb(COM1 + 5) & 1 != 0 {
+                        let c = match inb(COM1) {
+                            b'\r' => b'\n',
+                            0x7F => 8,
+                            c => c,
+                        };
+                        input.push(c);
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            match m.label {
+                CON_WRITE => {
+                    serial_write(m.bytes());
+                    if let Some(t) = term.as_mut() {
+                        t.write(m.bytes());
+                    }
+                    m.len = 0;
+                    reply(sender, &m);
+                }
+                CON_READ => {
+                    // Deferred reply: the client stays blocked until input arrives.
+                    reader = Some((sender, (m.args[0] as usize).clamp(1, MSG_DATA)));
+                }
+                CON_CLEAR => {
+                    serial_write(b"\x1b[2J\x1b[H");
+                    if let Some(t) = term.as_mut() {
+                        t.toggle_cursor();
+                        t.clear();
+                        t.toggle_cursor();
+                    }
+                    reply(sender, &m);
+                }
+                CON_REBOOT => {
+                    ps2_wait_write();
+                    outb(0x64, 0xFE); // pulse the CPU reset line
+                    reply(sender, &m);
+                }
+                CON_POWEROFF => {
+                    outw(0x604, 0x2000); // QEMU ACPI PM1a_CNT: SLP_EN, S5
+                    reply(sender, &m);
+                }
+                _ => {
+                    m.label = E_INVAL;
+                    reply(sender, &m);
+                }
+            }
+        }
+
+        if let Some((tid, max)) = reader {
+            if !input.is_empty() {
+                let mut r = Message::new(CON_READ);
+                while (r.len as usize) < max {
+                    match input.pop() {
+                        Some(c) => {
+                            r.data[r.len as usize] = c;
+                            r.len += 1;
+                        }
+                        None => break,
+                    }
+                }
+                reply(tid, &r); // fails harmlessly if the reader died
+                reader = None;
+            }
+        }
+    }
+}

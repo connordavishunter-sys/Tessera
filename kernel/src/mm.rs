@@ -1,0 +1,197 @@
+//! Physical frame allocator and per-task address spaces.
+//!
+//! Virtual memory layout (same in every address space):
+//!   0x0000_0000_0040_0000 ..          user program (see user/user.ld)
+//!   0x0000_0000_8000_0000             top of user stack
+//!   0x0000_0001_0000_0000             framebuffer (console driver only)
+//!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
+//!   0xFFFF_FFFF_8000_0000 ..          kernel image
+//!
+//! The lower half (PML4 entries 0..256) belongs to the task; the upper half
+//! entries are shared, supervisor-only pointers to the kernel's tables.
+
+use crate::KCell;
+use crate::arch;
+use abi::{BootInfo, MemKind, PHYS_MAP_SIZE, PHYS_OFFSET};
+
+pub const PAGE: u64 = 4096;
+pub const USER_BASE: u64 = 0x40_0000;
+pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+pub const USER_STACK_TOP: u64 = 0x8000_0000;
+pub const USER_STACK_PAGES: u64 = 16;
+pub const FB_VADDR: u64 = 0x1_0000_0000;
+
+pub const PTE_P: u64 = 1;
+pub const PTE_W: u64 = 2;
+pub const PTE_U: u64 = 4;
+pub const PTE_PWT: u64 = 8;
+/// Software bit: the frame is device memory, never free it.
+pub const PTE_DEVICE: u64 = 1 << 9;
+const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+
+pub fn p2v<T>(pa: u64) -> *mut T {
+    (pa + PHYS_OFFSET) as *mut T
+}
+
+fn table(pa: u64) -> &'static mut [u64; 512] {
+    unsafe { &mut *p2v::<[u64; 512]>(pa) }
+}
+
+// ---------------------------------------------------------------------------
+// Frames: an intrusive free list threaded through the free pages themselves.
+// ---------------------------------------------------------------------------
+
+struct Frames {
+    head: u64,
+    free: u64,
+    total: u64,
+}
+static FRAMES: KCell<Frames> = KCell::new(Frames { head: 0, free: 0, total: 0 });
+static KERNEL_PML4: KCell<u64> = KCell::new(0);
+
+pub fn free_frame(pa: u64) {
+    let f = FRAMES.get();
+    unsafe { *p2v::<u64>(pa) = f.head };
+    f.head = pa;
+    f.free += 1;
+}
+
+pub fn alloc_frame() -> Option<u64> {
+    let f = FRAMES.get();
+    if f.head == 0 {
+        return None;
+    }
+    let pa = f.head;
+    f.head = unsafe { *p2v::<u64>(pa) };
+    f.free -= 1;
+    unsafe { core::ptr::write_bytes(p2v::<u8>(pa), 0, PAGE as usize) };
+    Some(pa)
+}
+
+pub fn frame_stats() -> (u64, u64) {
+    let f = FRAMES.get();
+    (f.free, f.total)
+}
+
+pub fn kernel_pml4() -> u64 {
+    *KERNEL_PML4.get()
+}
+
+pub fn init(bi: &BootInfo) {
+    let mut regions = 0;
+    for r in &bi.mem[..bi.mem_count as usize] {
+        if r.kind != MemKind::Usable {
+            continue;
+        }
+        regions += 1;
+        for i in 0..r.pages {
+            let pa = r.start + i * PAGE;
+            // Leave the first MiB alone and stay inside the direct map.
+            if pa >= 0x10_0000 && pa + PAGE <= PHYS_MAP_SIZE {
+                free_frame(pa);
+            }
+        }
+    }
+    FRAMES.get().total = FRAMES.get().free;
+
+    // Kernel page table: just the shared upper half of the loader's tables
+    // (drops the loader's identity map of low memory).
+    let boot = arch::read_cr3() & ADDR;
+    let k = alloc_frame().expect("out of memory");
+    table(k)[256..].copy_from_slice(&table(boot)[256..]);
+    *KERNEL_PML4.get() = k;
+    arch::write_cr3(k);
+
+    let (free, _) = frame_stats();
+    kprintln!("mk: {} MiB free in {} regions, kernel page table at {:#x}", free / 256, regions, k);
+}
+
+// ---------------------------------------------------------------------------
+// Address spaces
+// ---------------------------------------------------------------------------
+
+pub fn new_address_space() -> Option<u64> {
+    let pml4 = alloc_frame()?;
+    table(pml4)[256..].copy_from_slice(&table(kernel_pml4())[256..]);
+    Some(pml4)
+}
+
+/// Map `va -> pa` in a user address space. Returns false if out of memory.
+pub fn map(pml4: u64, va: u64, pa: u64, flags: u64) -> bool {
+    let mut t = pml4;
+    for shift in [39u64, 30, 21] {
+        let e = &mut table(t)[((va >> shift) & 511) as usize];
+        if *e & PTE_P == 0 {
+            match alloc_frame() {
+                Some(f) => *e = f | PTE_P | PTE_W | PTE_U,
+                None => return false,
+            }
+        }
+        t = *e & ADDR;
+    }
+    table(t)[((va >> 12) & 511) as usize] = (pa & ADDR) | flags | PTE_P;
+    true
+}
+
+/// Return the leaf page-table entry for `va`, if mapped.
+pub fn lookup(pml4: u64, va: u64) -> Option<u64> {
+    let mut t = pml4;
+    for shift in [39u64, 30, 21] {
+        let e = table(t)[((va >> shift) & 511) as usize];
+        if e & PTE_P == 0 {
+            return None;
+        }
+        t = e & ADDR;
+    }
+    let e = table(t)[((va >> 12) & 511) as usize];
+    (e & PTE_P != 0).then_some(e)
+}
+
+pub fn pte_addr(pte: u64) -> u64 {
+    pte & ADDR
+}
+
+/// Is `[ptr, ptr+len)` user-accessible (and writable, if asked) in `pml4`?
+pub fn user_range_ok(pml4: u64, ptr: u64, len: u64, write: bool) -> bool {
+    let Some(end) = ptr.checked_add(len) else { return false };
+    if ptr < USER_BASE || end > USER_TOP {
+        return false;
+    }
+    let mut page = ptr & !(PAGE - 1);
+    while page < end {
+        match lookup(pml4, page) {
+            Some(e) if e & PTE_U != 0 && (!write || e & PTE_W != 0) => {}
+            _ => return false,
+        }
+        page += PAGE;
+    }
+    true
+}
+
+/// Free every page of the lower half (except device memory) and the tables.
+pub fn free_address_space(pml4: u64) {
+    for &l4 in &table(pml4)[..256] {
+        if l4 & PTE_P == 0 {
+            continue;
+        }
+        for &l3 in table(l4 & ADDR).iter() {
+            if l3 & PTE_P == 0 {
+                continue;
+            }
+            for &l2 in table(l3 & ADDR).iter() {
+                if l2 & PTE_P == 0 {
+                    continue;
+                }
+                for &l1 in table(l2 & ADDR).iter() {
+                    if l1 & PTE_P != 0 && l1 & PTE_DEVICE == 0 {
+                        free_frame(l1 & ADDR);
+                    }
+                }
+                free_frame(l2 & ADDR);
+            }
+            free_frame(l3 & ADDR);
+        }
+        free_frame(l4 & ADDR);
+    }
+    free_frame(pml4);
+}
