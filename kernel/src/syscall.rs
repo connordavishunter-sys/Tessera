@@ -65,7 +65,10 @@ fn valid_peer(tid: u64) -> bool {
 fn send(dst: u64, uptr: u64, is_call: bool) -> u64 {
     let k = task::k();
     let cur = k.current;
-    if !valid_peer(dst) || dst as usize == cur {
+    // A crashed task that is being restarted is still a valid destination:
+    // the sender blocks below and the new instance picks the message up.
+    let restarting = (dst as usize) < MAX_TASKS && task::restarting(dst as usize);
+    if !(valid_peer(dst) || restarting) || dst as usize == cur {
         return E_INVAL;
     }
     if is_call && !mm::user_range_ok(cur_pml4(), uptr, MSG_SIZE, true) {

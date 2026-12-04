@@ -187,6 +187,7 @@ fn load_elf(pml4: u64, img: &[u8], pages: &mut u64) -> Option<u64> {
                 None => {
                     let pa = mm::alloc_frame()?;
                     if !mm::map(pml4, page, pa, PTE_U | writable) {
+                        mm::free_frame(pa);
                         return None;
                     }
                     *pages += 1;
@@ -239,26 +240,23 @@ extern "C" fn idle_loop() -> ! {
     }
 }
 
-/// (Re)create user task `tid` from its ELF image.
+/// (Re)create user task `tid` from its ELF image. On failure nothing is
+/// left allocated and `pml4` is 0.
 fn load_user(tid: usize) -> bool {
     let t = &mut k().tasks[tid];
     t.msg = Message::new(0);
     t.irq_pending = 0;
     t.cpu_ticks = 0;
     t.user_pages = 0;
+    t.pml4 = 0;
     let Some(pml4) = mm::new_address_space() else { return false };
-    t.pml4 = pml4;
-    let Some(entry) = load_elf(pml4, t.image, &mut t.user_pages) else {
-        kprintln!("kiln: bad ELF image for '{}'", name(tid));
+    let Some(entry) = build_user_image(pml4, t.image, &mut t.user_pages) else {
+        kprintln!("kiln: could not load '{}' (bad ELF image or out of memory)", name(tid));
+        mm::free_address_space(pml4);
+        t.user_pages = 0;
         return false;
     };
-    for i in 1..=mm::USER_STACK_PAGES {
-        let Some(f) = mm::alloc_frame() else { return false };
-        if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W) {
-            return false;
-        }
-        t.user_pages += 1;
-    }
+    t.pml4 = pml4;
     let tf = TrapFrame {
         rip: entry,
         cs: UCODE,
@@ -270,6 +268,21 @@ fn load_user(tid: usize) -> bool {
     t.ksp = init_kstack(tid, tf);
     t.state = State::Ready;
     true
+}
+
+/// Load the program and its stack into `pml4`. Everything allocated is
+/// mapped into `pml4`, so on failure the caller frees it all at once.
+fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Option<u64> {
+    let entry = load_elf(pml4, img, pages)?;
+    for i in 1..=mm::USER_STACK_PAGES {
+        let f = mm::alloc_frame()?;
+        if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W) {
+            mm::free_frame(f);
+            return None;
+        }
+        *pages += 1;
+    }
+    Some(entry)
 }
 
 fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bool) {
@@ -378,23 +391,11 @@ pub fn exit_current() -> ! {
     let kk = k();
     let tid = kk.current;
     kk.tasks[tid].state = State::Zombie;
-    // Anyone blocked on the dead task gets an error.
-    for (i, t) in kk.tasks.iter_mut().enumerate() {
-        if i == tid {
-            continue;
-        }
-        let blocked = matches!(t.state, State::Sending | State::WaitReply | State::Receiving);
-        if blocked && t.target == tid as u64 {
-            t.status = E_DEAD;
-            t.state = State::Ready;
-        }
-    }
+    // Anyone blocked on the dead instance gets an error. (Tasks that send to
+    // it from now on wait for the restart instead; see `send`.)
+    wake_blocked_on(tid);
     if !kk.tasks[tid].restart {
-        for o in kk.irq_owner.iter_mut() {
-            if *o == Some(tid) {
-                *o = None;
-            }
-        }
+        release_irqs(tid);
     }
     schedule();
     unreachable!("zombie task was rescheduled");
@@ -416,7 +417,38 @@ fn reap() {
                 continue;
             }
             kprintln!("kiln: could not restart task {} '{}'", tid, name(tid));
+            // Senders that were waiting for the restart won't get one.
+            wake_blocked_on(tid);
+            release_irqs(tid);
         }
         kk.tasks[tid].state = State::Free;
+    }
+}
+
+/// Is `tid` dead but about to be restarted by `reap`?
+pub fn restarting(tid: usize) -> bool {
+    let t = &k().tasks[tid];
+    t.state == State::Zombie && t.restart
+}
+
+/// Fail every IPC operation blocked on `tid` with E_DEAD.
+fn wake_blocked_on(tid: usize) {
+    for (i, t) in k().tasks.iter_mut().enumerate() {
+        if i == tid {
+            continue;
+        }
+        let blocked = matches!(t.state, State::Sending | State::WaitReply | State::Receiving);
+        if blocked && t.target == tid as u64 {
+            t.status = E_DEAD;
+            t.state = State::Ready;
+        }
+    }
+}
+
+fn release_irqs(tid: usize) {
+    for o in k().irq_owner.iter_mut() {
+        if *o == Some(tid) {
+            *o = None;
+        }
     }
 }
