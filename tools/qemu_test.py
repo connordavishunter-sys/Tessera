@@ -155,7 +155,8 @@ def free_kib(m):
 
 def test_boot(m, st):
     m.expect(r"kiln: microkernel booting", timeout=st.boot_timeout)
-    m.expect(r"kiln: NX on, SMEP on, kernel write protection on")
+    m.expect(r"kiln: NX on, SMEP on, SMAP on, kernel write protection on")
+    m.expect(r"kiln: GDT/TSS/IDT loaded, syscall/sysret on")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
     for task in ("console", "ping", "glaze"):
         m.expect(rf"kiln: started task \d+ '{task}'")
@@ -218,6 +219,39 @@ def test_ping_ipc(m, st):
     st.info.append(f"ping: {f[1]} cycles per call+reply")
 
 
+def elapsed(out, what):
+    f = re.search(rf"{re.escape(what)}\s+(timed out|failed|returned) after (\d+) ms \(result (0x[0-9a-f]+)\)", out)
+    check(f, f"no result for {what!r}", out)
+    return f[1], int(f[2]), int(f[3], 16)
+
+
+def test_syscall_preserves_registers(m, st):
+    out = m.run("regs 20000", timeout=60)
+    check("regs: 20000 system calls preserved all 12 registers" in out, "a system call changed a register", out)
+
+
+def test_ipc_timeouts(m, st):
+    out = m.run("timeout")
+    E_TIMEOUT = (1 << 64) - 6
+    for what, ms in (("recv from anyone, 50 ms timeout:", 50), ("call with no reply, 100 ms timeout:", 100)):
+        res, t, code = elapsed(out, what)
+        check(res == "timed out" and code == E_TIMEOUT, f"{what} {res} with {code:#x}", out)
+        # At least the timeout, at most one 10 ms tick more (+ a tick of slack
+        # for the sysinfo calls around it).
+        check(ms <= t <= ms + 20, f"{what} took {t} ms", out)
+    res, t, code = elapsed(out, "recv poll (0 ms):")
+    check(res == "timed out" and t <= 10, f"recv poll: {res} after {t} ms", out)
+    check("ping server still answers: yes" in out, "ping server broken after a timed-out call", out)
+    rows = ps(m)
+    check(rows["ping"][1] == "recv-blocked", f"ping server is {rows['ping'][1]}")
+
+
+def test_sleep(m, st):
+    out = m.run("sleep 200")
+    f = re.search(r"slept (\d+) ms \(asked for 200\)", out)
+    check(f and 200 <= int(f[1]) <= 220, "sleep 200 took the wrong time", out)
+
+
 def test_crash_restarts_glaze(m, st):
     m.type("crash kernel\r")
     m.expect(r"reading kernel memory at 0xffffffff80000000")
@@ -257,6 +291,16 @@ def test_wx_text(m, st):
     check("text is writable" not in m.text(), "user code wrote to its own text")
 
 
+def test_int80_is_gone(m, st):
+    # Every system call so far went through `syscall`; the old `int 0x80`
+    # gate must no longer be reachable from user mode (#GP, error = vector*8+2).
+    m.type("crash int80\r")
+    m.expect(r"kiln: task 3 'glaze' killed: general protection fault at rip=0x4[0-9a-f]+ \(error code 0x402\)")
+    m.expect(r"\[glaze restarted by the kernel, restart #5\]")
+    m.expect(re.escape(PROMPT))
+    check("int 0x80 still works" not in m.text(), "int 0x80 still enters the kernel")
+
+
 def test_ipc_after_restarts(m, st):
     # The new glaze instance can still talk to the console and ping servers.
     out = m.run("ping 100")
@@ -271,7 +315,7 @@ def test_no_leak_across_restarts(m, st):
         m.expect(r"\[glaze restarted by the kernel, restart #\d+\]")
         m.expect(re.escape(PROMPT))
     free = free_kib(m)
-    check(free == st.free_at_boot, f"free memory {free} KiB after 7 restarts, {st.free_at_boot} KiB at boot")
+    check(free == st.free_at_boot, f"free memory {free} KiB after 8 restarts, {st.free_at_boot} KiB at boot")
 
 
 def test_poweroff(m, st):
@@ -291,10 +335,14 @@ TESTS = [
     test_ps,
     test_stats,
     test_ping_ipc,
+    test_syscall_preserves_registers,
+    test_ipc_timeouts,
+    test_sleep,
     test_crash_restarts_glaze,
     test_exit_restarts_glaze,
     test_nx_stack,
     test_wx_text,
+    test_int80_is_gone,
     test_ipc_after_restarts,
     test_no_leak_across_restarts,
     test_poweroff,
@@ -313,7 +361,7 @@ def main():
     ap.add_argument("--ovmf-code", required=True)
     ap.add_argument("--ovmf-vars", required=True, help="writable copy of the OVMF variable store")
     ap.add_argument("--esp", default="build/esp")
-    ap.add_argument("--cpu", default="qemu64,+smep")
+    ap.add_argument("--cpu", default="qemu64,+smep,+smap")
     ap.add_argument("--memory", default="256M")
     ap.add_argument("--log", default="build/test-serial.log")
     ap.add_argument("--boot-timeout", type=float, default=60)

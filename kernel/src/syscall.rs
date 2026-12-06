@@ -4,8 +4,12 @@
 //! `recv` blocks until someone sends. `call` = send + wait for `reply`, as one
 //! operation, which is how clients talk to servers. `reply` never blocks.
 //! Messages are fixed-size (256 bytes) and copied by the kernel.
+//!
+//! send, recv and call take a timeout in milliseconds (`TIMEOUT_NEVER` to
+//! wait forever, 0 to fail with `E_TIMEOUT` instead of blocking). For call it
+//! covers the whole operation, including the wait for the reply.
 
-use crate::arch::TIMER_HZ;
+use crate::arch::{self, TIMER_HZ};
 use crate::mm::{self, PAGE, PTE_DEVICE, PTE_PWT, PTE_U, PTE_W};
 use crate::task::{self, MAX_TASKS, State};
 use crate::trap::TrapFrame;
@@ -16,11 +20,11 @@ const MSG_SIZE: u64 = size_of::<Message>() as u64;
 
 pub fn dispatch(f: &mut TrapFrame) {
     task::k().syscalls += 1;
-    let (a, b) = (f.rdi, f.rsi);
+    let (a, b, c) = (f.rdi, f.rsi, f.rdx);
     f.rax = match f.rax {
-        SYS_SEND => send(a, b, false),
-        SYS_CALL => send(a, b, true),
-        SYS_RECV => recv(a, b),
+        SYS_SEND => send(a, b, c, false),
+        SYS_CALL => send(a, b, c, true),
+        SYS_RECV => recv(a, b, c),
         SYS_REPLY => reply(a, b),
         SYS_YIELD => {
             task::schedule();
@@ -31,6 +35,7 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_TASK_INFO => task_info(a, b),
         SYS_SYSINFO => sysinfo(a),
         SYS_MAP_FRAMEBUFFER => map_framebuffer(a),
+        SYS_SLEEP => sleep(a),
         _ => E_INVAL,
     };
 }
@@ -40,11 +45,13 @@ fn cur_pml4() -> u64 {
     k.tasks[k.current].pml4
 }
 
+/// Copy a `T` from user memory in the *current* address space. These two
+/// functions are the only places the kernel touches user pages (SMAP).
 fn read_user<T: Copy>(ptr: u64) -> Option<T> {
     if !mm::user_range_ok(cur_pml4(), ptr, size_of::<T>() as u64, false) {
         return None;
     }
-    Some(unsafe { core::ptr::read_unaligned(ptr as *const T) })
+    Some(arch::user_access(|| unsafe { core::ptr::read_unaligned(ptr as *const T) }))
 }
 
 /// Copy `v` to user memory in the *current* address space.
@@ -52,8 +59,19 @@ fn write_user<T: Copy>(ptr: u64, v: T) -> bool {
     if !mm::user_range_ok(cur_pml4(), ptr, size_of::<T>() as u64, true) {
         return false;
     }
-    unsafe { core::ptr::write_unaligned(ptr as *mut T, v) };
+    arch::user_access(|| unsafe { core::ptr::write_unaligned(ptr as *mut T, v) });
     true
+}
+
+/// The tick at which a wait of `ms` milliseconds expires (0: never). Rounds
+/// up and adds one, because the current tick is already partly over: the
+/// wait lasts at least `ms`, and at most one tick (10 ms) longer.
+fn deadline(ms: u64) -> u64 {
+    if ms == TIMEOUT_NEVER {
+        return 0;
+    }
+    let ticks = ms.div_ceil(1000 / TIMER_HZ);
+    task::k().ticks.saturating_add(ticks).saturating_add(1)
 }
 
 fn valid_peer(tid: u64) -> bool {
@@ -62,9 +80,12 @@ fn valid_peer(tid: u64) -> bool {
         && !matches!(task::k().tasks[tid as usize].state, State::Free | State::Zombie)
 }
 
-fn send(dst: u64, uptr: u64, is_call: bool) -> u64 {
+fn send(dst: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     let k = task::k();
     let cur = k.current;
+    if is_call && timeout == 0 {
+        return E_INVAL; // a call always waits for its reply
+    }
     // A crashed task that is being restarted is still a valid destination:
     // the sender blocks below and the new instance picks the message up.
     let restarting = (dst as usize) < MAX_TASKS && task::restarting(dst as usize);
@@ -76,10 +97,14 @@ fn send(dst: u64, uptr: u64, is_call: bool) -> u64 {
     }
     let Some(mut msg) = read_user::<Message>(uptr) else { return E_FAULT };
     msg.sender = cur as u64;
-    k.ipc_messages += 1;
 
     let d = &mut k.tasks[dst as usize];
-    if d.state == State::Receiving && (d.target == ANY || d.target == cur as u64) {
+    let receiving = d.state == State::Receiving && (d.target == ANY || d.target == cur as u64);
+    if !receiving && timeout == 0 {
+        return E_TIMEOUT;
+    }
+    k.ipc_messages += 1;
+    if receiving {
         // Receiver is already waiting: hand the message over directly.
         d.msg = msg;
         d.status = 0;
@@ -99,10 +124,11 @@ fn send(dst: u64, uptr: u64, is_call: bool) -> u64 {
         me.is_call = is_call;
     }
     k.tasks[cur].status = 0;
+    k.tasks[cur].deadline = deadline(timeout);
     task::schedule();
 
-    // Woken: the message was taken (and, for call, replied to), or the
-    // peer died.
+    // Woken: the message was taken (and, for call, replied to), the peer
+    // died, or the timeout expired.
     let me = &task::k().tasks[cur];
     if me.status != 0 {
         return me.status;
@@ -113,7 +139,7 @@ fn send(dst: u64, uptr: u64, is_call: bool) -> u64 {
     0
 }
 
-fn recv(from: u64, uptr: u64) -> u64 {
+fn recv(from: u64, uptr: u64, timeout: u64) -> u64 {
     let k = task::k();
     let cur = k.current;
     if !mm::user_range_ok(cur_pml4(), uptr, MSG_SIZE, true) {
@@ -165,12 +191,16 @@ fn recv(from: u64, uptr: u64) -> u64 {
     if from != ANY && from < IRQ_SENDER_BASE && !valid_peer(from) {
         return E_DEAD;
     }
+    if timeout == 0 {
+        return E_TIMEOUT;
+    }
 
     // 3. Block.
     let me = &mut k.tasks[cur];
     me.state = State::Receiving;
     me.target = from;
     me.status = 0;
+    me.deadline = deadline(timeout);
     task::schedule();
 
     let me = &task::k().tasks[cur];
@@ -198,6 +228,18 @@ fn reply(dst: u64, uptr: u64) -> u64 {
     d.msg = msg;
     d.status = 0;
     d.state = State::Ready;
+    0
+}
+
+/// Block for at least `ms` milliseconds; 0 just yields.
+fn sleep(ms: u64) -> u64 {
+    if ms != 0 && ms != TIMEOUT_NEVER {
+        let k = task::k();
+        let me = &mut k.tasks[k.current];
+        me.state = State::Sleeping;
+        me.deadline = deadline(ms);
+    }
+    task::schedule();
     0
 }
 
@@ -229,6 +271,7 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
             State::Receiving => TASK_RECEIVING,
             State::WaitReply => TASK_WAIT_REPLY,
             State::Zombie => TASK_ZOMBIE,
+            State::Sleeping => TASK_SLEEPING,
         },
         name: t.name,
         cpu_ticks: t.cpu_ticks,

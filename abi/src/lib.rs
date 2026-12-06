@@ -68,7 +68,8 @@ pub struct BootInfo {
 pub const BOOTINFO_MAGIC: u64 = 0x4B49_4C4E_424F_4F54; // "KILNBOOT"
 
 // ---------------------------------------------------------------------------
-// System calls (int 0x80; rax = number, rdi/rsi = args, result in rax)
+// System calls (`syscall`; rax = number, rdi/rsi/rdx = args, result in rax;
+// rcx and r11 are clobbered, everything else is preserved)
 // ---------------------------------------------------------------------------
 
 pub const SYS_SEND: u64 = 0;
@@ -81,6 +82,11 @@ pub const SYS_IRQ_REGISTER: u64 = 6;
 pub const SYS_TASK_INFO: u64 = 7;
 pub const SYS_SYSINFO: u64 = 8;
 pub const SYS_MAP_FRAMEBUFFER: u64 = 9;
+pub const SYS_SLEEP: u64 = 10;
+
+/// Timeout argument (milliseconds) of send / recv / call: block for as long
+/// as it takes. A timeout of 0 means "don't block" (not allowed for call).
+pub const TIMEOUT_NEVER: u64 = u64::MAX;
 
 /// `recv` from any sender.
 pub const ANY: u64 = u64::MAX;
@@ -93,6 +99,8 @@ pub const E_DEAD: u64 = -2i64 as u64;
 pub const E_FAULT: u64 = -3i64 as u64;
 pub const E_PERM: u64 = -4i64 as u64;
 pub const E_NOT_WAITING: u64 = -5i64 as u64;
+/// The timeout passed to send / recv / call expired first.
+pub const E_TIMEOUT: u64 = -6i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0
@@ -145,6 +153,7 @@ pub const TASK_SENDING: u64 = 3;
 pub const TASK_RECEIVING: u64 = 4;
 pub const TASK_WAIT_REPLY: u64 = 5;
 pub const TASK_ZOMBIE: u64 = 6;
+pub const TASK_SLEEPING: u64 = 7;
 
 pub fn task_state_name(s: u64) -> &'static str {
     match s {
@@ -155,6 +164,7 @@ pub fn task_state_name(s: u64) -> &'static str {
         TASK_RECEIVING => "recv-blocked",
         TASK_WAIT_REPLY => "reply-blocked",
         TASK_ZOMBIE => "zombie",
+        TASK_SLEEPING => "sleeping",
         _ => "?",
     }
 }
@@ -192,6 +202,9 @@ pub const TID_IDLE: u64 = 0;
 pub const TID_CONSOLE: u64 = 1;
 pub const TID_PING: u64 = 2;
 pub const TID_GLAZE: u64 = 3;
+
+/// Ping server: a message with this label gets no reply (for timeout tests).
+pub const PING_NO_REPLY: u64 = u64::MAX;
 
 // Console server protocol (message labels).
 pub const CON_WRITE: u64 = 1;

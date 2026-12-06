@@ -4,7 +4,7 @@ use crate::KCell;
 use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
 use crate::mm::{self, PAGE, PTE_NX, PTE_U, PTE_W};
 use crate::trap::TrapFrame;
-use abi::{Framebuffer, Message, E_DEAD};
+use abi::{Framebuffer, Message, E_DEAD, E_TIMEOUT};
 use core::mem::size_of;
 
 pub const MAX_TASKS: usize = 16;
@@ -27,6 +27,8 @@ pub enum State {
     WaitReply,
     /// Dead, waiting to be cleaned up (and possibly restarted).
     Zombie,
+    /// In `sleep` until `deadline`.
+    Sleeping,
 }
 
 pub struct Task {
@@ -47,6 +49,10 @@ pub struct Task {
     pub is_call: bool,
     pub status: u64,
     pub irq_pending: u16,
+    /// Tick at which a blocked send/recv/call fails with E_TIMEOUT, or a
+    /// sleep ends; 0 = no timeout. Set every time the task blocks, and only
+    /// looked at while it is blocked, so a stale value is harmless.
+    pub deadline: u64,
 
     // Accounting
     pub cpu_ticks: u64,
@@ -68,6 +74,7 @@ impl Task {
         is_call: false,
         status: 0,
         irq_pending: 0,
+        deadline: 0,
         cpu_ticks: 0,
         restarts: 0,
         user_pages: 0,
@@ -394,7 +401,26 @@ pub fn timer_tick() {
     let kk = k();
     kk.ticks += 1;
     kk.tasks[kk.current].cpu_ticks += 1;
+    expire_timeouts(kk.ticks);
     schedule();
+}
+
+/// Wake tasks whose IPC timeout or sleep has run out.
+fn expire_timeouts(now: u64) {
+    for t in k().tasks.iter_mut() {
+        if t.deadline == 0 || t.deadline > now {
+            continue;
+        }
+        match t.state {
+            // The other side never sees it: a sender is simply no longer
+            // blocked on it, and a late reply gets E_NOT_WAITING.
+            State::Sending | State::Receiving | State::WaitReply => t.status = E_TIMEOUT,
+            State::Sleeping => t.status = 0,
+            _ => continue,
+        }
+        t.state = State::Ready;
+        t.deadline = 0;
+    }
 }
 
 /// A hardware interrupt for a user driver: deliver it as a message, or

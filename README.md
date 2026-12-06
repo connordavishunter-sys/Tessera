@@ -51,9 +51,11 @@ make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "
 ```
 
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
-order: boot, shell basics, `ps`/`stats`, a 5000-call IPC benchmark, crash and
-exit restarts, NX on the user stack and read-only user text, a check that
-free memory is back to its boot value after seven restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
+order: boot, shell basics, `ps`/`stats`, a 5000-call IPC benchmark, register
+preservation across 20000 system calls, IPC timeouts and `sleep`, crash and
+exit restarts, NX on the user stack, read-only user text, the removed
+`int 0x80` gate, a check that free memory is back to its boot value after
+eight restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
 timeout. The full serial output goes to `build/test-serial.log`.
 
@@ -65,7 +67,10 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
 | `stats` | uptime, free memory, context switches, IPC and syscall counts |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
-| `crash [kernel\|nx\|wx]` | glaze faults on purpose (reads kernel memory, runs code on its stack, or writes to its own code); the kernel kills and respawns it |
+| `sleep <ms>` | sleeps and shows how long it took |
+| `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
+| `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
+| `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
 | `reboot`, `poweroff` | sent to the console driver, which owns those I/O ports |
 
@@ -119,29 +124,47 @@ struct definitions. It does the following:
   each ELF segment: text is read-only and executable, rodata is read-only,
   and data, bss, stacks and the direct map are no-execute. CR0.WP makes
   read-only pages apply to the kernel too. SMEP stops the kernel from ever
-  executing a user page. QEMU's default CPU lacks SMEP, so the Makefile passes
-  `-cpu qemu64,+smep`; the kernel enables SMEP only if CPUID reports it. Each
+  executing a user page, and SMAP from touching one outside the two checked
+  copy functions in `syscall.rs` (which bracket the copy with `stac`/`clac`).
+  QEMU's default CPU lacks both, so the Makefile passes
+  `-cpu qemu64,+smep,+smap`; the kernel enables each only if CPUID reports it. Each
   16 KiB kernel stack sits above an unmapped guard page. An overflow becomes a
-  double fault on its own IST stack, which panics and names the task.
+  double fault on its own IST stack, which panics and names the task. NMI and
+  machine checks also get an IST stack, because they can arrive in the first
+  instructions of `syscall_entry`, before it has left the user stack.
 - **Scheduling.** The PIT runs at 100 Hz and drives preemptive round-robin
   scheduling. Each task has its own kernel stack, and `switch_context` swaps
   callee-saved registers xv6-style. The idle task runs `sti; hlt` in ring 0.
 - **Kernel concurrency.** The kernel itself never runs with interrupts
   enabled, because every IDT entry is an interrupt gate. This single-CPU model
   is why global state is just `KCell<T>`.
-- **System calls.** System calls use `int 0x80`. `rax` holds the number,
-  `rdi` and `rsi` hold the arguments, and the result comes back in `rax`.
+- **System calls.** System calls use `syscall`/`sysret`. `rax` holds the
+  number, `rdi`, `rsi` and `rdx` hold the arguments, and the result comes back
+  in `rax`. `rcx` and `r11` are clobbered (the CPU uses them for the return
+  address and flags), and every other register is preserved. The entry stub
+  builds the same trap frame an interrupt would, so blocking and context
+  switches work the same either way. It returns with `sysretq`, or with
+  `iretq` if the return address isn't a canonical user address. There is no
+  `int 0x80` gate any more.
 
 | # | call | |
 |---|---|---|
-| 0 | `send(dst, msg)` | blocks until `dst` receives |
-| 1 | `recv(from or ANY, msg)` | blocks until a message or IRQ arrives, returns the sender |
-| 2 | `call(dst, msg)` | send, then wait for the reply as one operation |
+| 0 | `send(dst, msg, timeout)` | blocks until `dst` receives |
+| 1 | `recv(from or ANY, msg, timeout)` | blocks until a message or IRQ arrives, returns the sender |
+| 2 | `call(dst, msg, timeout)` | send, then wait for the reply as one operation |
 | 3 | `reply(dst, msg)` | never blocks; `dst` must be waiting in `call` to us |
 | 4–5 | `yield`, `exit` | |
 | 6 | `irq_register(n)` | drivers only; IRQ *n* then arrives as a message from `0x1000 + n` |
 | 7–8 | `task_info`, `sysinfo` | for `ps` and `stats` |
 | 9 | `map_framebuffer` | drivers only |
+| 10 | `sleep(ms)` | blocks for at least `ms` milliseconds |
+
+Timeouts are in milliseconds, with the timer's 10 ms resolution: a wait lasts
+at least the timeout and at most one tick longer. `TIMEOUT_NEVER` waits
+forever. 0 fails with `E_TIMEOUT` instead of blocking, which isn't allowed for
+`call`. A `call` timeout covers the whole operation, reply included. If it
+expires after the server took the message, the server's late `reply` gets
+`E_NOT_WAITING`.
 
 **IPC** is synchronous and rendezvous-based, in the style of L4/QNX, with
 fixed 256-byte messages copied by the kernel. A server does `recv(ANY)`

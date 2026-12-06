@@ -56,6 +56,9 @@ fn write_cr4(v: u64) {
 pub fn invlpg(va: u64) {
     unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack)) };
 }
+fn wrmsr(msr: u32, v: u64) {
+    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nomem, nostack)) };
+}
 fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
@@ -111,9 +114,14 @@ static TSS: KCell<Tss> = KCell::new(Tss {
 struct Gdt([u64; 7]);
 static GDT: KCell<Gdt> = KCell::new(Gdt([0; 7]));
 
+/// Stacks for interrupts that may arrive while rsp is not a good kernel
+/// stack: IST1 for double faults (e.g. a kernel stack overflow), IST2 for NMI
+/// and machine checks (which can hit between `syscall` and the switch to the
+/// kernel stack, while rsp is still the user's).
 #[repr(C, align(16))]
-struct DfStack([u8; 8192]);
-static DF_STACK: KCell<DfStack> = KCell::new(DfStack([0; 8192]));
+struct IstStack([u8; 8192]);
+static DF_STACK: KCell<IstStack> = KCell::new(IstStack([0; 8192]));
+static NMI_STACK: KCell<IstStack> = KCell::new(IstStack([0; 8192]));
 
 #[repr(C, packed)]
 struct DescPtr {
@@ -136,8 +144,8 @@ fn init_gdt() {
             tss.iomap[p as usize / 8] &= !(1 << (p % 8));
         }
     }
-    let df_top = DF_STACK.get().0.as_ptr() as u64 + 8192;
-    tss.ist[0] = df_top;
+    tss.ist[0] = DF_STACK.get().0.as_ptr() as u64 + 8192;
+    tss.ist[1] = NMI_STACK.get().0.as_ptr() as u64 + 8192;
 
     let base = tss as *const Tss as u64;
     let limit = (size_of::<Tss>() - 1) as u64;
@@ -179,9 +187,15 @@ fn init_gdt() {
     }
 }
 
-/// Kernel stack used when an interrupt arrives from user mode.
+unsafe extern "C" {
+    static mut syscall_kernel_rsp: u64;
+    fn syscall_entry();
+}
+
+/// Kernel stack used when an interrupt or system call arrives from user mode.
 pub fn set_kernel_stack(top: u64) {
     TSS.get().rsp0 = top;
+    unsafe { (&raw mut syscall_kernel_rsp).write(top) };
 }
 
 /// Grant or revoke access to `DRIVER_PORTS` for the task about to run.
@@ -213,7 +227,6 @@ static IDT: KCell<Idt> = KCell::new(Idt(
 
 unsafe extern "C" {
     static isr_table: [u64; 48];
-    fn isr_syscall();
     fn isr_spurious();
 }
 
@@ -232,9 +245,14 @@ fn set_gate(v: usize, handler: u64, dpl: u8, ist: u8) {
 fn init_idt() {
     for v in 0..48 {
         let h = unsafe { isr_table[v] };
-        set_gate(v, h, 0, if v == 8 { 1 } else { 0 });
+        let ist = match v {
+            8 => 1,      // double fault
+            2 | 18 => 2, // NMI, machine check
+            _ => 0,
+        };
+        set_gate(v, h, 0, ist);
     }
-    set_gate(0x80, isr_syscall as *const () as u64, 3, 0); // callable from ring 3
+    // No gate is callable from ring 3: system calls use `syscall`.
     set_gate(0xFF, isr_spurious as *const () as u64, 0, 0);
     let ptr = DescPtr { limit: (size_of::<Idt>() - 1) as u16, base: IDT.get() as *const _ as u64 };
     unsafe { asm!("lidt [{}]", in(reg) &ptr) };
@@ -330,9 +348,46 @@ fn init_apic() {
 // ---------------------------------------------------------------------------
 
 const EFER: u32 = 0xC000_0080;
+const EFER_SCE: u64 = 1 << 0;
 const EFER_NXE: u64 = 1 << 11;
+const STAR: u32 = 0xC000_0081;
+const LSTAR: u32 = 0xC000_0082;
+const FMASK: u32 = 0xC000_0084;
 const CR0_WP: u64 = 1 << 16;
 const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+pub const RFLAGS_AC: u64 = 1 << 18;
+
+static SMAP: KCell<bool> = KCell::new(false);
+
+pub fn smap_enabled() -> bool {
+    *SMAP.get()
+}
+
+/// Run `f` with SMAP lifted, for the kernel's checked copies to and from
+/// user memory. Any other kernel access to a user page faults.
+#[inline(always)]
+pub fn user_access<R>(f: impl FnOnce() -> R) -> R {
+    // No `nomem`: these must stay ordered with the accesses in `f`.
+    if smap_enabled() {
+        unsafe { asm!("stac", options(nostack)) };
+    }
+    let r = f();
+    if smap_enabled() {
+        unsafe { asm!("clac", options(nostack)) };
+    }
+    r
+}
+
+/// Clear EFLAGS.AC on kernel entry: an interrupt gate keeps the user's AC,
+/// which would otherwise switch SMAP off for the kernel. (`syscall` clears
+/// it through FMASK.)
+#[inline(always)]
+pub fn clac_on_entry() {
+    if smap_enabled() {
+        unsafe { asm!("clac", options(nostack)) };
+    }
+}
 
 /// Is the no-execute page bit usable? The loader turns EFER.NXE on when the
 /// CPU has it (it needs it for the kernel's own W^X mappings).
@@ -340,32 +395,58 @@ pub fn nx_enabled() -> bool {
     rdmsr(EFER) & EFER_NXE != 0
 }
 
-fn cpu_has_smep() -> bool {
+/// CPUID leaf 7 (structured extended features), EBX.
+fn cpuid7_ebx() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     #[allow(unused_unsafe)]
     unsafe {
-        __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 7) != 0
+        if __cpuid(0).eax >= 7 { __cpuid_count(7, 0).ebx } else { 0 }
     }
 }
 
 /// CR0.WP makes read-only pages read-only for the kernel too (kernel text,
-/// rodata). SMEP makes the CPU fault if the kernel ever executes a user page.
+/// rodata). SMEP makes the CPU fault if the kernel ever executes a user page,
+/// SMAP if it touches one outside `user_access`.
 fn init_protection() {
     write_cr0(read_cr0() | CR0_WP);
-    let smep = cpu_has_smep();
+    let ebx = cpuid7_ebx();
+    let (smep, smap) = (ebx & (1 << 7) != 0, ebx & (1 << 20) != 0);
+    let mut cr4 = read_cr4();
     if smep {
-        write_cr4(read_cr4() | CR4_SMEP);
+        cr4 |= CR4_SMEP;
     }
+    if smap {
+        cr4 |= CR4_SMAP;
+    }
+    write_cr4(cr4);
+    *SMAP.get() = smap;
     let on = |b| if b { "on" } else { "off (not supported by this CPU)" };
-    kprintln!("kiln: NX {}, SMEP {}, kernel write protection on", on(nx_enabled()), on(smep));
+    kprintln!(
+        "kiln: NX {}, SMEP {}, SMAP {}, kernel write protection on",
+        on(nx_enabled()),
+        on(smep),
+        on(smap)
+    );
+}
+
+/// `syscall` / `sysret`. STAR picks the segments: kernel CS = 0x08 (SS =
+/// 0x10); sysret uses base 0x10, so SS = 0x18|3 and CS = 0x20|3, which is
+/// why the GDT has user data before user code.
+fn init_syscall() {
+    wrmsr(STAR, (0x10 << 48) | (KCODE << 32));
+    wrmsr(LSTAR, syscall_entry as *const () as u64);
+    // Cleared on entry: TF, IF, DF, AC.
+    wrmsr(FMASK, 1 << 8 | 1 << 9 | 1 << 10 | RFLAGS_AC);
+    wrmsr(EFER, rdmsr(EFER) | EFER_SCE);
 }
 
 pub fn init() {
     init_protection();
     init_gdt();
     init_idt();
+    init_syscall();
     init_apic();
     init_pic();
     init_pit();
-    kprintln!("kiln: GDT/TSS/IDT loaded, PIC remapped, PIT at {} Hz", TIMER_HZ);
+    kprintln!("kiln: GDT/TSS/IDT loaded, syscall/sysret on, PIC remapped, PIT at {} Hz", TIMER_HZ);
 }

@@ -7,8 +7,8 @@
 
 QEMU   ?= qemu-system-x86_64
 MEMORY ?= 256M
-# QEMU's default qemu64 CPU has NX but not SMEP; ask for it.
-QEMU_CPU ?= qemu64,+smep
+# QEMU's default qemu64 CPU has NX but not SMEP or SMAP; ask for them.
+QEMU_CPU ?= qemu64,+smep,+smap
 
 # OVMF (UEFI firmware for QEMU), CODE:VARS pairs for common distributions.
 OVMF_PAIRS := \

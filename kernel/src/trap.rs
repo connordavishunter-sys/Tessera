@@ -46,10 +46,11 @@ const EXCEPTIONS: [&str; 32] = [
 
 #[unsafe(no_mangle)]
 extern "C" fn trap_handler(f: &mut TrapFrame) {
+    arch::clac_on_entry();
     match f.vector {
         0..=31 => exception(f),
         v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => irq((v - IRQ_BASE) as u8),
-        0x80 => syscall::dispatch(f),
+        0x80 => syscall::dispatch(f), // pushed by syscall_entry
         _ => {} // APIC spurious
     }
 }
@@ -82,16 +83,20 @@ fn exception(f: &mut TrapFrame) {
     let detail = if f.vector == 14 {
         let cr2 = arch::read_cr2();
         let (present, write) = (f.error & 1 != 0, f.error & 2 != 0);
+        let kernel_on_user_page = f.cs & 3 == 0 && cr2 < crate::mm::USER_TOP && present;
         let why = if f.error & 8 != 0 {
             "reserved bit set in page table"
         } else if f.error & 0x10 != 0 {
             if !present {
                 "instruction fetch from unmapped page"
-            } else if f.cs & 3 == 0 && cr2 < crate::mm::USER_TOP {
+            } else if kernel_on_user_page {
                 "kernel instruction fetch from a user page (SMEP)"
             } else {
                 "instruction fetch from non-executable page"
             }
+        } else if kernel_on_user_page && arch::smap_enabled() && f.rflags & arch::RFLAGS_AC == 0 {
+            // Outside user_access(), so SMAP faults whatever the page allows.
+            if write { "kernel write to a user page (SMAP)" } else { "kernel read of a user page (SMAP)" }
         } else {
             match (present, write) {
                 (true, false) => "protection violation on read",

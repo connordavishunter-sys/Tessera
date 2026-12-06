@@ -65,7 +65,6 @@ ISR_NOERR 44
 ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
-ISR_NOERR 128
 ISR_NOERR 255
 
 isr_common:
@@ -108,6 +107,71 @@ trap_return:
     pop rax
     add rsp, 16          // vector + error code
     iretq
+
+// `syscall` lands here (IA32_LSTAR). The CPU has put the user rip in rcx and
+// rflags in r11, and cleared IF/DF/TF/AC (IA32_FMASK), but rsp is still the
+// user stack. Build the same TrapFrame an `int` would have, so the rest of
+// the kernel (dispatch, blocking, context switches) can't tell the
+// difference, then return with sysretq.
+//
+// The scratch slot for the user rsp is safe: one CPU, interrupts are off,
+// and NMI / #MC / #DF run on their own IST stacks.
+.global syscall_entry
+syscall_entry:
+    mov [rip + syscall_user_rsp], rsp
+    mov rsp, [rip + syscall_kernel_rsp]
+    push 0x1b                       // ss = user data | 3
+    push qword ptr [rip + syscall_user_rsp]
+    push r11                        // rflags
+    push 0x23                       // cs = user code | 3
+    push rcx                        // rip
+    push 0                          // error code
+    push 0x80                       // vector: system call
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    call trap_handler
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16                     // vector + error code
+    // rsp -> rip, cs, rflags, rsp, ss. sysret with a non-canonical rip
+    // faults in ring 0 on the user stack, so leave that case to iretq.
+    mov rcx, [rsp]
+    mov r11, rcx
+    shr r11, 47
+    jnz 1f
+    mov r11, [rsp + 16]
+    and r11, ~0x3000                // IOPL 0
+    or r11, 0x200                   // IF on
+    mov rsp, [rsp + 24]
+    sysretq
+1:  iretq
 
 // switch_context(old_rsp: *mut u64 [rdi], new_rsp: u64 [rsi])
 // Saves callee-saved registers on the current kernel stack, stores the stack
@@ -183,7 +247,14 @@ isr_table:
     .quad isr_46
     .quad isr_47
 
-.global isr_syscall
-.set isr_syscall, isr_128
+// Kernel stack top for syscall_entry (kept equal to TSS.rsp0), and a
+// scratch slot for the user rsp.
+.section .bss
+.balign 8
+.global syscall_kernel_rsp
+syscall_kernel_rsp: .zero 8
+syscall_user_rsp:   .zero 8
+
+.section .text
 .global isr_spurious
 .set isr_spurious, isr_255

@@ -101,6 +101,16 @@ fn run(cmdline: &str) {
         "stats" | "uptime" | "mem" => stats(),
         "ping" => ping(parts.next().and_then(|s| s.parse().ok()).unwrap_or(10_000)),
         "crash" => crash(parts.next().unwrap_or("kernel")),
+        "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
+            Some(ms) => {
+                let t0 = now_ms();
+                sleep(ms);
+                println!("slept {} ms (asked for {})", now_ms() - t0, ms);
+            }
+            None => println!("usage: sleep <ms>"),
+        },
+        "timeout" => timeouts(),
+        "regs" => regs(parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000)),
         "exit" => {
             println!("bye (the kernel will restart me)");
             exit();
@@ -122,10 +132,14 @@ fn help() {
     println!("  ps              list tasks");
     println!("  stats           uptime, memory and IPC counters");
     println!("  ping [n]        time n IPC round trips to the ping server");
+    println!("  sleep <ms>      sleep, and show how long it took");
+    println!("  timeout         try IPC timeouts: recv, a call nobody answers, a poll");
+    println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
     println!("                    nx      run code on the stack (NX)");
     println!("                    wx      write to my own code (read-only text)");
+    println!("                    int80   use the removed int 0x80 syscall gate");
     println!("  exit            exit glaze (it gets restarted)");
     println!("  reboot          reset the machine");
     println!("  poweroff        power off (QEMU)");
@@ -199,6 +213,80 @@ fn ping(n: u64) {
     );
 }
 
+/// Milliseconds since boot, at the timer's 10 ms resolution.
+fn now_ms() -> u64 {
+    let mut si = SysInfo::default();
+    sysinfo(&mut si);
+    si.ticks * 1000 / si.hz
+}
+
+fn timeouts() {
+    let mut m = Message::new(0);
+    let show = |what: &str, r: u64, t0: u64| {
+        let res = if r == E_TIMEOUT { "timed out" } else if is_err(r) { "failed" } else { "returned" };
+        println!("{:<40} {} after {} ms (result {:#x})", what, res, now_ms() - t0, r);
+    };
+
+    // Nobody ever sends to glaze.
+    let t0 = now_ms();
+    let r = recv_timeout(ANY, &mut m, 50);
+    show("recv from anyone, 50 ms timeout:", r, t0);
+
+    // The ping server drops PING_NO_REPLY messages without replying.
+    m.label = PING_NO_REPLY;
+    let t0 = now_ms();
+    let r = call_timeout(TID_PING, &mut m, 100);
+    show("call with no reply, 100 ms timeout:", r, t0);
+
+    let t0 = now_ms();
+    let r = recv_timeout(ANY, &mut m, 0);
+    show("recv poll (0 ms):", r, t0);
+
+    // The server is fine afterwards; its dropped call doesn't linger.
+    m.label = 41;
+    let r = call_timeout(TID_PING, &mut m, 1000);
+    println!("ping server still answers: {}", if r == 0 && m.label == 42 { "yes" } else { "no" });
+}
+
+/// Fill every general-purpose register (except rsp, and rax/rcx/r11, which
+/// `syscall` uses) with a pattern, make a system call, and compare.
+fn regs(n: u64) {
+    const NAMES: [&str; 12] = ["rbx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r12", "r13", "r14", "r15"];
+    for i in 0..n {
+        let want: [u64; 12] = core::array::from_fn(|r| 0x5A5A_0000_0000_0000 ^ (i << 8) ^ r as u64);
+        let mut got = want;
+        let p = got.as_mut_ptr();
+        // rbx and rbp can't be asm operands, so the block loads and stores
+        // all twelve itself. `p` comes in r15 (loaded last) and is kept on
+        // the stack across the call.
+        unsafe {
+            core::arch::asm!(
+                "push rbx", "push rbp", "push r15",
+                "mov rbx, [r15]", "mov rdx, [r15+8]", "mov rsi, [r15+16]", "mov rdi, [r15+24]",
+                "mov rbp, [r15+32]", "mov r8, [r15+40]", "mov r9, [r15+48]", "mov r10, [r15+56]",
+                "mov r12, [r15+64]", "mov r13, [r15+72]", "mov r14, [r15+80]", "mov r15, [r15+88]",
+                "syscall",
+                "mov rax, [rsp]",
+                "mov [rax], rbx", "mov [rax+8], rdx", "mov [rax+16], rsi", "mov [rax+24], rdi",
+                "mov [rax+32], rbp", "mov [rax+40], r8", "mov [rax+48], r9", "mov [rax+56], r10",
+                "mov [rax+64], r12", "mov [rax+72], r13", "mov [rax+80], r14", "mov [rax+88], r15",
+                "pop r15", "pop rbp", "pop rbx",
+                inout("r15") p => _,
+                inout("rax") SYS_YIELD => _,
+                out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _, out("r8") _, out("r9") _,
+                out("r10") _, out("r11") _, out("r12") _, out("r13") _, out("r14") _,
+            );
+        }
+        for r in 0..12 {
+            if got[r] != want[r] {
+                println!("regs: {} changed across system call {}: {:#x} -> {:#x}", NAMES[r], i, want[r], got[r]);
+                return;
+            }
+        }
+    }
+    println!("regs: {} system calls preserved all 12 registers", n);
+}
+
 fn crash(what: &str) {
     match what {
         "kernel" => {
@@ -223,6 +311,11 @@ fn crash(what: &str) {
             unsafe { core::ptr::write_volatile(addr, 0xC3) };
             println!("wrote to code?! text is writable");
         }
-        _ => println!("crash: unknown kind '{}' (kernel, nx or wx)", what),
+        "int80" => {
+            println!("trying the old int 0x80 system call gate...");
+            unsafe { core::arch::asm!("int 0x80", in("rax") SYS_YIELD) };
+            println!("int 0x80 still works?! the gate should be gone");
+        }
+        _ => println!("crash: unknown kind '{}' (kernel, nx, wx or int80)", what),
     }
 }
