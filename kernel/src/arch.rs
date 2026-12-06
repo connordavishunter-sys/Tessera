@@ -29,6 +29,14 @@ pub fn read_cr3() -> u64 {
 pub fn write_cr3(v: u64) {
     unsafe { asm!("mov cr3, {}", in(reg) v, options(nostack)) };
 }
+/// QEMU's `isa-debug-exit` device (enabled by `make test`): writing `code`
+/// makes QEMU exit with status `(code << 1) | 1`. Without the device the
+/// write goes nowhere and the caller carries on.
+pub const QEMU_EXIT_PORT: u16 = 0xF4;
+pub fn qemu_exit(code: u8) {
+    outb(QEMU_EXIT_PORT, code);
+}
+
 fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)) };

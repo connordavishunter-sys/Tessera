@@ -43,6 +43,20 @@ You can type into either one.
 The Makefile looks for OVMF in the usual distro paths. To point it somewhere
 else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
 
+### Tests
+
+```bash
+make test                       # boot headless, drive glaze over serial, check the output
+make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
+```
+
+`tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
+order: boot, shell basics, `ps`/`stats`, a 5000-call IPC benchmark, crash and
+exit restarts, a check that free memory is back to its boot value after five
+restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
+panic ends the run right away (QEMU exit status 33) instead of waiting for a
+timeout. The full serial output goes to `build/test-serial.log`.
+
 ### glaze commands
 
 | command | what it shows |

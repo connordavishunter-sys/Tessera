@@ -3,6 +3,7 @@
 #   make            build build/esp/EFI/BOOT/BOOTX64.EFI
 #   make run        QEMU window (framebuffer) + serial console in this terminal
 #   make run-serial headless: serial console only (quit with Ctrl-A then X)
+#   make test       boot headless and drive glaze through tools/qemu_test.py
 
 QEMU   ?= qemu-system-x86_64
 MEMORY ?= 256M
@@ -30,7 +31,7 @@ QEMU_ARGS = -machine q35 -m $(MEMORY) -net none \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:$(ESP)
 
-.PHONY: all user kernel boot run run-serial check-ovmf clean
+.PHONY: all user kernel boot run run-serial test check-ovmf clean
 
 all: $(EFI)
 
@@ -59,6 +60,14 @@ run: all build/OVMF_VARS.fd
 
 run-serial: all build/OVMF_VARS.fd
 	$(QEMU) $(QEMU_ARGS) -display none -serial mon:stdio
+
+# A fresh copy of the UEFI variable store each run, so tests start the same way.
+# TEST_ARGS goes to the runner, e.g. make test TEST_ARGS="-k crash".
+test: all | check-ovmf
+	mkdir -p build
+	cp $(OVMF_VARS) build/test-OVMF_VARS.fd
+	python3 tools/qemu_test.py --qemu $(QEMU) --memory $(MEMORY) \
+	  --ovmf-code $(OVMF_CODE) --ovmf-vars build/test-OVMF_VARS.fd --esp $(ESP) $(TEST_ARGS)
 
 clean:
 	cd user && cargo clean

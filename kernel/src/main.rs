@@ -58,6 +58,9 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     kprintln!("\n*** KERNEL PANIC: {}", info);
+    // Under `make test`, end the run now (QEMU exit status 33) instead of
+    // leaving the harness to wait for its timeout.
+    arch::qemu_exit(0x10);
     loop {
         unsafe { core::arch::asm!("cli; hlt") };
     }

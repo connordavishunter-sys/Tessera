@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Boot kiln in QEMU and drive the glaze shell over the serial port.
+
+Run it through `make test`, which builds the image and passes the QEMU and
+OVMF paths. The whole suite shares one boot (booting is the slow part), so
+the tests run in order and later ones may rely on earlier ones; the run stops
+at the first failure.
+
+QEMU runs headless with COM1 on our stdin/stdout and an `isa-debug-exit`
+device, so a kernel panic ends the run right away (exit status 33) instead of
+hanging until a timeout. Everything QEMU prints goes to the log file.
+
+Exit status: 0 if every test passed, 1 otherwise.
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+import threading
+import time
+
+PROMPT = "kiln> "
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+PANIC_EXIT = (0x10 << 1) | 1  # kernel: arch::qemu_exit(0x10)
+
+
+class TestFailure(Exception):
+    pass
+
+
+class Machine:
+    """A running QEMU whose serial output we can wait on and type into."""
+
+    def __init__(self, cmd, log_path):
+        self.log = open(log_path, "wb")
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        self.raw = ""  # everything received, decoded
+        self.pos = 0  # how far into the cleaned text expect() has consumed
+        self.cond = threading.Condition()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        while True:
+            chunk = self.proc.stdout.read1(4096)
+            if not chunk:
+                break
+            self.log.write(chunk)
+            self.log.flush()
+            with self.cond:
+                self.raw += chunk.decode("utf-8", "replace")
+                self.cond.notify_all()
+        with self.cond:
+            self.cond.notify_all()
+
+    def text(self):
+        """All output so far, without colour codes or carriage returns."""
+        return ANSI.sub("", self.raw).replace("\r", "")
+
+    def expect(self, pattern, timeout=15.0):
+        """Wait for `pattern` (a regex) after the last match; consume up to it."""
+        rx = re.compile(pattern)
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while True:
+                text = self.text()
+                if "KERNEL PANIC" in text[self.pos:]:
+                    # The kernel exits QEMU right after printing; wait for
+                    # that so the whole message is in the report.
+                    self.cond.wait_for(lambda: not self.reader.is_alive(), timeout=3)
+                    raise TestFailure("kernel panic:\n" + self.tail())
+                m = rx.search(text, self.pos)
+                if m:
+                    self.pos = m.end()
+                    return m
+                if self.proc.poll() is not None and not self.reader.is_alive():
+                    raise TestFailure(
+                        f"QEMU exited (status {self.proc.returncode}) while waiting for "
+                        f"{pattern!r}\n" + self.tail()
+                    )
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TestFailure(f"timed out waiting for {pattern!r}\n" + self.tail())
+                self.cond.wait(min(left, 0.5))
+
+    def type(self, s):
+        """Type `s` on COM1 (the console driver turns \\r into \\n)."""
+        self.proc.stdin.write(s.encode())
+        self.proc.stdin.flush()
+
+    def run(self, cmd, timeout=15.0):
+        """Run a glaze command and return what it printed before the next prompt."""
+        self.type(cmd + "\r")
+        self.expect(re.escape(cmd) + "\n", timeout)  # glaze's echo of the line
+        start = self.pos
+        m = self.expect(re.escape(PROMPT), timeout)
+        return self.text()[start : m.start()]
+
+    def wait_exit(self, timeout):
+        try:
+            return self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            raise TestFailure(f"QEMU still running after {timeout} s\n" + self.tail())
+
+    def tail(self, lines=25):
+        t = self.text().rstrip("\n").split("\n")
+        return "\n".join("    | " + l for l in t[-lines:])
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self.reader.join(2)
+        self.log.close()
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def check(cond, msg, output=None):
+    if not cond:
+        if output is not None:
+            msg += "\n" + "\n".join("    | " + l for l in output.rstrip("\n").split("\n"))
+        raise TestFailure(msg)
+
+
+def ps(m):
+    """Run `ps` and return {name: (tid, state, pages, restarts)}."""
+    out = m.run("ps")
+    rows = {}
+    for line in out.split("\n"):
+        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+[\d.]+\s+(\d+)\s+(\d+)\s*$", line)
+        if f:
+            rows[f[2]] = (int(f[1]), f[3], int(f[4]), int(f[5]))
+    check(rows, "ps printed no task rows", out)
+    return rows
+
+
+def free_kib(m):
+    out = m.run("stats")
+    f = re.search(r"memory\s+(\d+) KiB free of (\d+) KiB", out)
+    check(f, "stats printed no memory line", out)
+    return int(f[1])
+
+
+# ---------------------------------------------------------------------------
+# Tests (in order; they share one boot)
+# ---------------------------------------------------------------------------
+
+
+def test_boot(m, st):
+    m.expect(r"kiln: microkernel booting", timeout=st.boot_timeout)
+    for task in ("console", "ping", "glaze"):
+        m.expect(rf"kiln: started task \d+ '{task}'")
+    m.expect(r"kiln: starting scheduler")
+    m.expect(r"Type 'help' for a list of commands\.")
+    m.expect(re.escape(PROMPT))
+
+
+def test_echo(m, st):
+    out = m.run("echo hello   kiln world")
+    check(out == "hello kiln world\n", "echo output wrong", out)
+
+
+def test_unknown_command(m, st):
+    out = m.run("frobnicate")
+    check("frobnicate: command not found" in out, "no 'command not found'", out)
+
+
+def test_ctrl_c_cancels_line(m, st):
+    m.type("echo never\x03")
+    m.expect(r"\^C\n")
+    m.expect(re.escape(PROMPT))
+    out = m.run("echo after")
+    check(out == "after\n", "line after ^C wrong", out)
+
+
+def test_help(m, st):
+    out = m.run("help")
+    for cmd in ("echo", "ps", "stats", "ping", "crash", "exit", "poweroff"):
+        check(re.search(rf"^\s+{cmd}\b", out, re.M), f"help does not list '{cmd}'", out)
+
+
+def test_ps(m, st):
+    rows = ps(m)
+    expect = {
+        "idle": (0, "ready"),
+        "console": (1, "recv-blocked"),
+        "ping": (2, "recv-blocked"),
+        "glaze": (3, "running"),
+    }
+    for name, (tid, state) in expect.items():
+        check(name in rows, f"ps has no '{name}' row: {rows}")
+        check(rows[name][:2] == (tid, state), f"ps '{name}' is {rows[name][:2]}, expected {(tid, state)}")
+        check(rows[name][3] == 0, f"'{name}' already restarted {rows[name][3]} times")
+    st.glaze_pages = rows["glaze"][2]
+
+
+def test_stats(m, st):
+    st.free_at_boot = free_kib(m)
+    out = m.run("stats")
+    for key in ("uptime", "ctx switches", "ipc messages", "syscalls"):
+        check(re.search(rf"^{key}\s+\d", out, re.M), f"stats has no '{key}'", out)
+    check(st.free_at_boot > 0, "no free memory reported")
+
+
+def test_ping_ipc(m, st):
+    out = m.run("ping 5000", timeout=60)
+    f = re.search(r"5000 round trips to task 2 in ~\d+ ms: (\d+) cycles per call\+reply", out)
+    check(f, "ping did not complete 5000 round trips", out)
+    st.info.append(f"ping: {f[1]} cycles per call+reply")
+
+
+def test_crash_restarts_glaze(m, st):
+    m.type("crash\r")
+    m.expect(r"reading kernel memory at 0xffffffff80000000")
+    m.expect(r"kiln: task 3 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
+    m.expect(r"kiln: restarted task 3 'glaze'")
+    m.expect(r"\[glaze restarted by the kernel, restart #1\]")
+    m.expect(re.escape(PROMPT))
+    check("isolation is broken" not in m.text(), "user mode read kernel memory")
+    rows = ps(m)
+    check(rows["glaze"][3] == 1, f"glaze restarts = {rows['glaze'][3]}, expected 1")
+    check(rows["glaze"][2] == st.glaze_pages, f"glaze has {rows['glaze'][2]} pages after restart, {st.glaze_pages} before")
+
+
+def test_exit_restarts_glaze(m, st):
+    m.type("exit\r")
+    m.expect(r"bye \(the kernel will restart me\)")
+    m.expect(r"kiln: restarted task 3 'glaze'")
+    m.expect(r"\[glaze restarted by the kernel, restart #2\]")
+    m.expect(re.escape(PROMPT))
+
+
+def test_ipc_after_restarts(m, st):
+    # The new glaze instance can still talk to the console and ping servers.
+    out = m.run("ping 100")
+    check("100 round trips" in out, "ping failed after glaze restarts", out)
+    rows = ps(m)
+    check(rows["console"][3] == 0 and rows["ping"][3] == 0, f"a server restarted: {rows}")
+
+
+def test_no_leak_across_restarts(m, st):
+    for _ in range(3):
+        m.type("crash\r")
+        m.expect(r"\[glaze restarted by the kernel, restart #\d+\]")
+        m.expect(re.escape(PROMPT))
+    free = free_kib(m)
+    check(free == st.free_at_boot, f"free memory {free} KiB after 5 restarts, {st.free_at_boot} KiB at boot")
+
+
+def test_poweroff(m, st):
+    m.type("poweroff\r")
+    status = m.wait_exit(15)
+    check("poweroff failed" not in m.text(), "glaze printed 'poweroff failed'")
+    check(status != PANIC_EXIT, "kernel panicked during poweroff\n" + m.tail())
+    check(status == 0, f"QEMU exited with status {status}, expected 0\n" + m.tail())
+
+
+TESTS = [
+    test_boot,
+    test_echo,
+    test_unknown_command,
+    test_ctrl_c_cancels_line,
+    test_help,
+    test_ps,
+    test_stats,
+    test_ping_ipc,
+    test_crash_restarts_glaze,
+    test_exit_restarts_glaze,
+    test_ipc_after_restarts,
+    test_no_leak_across_restarts,
+    test_poweroff,
+]
+
+
+class State:
+    def __init__(self, boot_timeout):
+        self.boot_timeout = boot_timeout
+        self.info = []
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--qemu", default="qemu-system-x86_64")
+    ap.add_argument("--ovmf-code", required=True)
+    ap.add_argument("--ovmf-vars", required=True, help="writable copy of the OVMF variable store")
+    ap.add_argument("--esp", default="build/esp")
+    ap.add_argument("--memory", default="256M")
+    ap.add_argument("--log", default="build/test-serial.log")
+    ap.add_argument("--boot-timeout", type=float, default=60)
+    ap.add_argument("-k", metavar="SUBSTR", help="stop after the last test whose name contains SUBSTR")
+    args = ap.parse_args()
+
+    tests = TESTS
+    if args.k:
+        last = max((i for i, t in enumerate(TESTS) if args.k in t.__name__), default=None)
+        if last is None:
+            sys.exit(f"no test matches {args.k!r}")
+        tests = TESTS[: last + 1]  # tests depend on the ones before them
+
+    cmd = [
+        args.qemu,
+        "-machine", "q35", "-m", args.memory, "-net", "none",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf_code}",
+        "-drive", f"if=pflash,format=raw,file={args.ovmf_vars}",
+        "-drive", f"format=raw,file=fat:rw:{args.esp}",
+        "-display", "none", "-monitor", "none", "-serial", "stdio",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-no-reboot",  # a triple fault ends the run instead of rebooting forever
+    ]
+    st = State(args.boot_timeout)
+    m = Machine(cmd, args.log)
+    passed = 0
+    t0 = time.monotonic()
+    try:
+        for test in tests:
+            name = test.__name__.removeprefix("test_")
+            start = time.monotonic()
+            try:
+                test(m, st)
+            except TestFailure as e:
+                print(f"FAIL  {name}\n  {e}")
+                break
+            passed += 1
+            print(f"ok    {name} ({time.monotonic() - start:.1f} s)")
+    finally:
+        m.close()
+
+    for line in st.info:
+        print(f"      {line}")
+    print(f"\n{passed}/{len(tests)} passed in {time.monotonic() - t0:.1f} s (serial log: {args.log})")
+    sys.exit(0 if passed == len(tests) else 1)
+
+
+if __name__ == "__main__":
+    main()
