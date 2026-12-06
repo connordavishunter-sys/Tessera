@@ -1,7 +1,8 @@
 //! Physical frame allocator and per-task address spaces.
 //!
 //! Virtual memory layout (same in every address space):
-//!   0x0000_0000_0040_0000 ..          user program (see user/user.ld)
+//!   0x0000_0000_0040_0000 ..          user program (see user/user.ld), W^X
+//!                                     by ELF segment: text RX, rodata R, data RW
 //!   0x0000_0000_8000_0000             top of user stack
 //!   0x0000_0001_0000_0000             framebuffer (console driver only)
 //!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
@@ -25,6 +26,8 @@ pub const PTE_P: u64 = 1;
 pub const PTE_W: u64 = 2;
 pub const PTE_U: u64 = 4;
 pub const PTE_PWT: u64 = 8;
+const PTE_PS: u64 = 0x80;
+pub const PTE_NX: u64 = 1 << 63;
 /// Software bit: the frame is device memory, never free it.
 pub const PTE_DEVICE: u64 = 1 << 9;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
@@ -48,6 +51,13 @@ struct Frames {
 }
 static FRAMES: KCell<Frames> = KCell::new(Frames { head: 0, free: 0, total: 0 });
 static KERNEL_PML4: KCell<u64> = KCell::new(0);
+/// The no-execute bit (bit 63) when NX is enabled, else 0.
+static NX: KCell<u64> = KCell::new(0);
+
+/// Flag for mappings that must not be executable (0 without NX support).
+pub fn nx() -> u64 {
+    *NX.get()
+}
 
 pub fn free_frame(pa: u64) {
     let f = FRAMES.get();
@@ -78,6 +88,9 @@ pub fn kernel_pml4() -> u64 {
 }
 
 pub fn init(bi: &BootInfo) {
+    if arch::nx_enabled() {
+        *NX.get() = 1 << 63;
+    }
     let mut regions = 0;
     for r in &bi.mem[..bi.mem_count as usize] {
         if r.kind != MemKind::Usable {
@@ -149,6 +162,19 @@ pub fn lookup(pml4: u64, va: u64) -> Option<u64> {
 
 pub fn pte_addr(pte: u64) -> u64 {
     pte & ADDR
+}
+
+/// Unmap one 4 KiB page of the kernel image. The upper-half tables are
+/// shared by every address space, so this takes effect everywhere.
+pub fn unmap_kernel_page(va: u64) {
+    let mut t = kernel_pml4();
+    for shift in [39u64, 30, 21] {
+        let e = table(t)[((va >> shift) & 511) as usize];
+        assert!(e & PTE_P != 0 && e & PTE_PS == 0, "kernel page {va:#x} is not 4K-mapped");
+        t = e & ADDR;
+    }
+    table(t)[((va >> 12) & 511) as usize] = 0;
+    arch::invlpg(va);
 }
 
 /// Is `[ptr, ptr+len)` user-accessible (and writable, if asked) in `pml4`?

@@ -155,6 +155,8 @@ def free_kib(m):
 
 def test_boot(m, st):
     m.expect(r"kiln: microkernel booting", timeout=st.boot_timeout)
+    m.expect(r"kiln: NX on, SMEP on, kernel write protection on")
+    m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
     for task in ("console", "ping", "glaze"):
         m.expect(rf"kiln: started task \d+ '{task}'")
     m.expect(r"kiln: starting scheduler")
@@ -217,7 +219,7 @@ def test_ping_ipc(m, st):
 
 
 def test_crash_restarts_glaze(m, st):
-    m.type("crash\r")
+    m.type("crash kernel\r")
     m.expect(r"reading kernel memory at 0xffffffff80000000")
     m.expect(r"kiln: task 3 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
     m.expect(r"kiln: restarted task 3 'glaze'")
@@ -237,6 +239,24 @@ def test_exit_restarts_glaze(m, st):
     m.expect(re.escape(PROMPT))
 
 
+def test_nx_stack(m, st):
+    m.type("crash nx\r")
+    m.expect(r"jumping to code on the stack at 0x7fff")
+    m.expect(r"kiln: task 3 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
+    m.expect(r"\[glaze restarted by the kernel, restart #3\]")
+    m.expect(re.escape(PROMPT))
+    check("NX is not enforced" not in m.text(), "user code ran from the stack")
+
+
+def test_wx_text(m, st):
+    m.type("crash wx\r")
+    m.expect(r"writing to my own code at (0x4[0-9a-f]+)")
+    m.expect(r"kiln: task 3 'glaze' killed: page fault .*\(protection violation on write at 0x4[0-9a-f]+\)")
+    m.expect(r"\[glaze restarted by the kernel, restart #4\]")
+    m.expect(re.escape(PROMPT))
+    check("text is writable" not in m.text(), "user code wrote to its own text")
+
+
 def test_ipc_after_restarts(m, st):
     # The new glaze instance can still talk to the console and ping servers.
     out = m.run("ping 100")
@@ -251,7 +271,7 @@ def test_no_leak_across_restarts(m, st):
         m.expect(r"\[glaze restarted by the kernel, restart #\d+\]")
         m.expect(re.escape(PROMPT))
     free = free_kib(m)
-    check(free == st.free_at_boot, f"free memory {free} KiB after 5 restarts, {st.free_at_boot} KiB at boot")
+    check(free == st.free_at_boot, f"free memory {free} KiB after 7 restarts, {st.free_at_boot} KiB at boot")
 
 
 def test_poweroff(m, st):
@@ -273,6 +293,8 @@ TESTS = [
     test_ping_ipc,
     test_crash_restarts_glaze,
     test_exit_restarts_glaze,
+    test_nx_stack,
+    test_wx_text,
     test_ipc_after_restarts,
     test_no_leak_across_restarts,
     test_poweroff,
@@ -291,6 +313,7 @@ def main():
     ap.add_argument("--ovmf-code", required=True)
     ap.add_argument("--ovmf-vars", required=True, help="writable copy of the OVMF variable store")
     ap.add_argument("--esp", default="build/esp")
+    ap.add_argument("--cpu", default="qemu64,+smep")
     ap.add_argument("--memory", default="256M")
     ap.add_argument("--log", default="build/test-serial.log")
     ap.add_argument("--boot-timeout", type=float, default=60)
@@ -306,7 +329,7 @@ def main():
 
     cmd = [
         args.qemu,
-        "-machine", "q35", "-m", args.memory, "-net", "none",
+        "-machine", "q35", "-cpu", args.cpu, "-m", args.memory, "-net", "none",
         "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={args.ovmf_vars}",
         "-drive", f"format=raw,file=fat:rw:{args.esp}",

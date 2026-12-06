@@ -100,7 +100,7 @@ fn run(cmdline: &str) {
         "ps" => ps(),
         "stats" | "uptime" | "mem" => stats(),
         "ping" => ping(parts.next().and_then(|s| s.parse().ok()).unwrap_or(10_000)),
-        "crash" => crash(),
+        "crash" => crash(parts.next().unwrap_or("kernel")),
         "exit" => {
             println!("bye (the kernel will restart me)");
             exit();
@@ -122,7 +122,10 @@ fn help() {
     println!("  ps              list tasks");
     println!("  stats           uptime, memory and IPC counters");
     println!("  ping [n]        time n IPC round trips to the ping server");
-    println!("  crash           read kernel memory -> page fault -> kernel kills and restarts glaze");
+    println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
+    println!("                    kernel  read kernel memory (default)");
+    println!("                    nx      run code on the stack (NX)");
+    println!("                    wx      write to my own code (read-only text)");
     println!("  exit            exit glaze (it gets restarted)");
     println!("  reboot          reset the machine");
     println!("  poweroff        power off (QEMU)");
@@ -196,9 +199,30 @@ fn ping(n: u64) {
     );
 }
 
-fn crash() {
-    let addr = 0xFFFF_FFFF_8000_0000u64;
-    println!("reading kernel memory at {:#x} from user mode...", addr);
-    let v = unsafe { core::ptr::read_volatile(addr as *const u64) };
-    println!("read {:#x}?! isolation is broken", v);
+fn crash(what: &str) {
+    match what {
+        "kernel" => {
+            let addr = 0xFFFF_FFFF_8000_0000u64;
+            println!("reading kernel memory at {:#x} from user mode...", addr);
+            let v = unsafe { core::ptr::read_volatile(addr as *const u64) };
+            println!("read {:#x}?! isolation is broken", v);
+        }
+        "nx" => {
+            // A `ret` instruction in a stack buffer: harmless if it runs.
+            let mut code = [0u8; 16];
+            code[0] = 0xC3;
+            let code = core::hint::black_box(&mut code);
+            println!("jumping to code on the stack at {:#x}...", code.as_ptr() as u64);
+            let f: extern "C" fn() = unsafe { core::mem::transmute(code.as_ptr()) };
+            f();
+            println!("ran code on the stack?! NX is not enforced");
+        }
+        "wx" => {
+            let addr = core::hint::black_box(crash as *const () as *mut u8);
+            println!("writing to my own code at {:#x}...", addr as u64);
+            unsafe { core::ptr::write_volatile(addr, 0xC3) };
+            println!("wrote to code?! text is writable");
+        }
+        _ => println!("crash: unknown kind '{}' (kernel, nx or wx)", what),
+    }
 }

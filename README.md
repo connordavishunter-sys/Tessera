@@ -52,8 +52,8 @@ make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "
 
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
 order: boot, shell basics, `ps`/`stats`, a 5000-call IPC benchmark, crash and
-exit restarts, a check that free memory is back to its boot value after five
-restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
+exit restarts, NX on the user stack and read-only user text, a check that
+free memory is back to its boot value after seven restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
 timeout. The full serial output goes to `build/test-serial.log`.
 
@@ -65,7 +65,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
 | `stats` | uptime, free memory, context switches, IPC and syscall counts |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
-| `crash` | glaze reads kernel memory, takes a page fault, and the kernel kills and respawns it |
+| `crash [kernel\|nx\|wx]` | glaze faults on purpose (reads kernel memory, runs code on its stack, or writes to its own code); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
 | `reboot`, `poweroff` | sent to the console driver, which owns those I/O ports |
 
@@ -115,6 +115,14 @@ struct definitions. It does the following:
   and the upper-half entries point at the kernel's shared, supervisor-only
   tables. User programs are static ELFs linked at `0x400000`, with a 64 KiB
   stack below `0x8000_0000`.
+- **Protection.** Kernel and user pages are W^X, with permissions taken from
+  each ELF segment: text is read-only and executable, rodata is read-only,
+  and data, bss, stacks and the direct map are no-execute. CR0.WP makes
+  read-only pages apply to the kernel too. SMEP stops the kernel from ever
+  executing a user page. QEMU's default CPU lacks SMEP, so the Makefile passes
+  `-cpu qemu64,+smep`; the kernel enables SMEP only if CPUID reports it. Each
+  16 KiB kernel stack sits above an unmapped guard page. An overflow becomes a
+  double fault on its own IST stack, which panics and names the task.
 - **Scheduling.** The PIT runs at 100 Hz and drives preemptive round-robin
   scheduling. Each task has its own kernel stack, and `switch_context` swaps
   callee-saved registers xv6-style. The idle task runs `sti; hlt` in ring 0.

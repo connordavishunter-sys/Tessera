@@ -2,7 +2,7 @@
 
 use crate::KCell;
 use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
-use crate::mm::{self, PAGE, PTE_U, PTE_W};
+use crate::mm::{self, PAGE, PTE_NX, PTE_U, PTE_W};
 use crate::trap::TrapFrame;
 use abi::{Framebuffer, Message, E_DEAD};
 use core::mem::size_of;
@@ -110,12 +110,37 @@ pub fn name(tid: usize) -> &'static str {
     core::str::from_utf8(&n[..len]).unwrap_or("?")
 }
 
+/// A kernel stack with a guard page below it. `init_guard_pages` unmaps the
+/// guard, so running off the bottom of the stack faults instead of silently
+/// overwriting the neighbouring task's stack. (That #PF can't be delivered on
+/// the same stack, so it becomes a double fault, which has its own IST stack
+/// and reports the overflow; see `trap::exception`.)
 #[repr(C, align(4096))]
-struct KStacks([[u8; KSTACK_SIZE]; MAX_TASKS]);
-static KSTACKS: KCell<KStacks> = KCell::new(KStacks([[0; KSTACK_SIZE]; MAX_TASKS]));
+struct KStack {
+    guard: [u8; PAGE as usize],
+    stack: [u8; KSTACK_SIZE],
+}
+static KSTACKS: KCell<[KStack; MAX_TASKS]> = KCell::new(
+    [const { KStack { guard: [0; PAGE as usize], stack: [0; KSTACK_SIZE] } }; MAX_TASKS],
+);
 
 fn kstack_top(tid: usize) -> u64 {
-    KSTACKS.get().0[tid].as_ptr() as u64 + KSTACK_SIZE as u64
+    KSTACKS.get()[tid].stack.as_ptr() as u64 + KSTACK_SIZE as u64
+}
+
+fn init_guard_pages() {
+    for s in KSTACKS.get().iter() {
+        mm::unmap_kernel_page(s.guard.as_ptr() as u64);
+    }
+    kprintln!("kiln: {} kernel stacks of {} KiB, each above an unmapped guard page", MAX_TASKS, KSTACK_SIZE / 1024);
+}
+
+/// The task whose kernel-stack guard page contains `addr`, if any.
+pub fn stack_guard_owner(addr: u64) -> Option<usize> {
+    KSTACKS.get().iter().position(|s| {
+        let g = s.guard.as_ptr() as u64;
+        (g..g + PAGE).contains(&addr)
+    })
 }
 
 unsafe extern "C" {
@@ -173,20 +198,30 @@ fn load_elf(pml4: u64, img: &[u8], pages: &mut u64) -> Option<u64> {
         if va < mm::USER_BASE || va.checked_add(memsz)? > mm::USER_STACK_TOP - 0x10_0000 {
             return None;
         }
-        let writable = if flags & 2 != 0 { PTE_W } else { 0 };
+        let (writable, exec) = (flags & 2 != 0, flags & 1 != 0);
         let data = img.get(off as usize..(off + filesz) as usize)?;
 
         let mut page = va & !(PAGE - 1);
         while page < va + memsz {
             let pa = match mm::lookup(pml4, page) {
+                // A page shared with an earlier segment gets both segments'
+                // permissions.
                 Some(pte) => {
                     let pa = mm::pte_addr(pte);
-                    mm::map(pml4, page, pa, (pte & 0xFFF) | writable);
+                    let mut f = pte & (0xFFF | PTE_NX);
+                    if writable {
+                        f |= PTE_W;
+                    }
+                    if exec {
+                        f &= !PTE_NX;
+                    }
+                    mm::map(pml4, page, pa, f);
                     pa
                 }
                 None => {
                     let pa = mm::alloc_frame()?;
-                    if !mm::map(pml4, page, pa, PTE_U | writable) {
+                    let f = PTE_U | if writable { PTE_W } else { 0 } | if exec { 0 } else { mm::nx() };
+                    if !mm::map(pml4, page, pa, f) {
                         mm::free_frame(pa);
                         return None;
                     }
@@ -276,7 +311,7 @@ fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Option<u64> {
     let entry = load_elf(pml4, img, pages)?;
     for i in 1..=mm::USER_STACK_PAGES {
         let f = mm::alloc_frame()?;
-        if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W) {
+        if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W | mm::nx()) {
             mm::free_frame(f);
             return None;
         }
@@ -298,6 +333,7 @@ fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bo
 }
 
 pub fn init(fb: Framebuffer) {
+    init_guard_pages();
     k().fb = Some(fb);
     spawn_idle();
     spawn(abi::TID_CONSOLE as usize, "console", CONSOLE_ELF, true, true);

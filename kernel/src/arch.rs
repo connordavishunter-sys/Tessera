@@ -37,6 +37,25 @@ pub fn qemu_exit(code: u8) {
     outb(QEMU_EXIT_PORT, code);
 }
 
+fn read_cr0() -> u64 {
+    let v;
+    unsafe { asm!("mov {}, cr0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+fn write_cr0(v: u64) {
+    unsafe { asm!("mov cr0, {}", in(reg) v, options(nostack)) };
+}
+fn read_cr4() -> u64 {
+    let v;
+    unsafe { asm!("mov {}, cr4", out(reg) v, options(nomem, nostack)) };
+    v
+}
+fn write_cr4(v: u64) {
+    unsafe { asm!("mov cr4, {}", in(reg) v, options(nostack)) };
+}
+pub fn invlpg(va: u64) {
+    unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack)) };
+}
 fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
@@ -306,7 +325,43 @@ fn init_apic() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Memory protection features
+// ---------------------------------------------------------------------------
+
+const EFER: u32 = 0xC000_0080;
+const EFER_NXE: u64 = 1 << 11;
+const CR0_WP: u64 = 1 << 16;
+const CR4_SMEP: u64 = 1 << 20;
+
+/// Is the no-execute page bit usable? The loader turns EFER.NXE on when the
+/// CPU has it (it needs it for the kernel's own W^X mappings).
+pub fn nx_enabled() -> bool {
+    rdmsr(EFER) & EFER_NXE != 0
+}
+
+fn cpu_has_smep() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    #[allow(unused_unsafe)]
+    unsafe {
+        __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 7) != 0
+    }
+}
+
+/// CR0.WP makes read-only pages read-only for the kernel too (kernel text,
+/// rodata). SMEP makes the CPU fault if the kernel ever executes a user page.
+fn init_protection() {
+    write_cr0(read_cr0() | CR0_WP);
+    let smep = cpu_has_smep();
+    if smep {
+        write_cr4(read_cr4() | CR4_SMEP);
+    }
+    let on = |b| if b { "on" } else { "off (not supported by this CPU)" };
+    kprintln!("kiln: NX {}, SMEP {}, kernel write protection on", on(nx_enabled()), on(smep));
+}
+
 pub fn init() {
+    init_protection();
     init_gdt();
     init_idt();
     init_apic();

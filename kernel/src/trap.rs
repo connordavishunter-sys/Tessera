@@ -66,16 +66,39 @@ fn exception(f: &mut TrapFrame) {
         // Double fault is an abort (running on the IST stack, state is not
         // resumable); machine check is a hardware error. Neither is the
         // interrupted task's fault, so don't blame it: stop the machine.
-        8 | 18 => panic!("{name} at rip={:#x} cs={:#x} err={:#x}", f.rip, f.cs, f.error),
+        // A kernel stack overflow shows up here: the #PF on the guard page
+        // can't push its frame onto the same stack. CR2 then points into the
+        // guard. (The saved rip is undefined for a double fault.)
+        8 => {
+            let cr2 = arch::read_cr2();
+            if let Some(tid) = task::stack_guard_owner(cr2) {
+                panic!("kernel stack overflow in task {tid} '{}' (hit the guard page at {cr2:#x})", task::name(tid));
+            }
+            panic!("{name} (cr2={cr2:#x} err={:#x})", f.error);
+        }
+        18 => panic!("{name} at rip={:#x} cs={:#x} err={:#x}", f.rip, f.cs, f.error),
         _ => {}
     }
     let detail = if f.vector == 14 {
         let cr2 = arch::read_cr2();
-        let why = match (f.error & 1 != 0, f.error & 2 != 0) {
-            (true, false) => "protection violation on read",
-            (true, true) => "protection violation on write",
-            (false, false) => "read of unmapped page",
-            (false, true) => "write to unmapped page",
+        let (present, write) = (f.error & 1 != 0, f.error & 2 != 0);
+        let why = if f.error & 8 != 0 {
+            "reserved bit set in page table"
+        } else if f.error & 0x10 != 0 {
+            if !present {
+                "instruction fetch from unmapped page"
+            } else if f.cs & 3 == 0 && cr2 < crate::mm::USER_TOP {
+                "kernel instruction fetch from a user page (SMEP)"
+            } else {
+                "instruction fetch from non-executable page"
+            }
+        } else {
+            match (present, write) {
+                (true, false) => "protection violation on read",
+                (true, true) => "protection violation on write",
+                (false, false) => "read of unmapped page",
+                (false, true) => "write to unmapped page",
+            }
         };
         Some((cr2, why))
     } else {

@@ -211,6 +211,9 @@ const PAGE: u64 = 4096;
 const P: u64 = 1;
 const W: u64 = 2;
 const PS: u64 = 0x80;
+const NX: u64 = 1 << 63;
+const EFER: u32 = 0xC000_0080;
+const EFER_NXE: u64 = 1 << 11;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
 unsafe fn bs() -> &'static BootServices {
@@ -233,9 +236,18 @@ fn rd<T: Copy>(b: &[u8], off: usize) -> T {
     unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const T) }
 }
 
-/// Map one 4 KiB page, allocating intermediate tables as needed.
-/// Runs while UEFI's identity mapping is active, so physical == virtual.
-fn map4k(pml4: u64, va: u64, pa: u64) {
+/// Does the CPU support the no-execute page bit?
+fn cpu_has_nx() -> bool {
+    use core::arch::x86_64::__cpuid;
+    #[allow(unused_unsafe)]
+    let (max_ext, edx) = unsafe { (__cpuid(0x8000_0000).eax, __cpuid(0x8000_0001).edx) };
+    max_ext >= 0x8000_0001 && edx & (1 << 20) != 0
+}
+
+/// Map one 4 KiB page with `flags` (P is implied), allocating intermediate
+/// tables as needed. Runs while UEFI's identity mapping is active, so
+/// physical == virtual.
+fn map4k(pml4: u64, va: u64, pa: u64, flags: u64) {
     let mut table = pml4;
     for shift in [39u64, 30, 21] {
         let e = (table + ((va >> shift) & 511) * 8) as *mut u64;
@@ -246,7 +258,7 @@ fn map4k(pml4: u64, va: u64, pa: u64) {
             table = *e & ADDR;
         }
     }
-    unsafe { *((table + ((va >> 12) & 511) * 8) as *mut u64) = pa | P | W };
+    unsafe { *((table + ((va >> 12) & 511) * 8) as *mut u64) = pa | P | flags };
 }
 
 #[unsafe(export_name = "efi_main")]
@@ -321,6 +333,9 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     );
 
     // --- Page tables --------------------------------------------------------
+    // With NX the kernel is mapped W^X: each page gets the permissions of the
+    // ELF segments it holds, and the direct map is never executable.
+    let nx = if cpu_has_nx() { NX } else { 0 };
     let pml4 = alloc_pages(1);
     let pdpt_low = alloc_pages(1);
     for gib in 0..(PHYS_MAP_SIZE >> 30) {
@@ -332,12 +347,31 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         unsafe { *((pdpt_low + gib * 8) as *mut u64) = pd | P | W };
     }
     unsafe {
-        // Identity map (needed for the instant we switch CR3) and direct map.
+        // Identity map (needed for the instant we switch CR3, while this
+        // loader's code is still running from it) and direct map. Both share
+        // the same tables, so NX goes on the direct map's PML4 entry only.
         *(pml4 as *mut u64) = pdpt_low | P | W;
-        *((pml4 + 256 * 8) as *mut u64) = pdpt_low | P | W;
+        *((pml4 + 256 * 8) as *mut u64) = pdpt_low | P | W | nx;
     }
     for i in 0..pages as u64 {
-        map4k(pml4, lo + i * PAGE, kphys + i * PAGE);
+        let va = lo + i * PAGE;
+        // Union of the segments that touch this page (a page can be shared,
+        // e.g. the end of .rodata and the RELRO data after it).
+        let (mut write, mut exec) = (false, false);
+        for s in 0..phnum {
+            if rd::<u32>(k, ph(s)) != 1 {
+                continue;
+            }
+            let flags: u32 = rd(k, ph(s) + 4);
+            let sva: u64 = rd(k, ph(s) + 16);
+            let memsz: u64 = rd(k, ph(s) + 40);
+            if va < sva + memsz && va + PAGE > sva {
+                write |= flags & 2 != 0;
+                exec |= flags & 1 != 0;
+            }
+        }
+        let flags = if write { W } else { 0 } | if exec { 0 } else { nx };
+        map4k(pml4, va, kphys + i * PAGE, flags);
     }
 
     // --- Stack and boot info ------------------------------------------------
@@ -392,6 +426,17 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         }
     }
     unsafe { ST = null_mut() };
+
+    // NX bits in the new tables are reserved (and fault) until EFER.NXE is
+    // set, so turn it on before switching to them. The kernel reads it back.
+    if nx != 0 {
+        unsafe {
+            let (lo, hi): (u32, u32);
+            core::arch::asm!("rdmsr", in("ecx") EFER, out("eax") lo, out("edx") hi);
+            let v = (hi as u64) << 32 | lo as u64 | EFER_NXE;
+            core::arch::asm!("wrmsr", in("ecx") EFER, in("eax") v as u32, in("edx") (v >> 32) as u32);
+        }
+    }
 
     // --- Jump ----------------------------------------------------------------
     let stack_top = PHYS_OFFSET + stack + (STACK_PAGES as u64) * PAGE - 8;

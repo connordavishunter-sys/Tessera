@@ -7,6 +7,8 @@
 
 QEMU   ?= qemu-system-x86_64
 MEMORY ?= 256M
+# QEMU's default qemu64 CPU has NX but not SMEP; ask for it.
+QEMU_CPU ?= qemu64,+smep
 
 # OVMF (UEFI firmware for QEMU), CODE:VARS pairs for common distributions.
 OVMF_PAIRS := \
@@ -26,7 +28,7 @@ BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp
 EFI        := $(ESP)/EFI/BOOT/BOOTX64.EFI
 
-QEMU_ARGS = -machine q35 -m $(MEMORY) -net none \
+QEMU_ARGS = -machine q35 -cpu $(QEMU_CPU) -m $(MEMORY) -net none \
   -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:$(ESP)
@@ -66,7 +68,7 @@ run-serial: all build/OVMF_VARS.fd
 test: all | check-ovmf
 	mkdir -p build
 	cp $(OVMF_VARS) build/test-OVMF_VARS.fd
-	python3 tools/qemu_test.py --qemu $(QEMU) --memory $(MEMORY) \
+	python3 tools/qemu_test.py --qemu $(QEMU) --cpu $(QEMU_CPU) --memory $(MEMORY) \
 	  --ovmf-code $(OVMF_CODE) --ovmf-vars build/test-OVMF_VARS.fd --esp $(ESP) $(TEST_ARGS)
 
 clean:

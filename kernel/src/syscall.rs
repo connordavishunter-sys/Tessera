@@ -267,7 +267,7 @@ fn map_framebuffer(uptr: u64) -> u64 {
     for i in 0..pages {
         let va = mm::FB_VADDR + i * PAGE;
         if mm::lookup(pml4, va).is_none()
-            && !mm::map(pml4, va, fb.phys + i * PAGE, PTE_U | PTE_W | PTE_PWT | PTE_DEVICE)
+            && !mm::map(pml4, va, fb.phys + i * PAGE, PTE_U | PTE_W | PTE_PWT | PTE_DEVICE | mm::nx())
         {
             return E_INVAL;
         }
