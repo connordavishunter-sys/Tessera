@@ -254,11 +254,11 @@ def test_ipc_timeouts(m, st):
     for what, ms in (("recv on my endpoint, 50 ms timeout:", 50), ("call with no reply, 100 ms timeout:", 100)):
         res, t, code = elapsed(out, what)
         check(res == "timed out" and code == E_TIMEOUT, f"{what} {res} with {code:#x}", out)
-        # At least the timeout, at most one 10 ms tick more (+ a tick of slack
-        # for the sysinfo calls around it).
-        check(ms <= t <= ms + 20, f"{what} took {t} ms", out)
+        # At least the timeout, and (with a one-shot timer set for the
+        # deadline itself, not the next tick) barely more.
+        check(ms <= t <= ms + 5, f"{what} took {t} ms", out)
     res, t, code = elapsed(out, "recv poll (0 ms):")
-    check(res == "timed out" and t <= 10, f"recv poll: {res} after {t} ms", out)
+    check(res == "timed out" and t <= 1, f"recv poll: {res} after {t} ms", out)
     check("ping server still answers: yes" in out, "ping server broken after a timed-out call", out)
     check("ping handle after the dropped call: uncertain" in out, "a delivered, unanswered call left the state known", out)
     check("ping handle after RESET: idle" in out, "RESET did not bring the ping handle back to idle", out)
@@ -384,7 +384,42 @@ def test_handle_passing(m, st):
 def test_sleep(m, st):
     out = m.run("sleep 200")
     f = re.search(r"slept (\d+) ms \(asked for 200\)", out)
-    check(f and 200 <= int(f[1]) <= 220, "sleep 200 took the wrong time", out)
+    check(f and 200 <= int(f[1]) <= 205, "sleep 200 took the wrong time", out)
+
+
+def timer_irqs(m):
+    f = re.search(r"^timer irqs\s+(\d+)", m.run("stats"), re.M)
+    check(f, "stats shows no timer irqs")
+    return int(f[1])
+
+
+SPUN = r"spun (\d+) ms: timer irqs \+(\d+), context switches \+(\d+)"
+
+
+def test_tickless(m, st):
+    """No periodic tick: the timer goes off only when something is due."""
+    # Idle for 300 ms: one interrupt for the sleep's own deadline, and maybe
+    # one left over from a slice timer nobody needed in the end (a 100 Hz
+    # tick would have given 30).
+    n0 = timer_irqs(m)
+    m.run("sleep 300")
+    n = timer_irqs(m) - n0
+    check(1 <= n <= 3, f"{n} timer interrupts during a 300 ms sleep")
+    # Busy, with nothing else ready: glaze keeps the CPU throughout (at most
+    # one leftover alarm, which finds nothing to do).
+    out = m.run("spin 200")
+    f = re.search(SPUN, out)
+    check(f and int(f[1]) >= 200 and int(f[2]) <= 1 and f[3] == "0", "an uncontested spin was interrupted", out)
+    # A key arrives mid-spin, so the console becomes ready: the time-slice
+    # timer preempts glaze for it, then glaze finishes. (Backspace on an
+    # empty line, so glaze ignores the key afterwards.)
+    m.type("spin 400\r")
+    m.expect(r"spin 400\n")
+    time.sleep(0.15)
+    m.type("\x7f")
+    f = m.expect(SPUN)
+    check(int(f[2]) >= 1 and int(f[3]) >= 2, f"a key during a spin: timer irqs +{f[2]}, switches +{f[3]}")
+    m.expect(re.escape(PROMPT))
 
 
 def test_crash_restarts_glaze(m, st):
@@ -544,6 +579,7 @@ TESTS = [
     test_protocols,
     test_handle_passing,
     test_sleep,
+    test_tickless,
     test_crash_restarts_glaze,
     test_exit_restarts_glaze,
     test_nx_stack,

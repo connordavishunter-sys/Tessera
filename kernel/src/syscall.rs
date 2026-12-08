@@ -11,7 +11,7 @@
 //! wait forever, 0 to fail with `E_TIMEOUT` instead of blocking). For call it
 //! covers the whole operation, including the wait for the reply.
 
-use crate::arch::{self, TIMER_HZ};
+use crate::arch;
 use crate::cap::{self, Handle, Kind};
 use crate::mm::{self, PAGE, PTE_DEVICE, PTE_PWT, PTE_U, PTE_W};
 use crate::task::{self, MAX_TASKS, State};
@@ -70,15 +70,17 @@ fn write_user<T: Copy>(ptr: u64, v: T) -> bool {
     true
 }
 
-/// The tick at which a wait of `ms` milliseconds expires (0: never). Rounds
-/// up and adds one, because the current tick is already partly over: the
-/// wait lasts at least `ms`, and at most one tick (10 ms) longer.
+/// The time (ns since boot) at which a wait of `ms` milliseconds expires,
+/// or 0 for never. The one-shot timer is set for it, so the wait ends as
+/// soon after as the interrupt can be taken.
 fn deadline(ms: u64) -> u64 {
     if ms == TIMEOUT_NEVER {
         return 0;
     }
-    let ticks = ms.div_ceil(1000 / TIMER_HZ);
-    task::k().ticks.saturating_add(ticks).saturating_add(1)
+    let d = arch::now_ns().saturating_add(ms.saturating_mul(1_000_000)).max(1);
+    let k = task::k();
+    k.next_deadline = k.next_deadline.min(d);
+    d
 }
 
 fn valid_peer(tid: usize) -> bool {
@@ -413,7 +415,7 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
             State::Sleeping => TASK_SLEEPING,
         },
         name: t.name,
-        cpu_ticks: t.cpu_ticks,
+        cpu_ns: t.cpu_ns,
         restarts: t.restarts,
         user_pages: t.user_pages,
     };
@@ -424,8 +426,9 @@ fn sysinfo(uptr: u64) -> u64 {
     let k = task::k();
     let (free, total) = mm::frame_stats();
     let info = SysInfo {
-        ticks: k.ticks,
-        hz: TIMER_HZ,
+        uptime_ns: arch::now_ns(),
+        timer_irqs: k.timer_irqs,
+        tsc_hz: arch::tsc_hz(),
         free_frames: free,
         total_frames: total,
         ctx_switches: k.ctx_switches,

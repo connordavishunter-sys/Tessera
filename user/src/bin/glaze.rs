@@ -104,13 +104,14 @@ fn run(cmdline: &str) {
         "crash" => crash(parts.next().unwrap_or("kernel")),
         "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(ms) => {
-                let t0 = now_ms();
+                let t0 = now_ns();
                 sleep(ms);
-                println!("slept {} ms (asked for {})", now_ms() - t0, ms);
+                println!("slept {} ms (asked for {})", ms_since(t0), ms);
             }
             None => println!("usage: sleep <ms>"),
         },
         "timeout" => timeouts(),
+        "spin" => spin(parts.next().and_then(|s| s.parse().ok()).unwrap_or(100)),
         "handles" => handles(),
         "call" => raw(true, parts),
         "dup" => dup(parts),
@@ -147,6 +148,7 @@ fn help() {
     println!("  ping [n]        time n IPC round trips to the ping server");
     println!("  sleep <ms>      sleep, and show how long it took");
     println!("  timeout         try IPC timeouts: recv, a call nobody answers, a poll");
+    println!("  spin [ms]       busy-loop, then show timer interrupts and context switches meanwhile");
     println!("  handles         list my handles: kind, badge, endpoint, protocol state, rights");
     println!("  call <h> <label> [ms]  call through handle h with any label (name or number)");
     println!("  send <h> <label>       the same as a one-way send");
@@ -176,7 +178,7 @@ fn ps() {
         }
         let len = t.name.iter().position(|&c| c == 0).unwrap_or(16);
         let name = core::str::from_utf8(&t.name[..len]).unwrap_or("?");
-        let pct = t.cpu_ticks * 1000 / si.ticks.max(1);
+        let pct = t.cpu_ns * 1000 / si.uptime_ns.max(1);
         println!(
             " {:>3}  {:<10}  {:<14} {:>3}.{}  {:>5}  {:>8}",
             tid,
@@ -193,8 +195,9 @@ fn ps() {
 fn stats() {
     let mut si = SysInfo::default();
     sysinfo(&mut si);
-    let cs = si.ticks * 100 / si.hz;
-    println!("uptime        {}.{:02} s ({} ticks at {} Hz)", cs / 100, cs % 100, si.ticks, si.hz);
+    let ms = si.uptime_ns / 1_000_000;
+    println!("uptime        {}.{:03} s (TSC {} MHz)", ms / 1000, ms % 1000, si.tsc_hz / 1_000_000);
+    println!("timer irqs    {} (tickless: only when a timeout or time slice is due)", si.timer_irqs);
     println!(
         "memory        {} KiB free of {} KiB ({} MiB)",
         si.free_frames * 4,
@@ -210,7 +213,7 @@ fn ping(n: u64) {
     let n = n.max(1);
     let mut si = SysInfo::default();
     sysinfo(&mut si);
-    let t0 = si.ticks;
+    let t0 = si.uptime_ns;
     let c0 = rdtsc();
     let mut m = Message::new(0);
     for i in 0..n {
@@ -224,7 +227,7 @@ fn ping(n: u64) {
     }
     let cycles = rdtsc() - c0;
     sysinfo(&mut si);
-    let ms = (si.ticks - t0) * 1000 / si.hz;
+    let ms = (si.uptime_ns - t0) / 1_000_000;
     println!(
         "{} round trips to the ping server in ~{} ms: {} cycles per call+reply",
         n,
@@ -233,32 +236,60 @@ fn ping(n: u64) {
     );
 }
 
-/// Milliseconds since boot, at the timer's 10 ms resolution.
-fn now_ms() -> u64 {
+/// Nanoseconds since boot.
+fn now_ns() -> u64 {
     let mut si = SysInfo::default();
     sysinfo(&mut si);
-    si.ticks * 1000 / si.hz
+    si.uptime_ns
+}
+
+/// Whole milliseconds since `t0` (from `now_ns`).
+fn ms_since(t0: u64) -> u64 {
+    (now_ns() - t0) / 1_000_000
+}
+
+/// `spin <ms>`: run flat out in user mode, never blocking, and show how
+/// often the kernel took the CPU away meanwhile. With nothing else ready
+/// that is never: no tick interrupts the spin. If another task becomes
+/// ready (a key arrives for the console), the time-slice timer preempts.
+fn spin(ms: u64) {
+    let mut si = SysInfo::default();
+    sysinfo(&mut si);
+    let (t0, irq0, cs0) = (si.uptime_ns, si.timer_irqs, si.ctx_switches);
+    let end = t0 + ms * 1_000_000;
+    while now_ns() < end {}
+    sysinfo(&mut si);
+    println!(
+        "spun {} ms: timer irqs +{}, context switches +{}",
+        (si.uptime_ns - t0) / 1_000_000,
+        si.timer_irqs - irq0,
+        si.ctx_switches - cs0
+    );
 }
 
 fn timeouts() {
     let mut m = Message::new(0);
     let show = |what: &str, r: u64, t0: u64| {
         let res = if r == E_TIMEOUT { "timed out" } else if is_err(r) { "failed" } else { "returned" };
-        println!("{:<40} {} after {} ms (result {:#x})", what, res, now_ms() - t0, r);
+        println!("{:<40} {} after {} ms (result {:#x})", what, res, ms_since(t0), r);
     };
 
+    // Let any alarm still set from printing the command line go off first,
+    // so this timeout is the only thing the timer is set for (nothing
+    // printed in between): it must be enough on its own.
+    sleep(20);
     // Nobody holds a handle to glaze's endpoint, so nothing ever arrives.
-    let t0 = now_ms();
+    let t0 = now_ns();
     let r = recv_timeout(H_SELF, &mut m, 50);
     show("recv on my endpoint, 50 ms timeout:", r, t0);
 
     // The ping server takes DROP messages and never replies.
     m.label = PING_DROP;
-    let t0 = now_ms();
+    let t0 = now_ns();
     let r = call_timeout(H_PING, &mut m, 100);
     show("call with no reply, 100 ms timeout:", r, t0);
 
-    let t0 = now_ms();
+    let t0 = now_ns();
     let r = recv_timeout(H_SELF, &mut m, 0);
     show("recv poll (0 ms):", r, t0);
 

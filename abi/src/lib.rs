@@ -172,7 +172,8 @@ const _: () = assert!(core::mem::size_of::<Message>() == 256);
 pub struct TaskInfo {
     pub state: u64,
     pub name: [u8; 16],
-    pub cpu_ticks: u64,
+    /// CPU time used, in nanoseconds.
+    pub cpu_ns: u64,
     pub restarts: u64,
     pub user_pages: u64,
 }
@@ -206,8 +207,13 @@ pub fn task_state_name(s: u64) -> &'static str {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SysInfo {
-    pub ticks: u64,
-    pub hz: u64,
+    /// Nanoseconds since boot.
+    pub uptime_ns: u64,
+    /// How many times the one-shot timer has gone off. The kernel is
+    /// tickless, so this grows only when something was due.
+    pub timer_irqs: u64,
+    /// TSC cycles per second (`rdtsc` is the clock).
+    pub tsc_hz: u64,
     pub free_frames: u64,
     pub total_frames: u64,
     pub ctx_switches: u64,

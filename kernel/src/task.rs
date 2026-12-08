@@ -75,13 +75,16 @@ pub struct Task {
     pub status: u64,
     /// What a woken `recv` returns: a reply handle, or 0.
     pub recv_ret: u64,
-    /// Tick at which a blocked send/recv/call fails with E_TIMEOUT, or a
-    /// sleep ends; 0 = no timeout. Set every time the task blocks, and only
+    /// Time (ns since boot) at which a blocked send/recv/call fails with
+    /// E_TIMEOUT, or a sleep ends; 0 = no timeout. Set every time the task blocks, and only
     /// looked at while it is blocked, so a stale value is harmless.
     pub deadline: u64,
 
     // Accounting
-    pub cpu_ticks: u64,
+    /// CPU time used, in nanoseconds.
+    pub cpu_ns: u64,
+    /// Loaded but not yet run: its first entry is straight into user mode.
+    pub fresh: bool,
     pub restarts: u64,
     pub user_pages: u64,
 }
@@ -107,7 +110,8 @@ impl Task {
         status: 0,
         recv_ret: 0,
         deadline: 0,
-        cpu_ticks: 0,
+        cpu_ns: 0,
+        fresh: false,
         restarts: 0,
         user_pages: 0,
     };
@@ -116,7 +120,18 @@ impl Task {
 pub struct Kernel {
     pub tasks: [Task; MAX_TASKS],
     pub current: usize,
-    pub ticks: u64,
+    /// When the current task's time slice ends (ns since boot).
+    pub slice_end: u64,
+    /// When the current task was switched in, for CPU accounting.
+    pub switched_at: u64,
+    /// When the one-shot timer goes off at the latest, or `NEVER` if it is
+    /// off.
+    pub timer_at: u64,
+    /// No timeout or sleep ends before this (`NEVER` if none is set). It may
+    /// be earlier than any that is left (the task was woken some other way):
+    /// the timer then just goes off early, and `expire_timeouts` recomputes it.
+    pub next_deadline: u64,
+    pub timer_irqs: u64,
     pub ctx_switches: u64,
     pub ipc_messages: u64,
     pub syscalls: u64,
@@ -128,7 +143,11 @@ pub struct Kernel {
 static K: KCell<Kernel> = KCell::new(Kernel {
     tasks: [Task::EMPTY; MAX_TASKS],
     current: 0,
-    ticks: 0,
+    slice_end: 0,
+    switched_at: 0,
+    timer_at: NEVER,
+    next_deadline: NEVER,
+    timer_irqs: 0,
     ctx_switches: 0,
     ipc_messages: 0,
     syscalls: 0,
@@ -309,8 +328,14 @@ fn spawn_idle() {
     t.state = State::Ready;
 }
 
+/// Runs when no other task is ready. With no periodic tick, idle itself
+/// hands the CPU to anything that became ready, then sleeps until an
+/// interrupt. `sti` takes effect only after the next instruction, so an
+/// interrupt can't slip in between it and `hlt` and be slept through.
 extern "C" fn idle_loop() -> ! {
     loop {
+        unsafe { core::arch::asm!("cli") };
+        schedule();
         unsafe { core::arch::asm!("sti", "hlt") };
     }
 }
@@ -321,7 +346,7 @@ fn load_user(tid: usize) -> bool {
     let t = &mut k().tasks[tid];
     t.msg = Message::new(0);
     t.target = NOBODY;
-    t.cpu_ticks = 0;
+    t.cpu_ns = 0;
     t.user_pages = 0;
     t.pml4 = 0;
     let Some(pml4) = mm::new_address_space() else { return false };
@@ -341,6 +366,7 @@ fn load_user(tid: usize) -> bool {
         ..Default::default()
     };
     t.ksp = init_kstack(tid, tf);
+    t.fresh = true;
     t.state = State::Ready;
     cap::install_boot_handles(tid);
     true
@@ -382,7 +408,7 @@ pub fn init(fb: Framebuffer) {
     spawn(TID_GLAZE, "glaze", GLAZE_ELF, false, true);
 }
 
-/// Enter the first task (idle); the timer takes it from there.
+/// Enter the first task (idle); interrupts take it from there.
 pub fn start() -> ! {
     let kk = k();
     kk.current = 0;
@@ -404,6 +430,9 @@ pub fn schedule() {
     reap();
     let kk = k();
     let cur = kk.current;
+    let now = arch::now_ns();
+    kk.tasks[cur].cpu_ns += now - kk.switched_at;
+    kk.switched_at = now;
     if kk.tasks[cur].state == State::Running {
         kk.tasks[cur].state = State::Ready;
     }
@@ -416,6 +445,9 @@ pub fn schedule() {
         }
     }
     kk.tasks[next].state = State::Running;
+    if next != cur || now >= kk.slice_end {
+        kk.slice_end = now + SLICE_NS;
+    }
     if next == cur {
         return;
     }
@@ -426,23 +458,75 @@ pub fn schedule() {
         arch::write_cr3(kk.tasks[next].pml4);
     }
     kk.current = next;
+    if kk.tasks[next].fresh {
+        // It starts straight in user mode, not at the end of a trap (where
+        // the timer is otherwise set), so set the timer for it here.
+        kk.tasks[next].fresh = false;
+        program_timer();
+    }
     let old = &mut kk.tasks[cur].ksp as *mut u64;
     let new = kk.tasks[next].ksp;
     unsafe { switch_context(old, new) };
 }
 
-pub fn timer_tick() {
+/// The longest a task runs while another one is ready.
+const SLICE_NS: u64 = 10_000_000;
+const NEVER: u64 = u64::MAX;
+
+/// The one-shot timer went off: wake whoever's timeout or sleep is over,
+/// and preempt the current task if its slice is used up.
+pub fn timer_interrupt() {
     let kk = k();
-    kk.ticks += 1;
-    kk.tasks[kk.current].cpu_ticks += 1;
-    expire_timeouts(kk.ticks);
-    schedule();
+    kk.timer_irqs += 1;
+    kk.timer_at = NEVER;
+    let now = arch::now_ns();
+    expire_timeouts(now);
+    if kk.current == 0 || now >= kk.slice_end {
+        schedule();
+    }
 }
 
-/// Wake tasks whose IPC timeout or sleep has run out.
+/// Make sure the one-shot timer goes off by the next moment the kernel must
+/// act: the earliest timeout or sleep, and the end of the current slice if
+/// another task is ready to take over. Called on the way out of every trap.
+///
+/// It only ever moves the alarm earlier. An alarm that is no longer needed
+/// (the ready task got the CPU anyway, the timeout's call was answered) is
+/// left to go off: it finds nothing due, and the timer then stays off until
+/// something needs it, so the CPU sleeps in `hlt` until a device interrupt.
+/// Cancelling it instead would cost a LAPIC write each time, and under
+/// virtualization every LAPIC write is a VM exit: an IPC round trip would
+/// arm and cancel the slice timer once each.
+pub fn program_timer() {
+    let kk = k();
+    let mut at = kk.next_deadline;
+    // The slice only matters if it ends before the alarm already set, so
+    // the scan for a ready task is skipped on most traps.
+    if kk.current != 0
+        && kk.slice_end < at.min(kk.timer_at)
+        && kk.tasks.iter().enumerate().any(|(i, t)| i != 0 && t.state == State::Ready)
+    {
+        at = kk.slice_end;
+    }
+    if at >= kk.timer_at {
+        return; // it already goes off in time (`timer_at` is never later than the alarm)
+    }
+    kk.timer_at = at;
+    arch::timer_arm(at.saturating_sub(arch::now_ns()));
+}
+
+/// Wake tasks whose IPC timeout or sleep has run out, and work out when
+/// the next one ends.
 fn expire_timeouts(now: u64) {
-    for t in k().tasks.iter_mut() {
-        if t.deadline == 0 || t.deadline > now {
+    let kk = k();
+    kk.next_deadline = NEVER;
+    for t in kk.tasks.iter_mut() {
+        let blocked = matches!(t.state, State::Sending | State::Receiving | State::WaitReply | State::Sleeping);
+        if t.deadline == 0 || !blocked {
+            continue;
+        }
+        if t.deadline > now {
+            kk.next_deadline = kk.next_deadline.min(t.deadline);
             continue;
         }
         match t.state {
@@ -472,7 +556,7 @@ pub fn deliver_irq(irq: u8) {
         t.recv_ret = 0;
         t.state = State::Ready;
         if kk.current == 0 {
-            schedule(); // run the driver now rather than at the next tick
+            schedule(); // run the driver now (otherwise it waits for the slice to end)
         }
     } else {
         e.irq_pending |= 1 << irq;

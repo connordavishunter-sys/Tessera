@@ -16,6 +16,11 @@ ulib::entry!(main);
 const COM1: u16 = 0x3F8;
 const IRQ_KBD: u64 = 1;
 const IRQ_COM1: u64 = 4;
+/// After asking the hardware to reset or power off, how long to wait before
+/// replying that it didn't happen. Neither takes effect at once (QEMU acts on
+/// the request asynchronously), and a reply in between would have the caller
+/// report a failure just before the machine goes down.
+const POWER_GRACE_MS: u64 = 500;
 const CW: usize = 8;
 const CH: usize = 16;
 
@@ -453,10 +458,14 @@ fn main() {
                 CON_REBOOT => {
                     ps2_wait_write();
                     outb(0x64, 0xFE); // pulse the CPU reset line
+                    sleep(POWER_GRACE_MS);
+                    m.label = E_INVAL; // still running: it didn't work
                     reply(r, &m);
                 }
                 CON_POWEROFF => {
                     outw(0x604, 0x2000); // QEMU ACPI PM1a_CNT: SLP_EN, S5
+                    sleep(POWER_GRACE_MS);
+                    m.label = E_INVAL;
                     reply(r, &m);
                 }
                 _ => {

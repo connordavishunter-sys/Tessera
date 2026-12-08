@@ -61,7 +61,7 @@ pub fn call_timeout(h: u64, m: &mut Message, ms: u64) -> u64 {
     syscall3(SYS_CALL, h, m as *mut _ as u64, ms)
 }
 
-/// Block for at least `ms` milliseconds (the timer ticks every 10 ms).
+/// Block for at least `ms` milliseconds.
 pub fn sleep(ms: u64) {
     syscall(SYS_SLEEP, ms, 0);
 }

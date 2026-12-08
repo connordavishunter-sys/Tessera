@@ -1,4 +1,5 @@
-//! x86_64 plumbing: port I/O, GDT/TSS, IDT, legacy PIC + PIT, APIC setup.
+//! x86_64 plumbing: port I/O, GDT/TSS, IDT, the legacy PIC for device
+//! IRQs, and the local APIC timer and TSC for time.
 
 use crate::KCell;
 use core::arch::asm;
@@ -226,7 +227,7 @@ static IDT: KCell<Idt> = KCell::new(Idt(
 ));
 
 unsafe extern "C" {
-    static isr_table: [u64; 48];
+    static isr_table: [u64; 49];
     fn isr_spurious();
 }
 
@@ -243,7 +244,7 @@ fn set_gate(v: usize, handler: u64, dpl: u8, ist: u8) {
 }
 
 fn init_idt() {
-    for v in 0..48 {
+    for v in 0..49 {
         let h = unsafe { isr_table[v] };
         let ist = match v {
             8 => 1,      // double fault
@@ -263,7 +264,8 @@ fn init_idt() {
 // ---------------------------------------------------------------------------
 
 pub const IRQ_BASE: u64 = 32;
-pub const TIMER_HZ: u64 = 100;
+/// The local APIC timer's vector (above the PIC's 32..47).
+pub const TIMER_VECTOR: u64 = 48;
 static PIC_MASK: KCell<u16> = KCell::new(0xFFFF);
 
 fn io_wait() {
@@ -305,30 +307,22 @@ fn init_pic() {
     io_wait();
     outb(0xA1, 1);
     io_wait();
-    *PIC_MASK.get() = !((1 << 0) | (1 << 2)); // timer + cascade
+    // Only the cascade: device IRQs are unmasked as drivers bind them. The
+    // PIT's IRQ 0 stays masked; the local APIC timer replaces it.
+    *PIC_MASK.get() = !(1 << 2);
     pic_write_mask();
-}
-
-fn init_pit() {
-    let div = 1_193_182 / TIMER_HZ;
-    outb(0x43, 0x36);
-    outb(0x40, div as u8);
-    outb(0x40, (div >> 8) as u8);
 }
 
 /// UEFI firmware may leave the local APIC / IO-APIC configured. Put the
 /// system into "virtual wire" mode so the legacy 8259 PIC drives the CPU's
 /// LINT0 pin, and mask every IO-APIC input so nothing is delivered twice.
 fn init_apic() {
-    let base = rdmsr(0x1B) & 0xFFFF_F000;
-    let lapic = |reg: u64| (abi::PHYS_OFFSET + base + reg) as *mut u32;
-    unsafe {
-        lapic(0x320).write_volatile(1 << 16); // LVT timer: masked
-        lapic(0x350).write_volatile(0x700); // LVT LINT0: ExtINT
-        lapic(0x360).write_volatile(0x400); // LVT LINT1: NMI
-        lapic(0xF0).write_volatile(0x100 | 0xFF); // enable, spurious vector 0xFF
-        lapic(0xB0).write_volatile(0); // EOI anything pending
-    }
+    *LAPIC_BASE.get() = abi::PHYS_OFFSET + (rdmsr(0x1B) & 0xFFFF_F000);
+    lapic_write(LAPIC_LVT_TIMER, 1 << 16); // masked until init_timer
+    lapic_write(0x350, 0x700); // LVT LINT0: ExtINT
+    lapic_write(0x360, 0x400); // LVT LINT1: NMI
+    lapic_write(0xF0, 0x100 | 0xFF); // enable, spurious vector 0xFF
+    lapic_write(LAPIC_EOI, 0); // EOI anything pending
     let ioapic = (abi::PHYS_OFFSET + 0xFEC0_0000) as *mut u32;
     unsafe {
         let sel = ioapic;
@@ -341,6 +335,107 @@ fn init_apic() {
             win.write_volatile(v | 1 << 16);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Time: the TSC is the clock, the local APIC timer the alarm
+//
+// The kernel is tickless: nothing interrupts it at a fixed rate. Time is
+// read from the TSC in nanoseconds, and the local APIC timer is armed in
+// one-shot mode for the next moment something is due (a timeout, a sleep,
+// or the end of a time slice when another task is waiting to run), or not
+// at all (see `task::program_timer`). Both are calibrated against the PIT
+// once at boot.
+// ---------------------------------------------------------------------------
+
+static LAPIC_BASE: KCell<u64> = KCell::new(0);
+const LAPIC_EOI: u64 = 0xB0;
+const LAPIC_LVT_TIMER: u64 = 0x320;
+const LAPIC_TIMER_INIT: u64 = 0x380;
+const LAPIC_TIMER_CUR: u64 = 0x390;
+const LAPIC_TIMER_DIV: u64 = 0x3E0;
+
+fn lapic_write(reg: u64, v: u32) {
+    unsafe { ((*LAPIC_BASE.get() + reg) as *mut u32).write_volatile(v) };
+}
+fn lapic_read(reg: u64) -> u32 {
+    unsafe { ((*LAPIC_BASE.get() + reg) as *const u32).read_volatile() }
+}
+
+pub fn lapic_eoi() {
+    lapic_write(LAPIC_EOI, 0);
+}
+
+pub fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+struct Clock {
+    tsc0: u64,
+    tsc_hz: u64,
+    /// Nanoseconds per TSC cycle, as a 32.32 fixed-point number.
+    ns_per_tsc: u64,
+    lapic_hz: u64,
+    /// LAPIC timer counts per nanosecond, 32.32 fixed point.
+    lapic_per_ns: u64,
+}
+
+static CLOCK: KCell<Clock> = KCell::new(Clock { tsc0: 0, tsc_hz: 0, ns_per_tsc: 0, lapic_hz: 0, lapic_per_ns: 0 });
+
+const NS: u64 = 1_000_000_000;
+
+/// Nanoseconds since the clock was calibrated at boot.
+#[inline]
+pub fn now_ns() -> u64 {
+    let c = CLOCK.get();
+    ((rdtsc().wrapping_sub(c.tsc0) as u128 * c.ns_per_tsc as u128) >> 32) as u64
+}
+
+/// Raise the timer interrupt `ns` nanoseconds from now (at least one LAPIC
+/// count, so a deadline already past fires at once). A delay too long for
+/// the 32-bit counter fires early, and the kernel just arms it again.
+pub fn timer_arm(ns: u64) {
+    let counts = ((ns as u128 * CLOCK.get().lapic_per_ns as u128) >> 32) + 1;
+    lapic_write(LAPIC_TIMER_INIT, counts.min(u32::MAX as u128) as u32);
+}
+
+fn timer_stop() {
+    lapic_write(LAPIC_TIMER_INIT, 0);
+}
+
+/// Measure the TSC and the LAPIC timer (divided by 16) against 50 ms of PIT
+/// channel 2, whose 1.193182 MHz input is the same on every PC. Channel 2
+/// is the one whose output can be read back (port 0x61, bit 5), and its gate
+/// starts it (bit 0); the speaker stays off (bit 1).
+fn init_timer() {
+    const PIT_HZ: u64 = 1_193_182;
+    const MS: u64 = 50;
+    let count = PIT_HZ * MS / 1000;
+    outb(0x61, inb(0x61) & !0x03); // gate low: hold channel 2
+    outb(0x43, 0xB0); // channel 2, lo/hi byte, mode 0 (out goes high at 0)
+    outb(0x42, count as u8);
+    outb(0x42, (count >> 8) as u8);
+    lapic_write(LAPIC_TIMER_DIV, 0x3); // divide by 16
+    lapic_write(LAPIC_TIMER_INIT, u32::MAX);
+    let t0 = rdtsc();
+    outb(0x61, (inb(0x61) & !0x02) | 0x01); // gate high: count
+    while inb(0x61) & 0x20 == 0 {}
+    let t1 = rdtsc();
+    let lapic = u32::MAX - lapic_read(LAPIC_TIMER_CUR);
+    outb(0x61, inb(0x61) & !0x03);
+    timer_stop();
+
+    let c = CLOCK.get();
+    c.tsc_hz = (t1 - t0) * 1000 / MS;
+    c.lapic_hz = lapic as u64 * 1000 / MS;
+    c.ns_per_tsc = ((NS as u128) << 32).div_ceil(c.tsc_hz as u128) as u64;
+    c.lapic_per_ns = (((c.lapic_hz as u128) << 32) / NS as u128) as u64;
+    c.tsc0 = rdtsc();
+    lapic_write(LAPIC_LVT_TIMER, TIMER_VECTOR as u32); // one-shot, unmasked
+}
+
+pub fn tsc_hz() -> u64 {
+    CLOCK.get().tsc_hz
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +542,12 @@ pub fn init() {
     init_syscall();
     init_apic();
     init_pic();
-    init_pit();
-    kprintln!("kiln: GDT/TSS/IDT loaded, syscall/sysret on, PIC remapped, PIT at {} Hz", TIMER_HZ);
+    init_timer();
+    let c = CLOCK.get();
+    kprintln!("kiln: GDT/TSS/IDT loaded, syscall/sysret on, PIC remapped");
+    kprintln!(
+        "kiln: tickless: TSC {} MHz, LAPIC timer {} kHz (one-shot)",
+        c.tsc_hz / 1_000_000,
+        c.lapic_hz / 1000
+    );
 }

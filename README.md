@@ -52,11 +52,13 @@ make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "
 
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
 order: boot, shell basics, `ps`, glaze's boot handles, `stats`, a 5000-call IPC benchmark, register
-preservation across 20000 system calls, IPC timeouts, protocol enforcement
+preservation across 20000 system calls, IPC timeouts (to within 5 ms), protocol enforcement
 (unknown labels, out-of-order labels, the wrong operation, and recovery from
 the uncertain state), handle minting, narrowing and passing (a console handle
 without `POWER` can't power off, ping writes through a passed handle, passing
-needs `GRANT`, and a full table fails the whole message), `sleep`, crash and
+needs `GRANT`, and a full table fails the whole message), `sleep`, the
+tickless timer (one timer interrupt for a 300 ms sleep, none during an
+uncontested busy loop, and a preemption when a key arrives), crash and
 exit restarts, NX on the user stack, read-only user text, the removed
 `int 0x80` gate, a check that free memory is back to its boot value after
 eight restarts, a ping server crash in the middle of a session (glaze's
@@ -72,10 +74,11 @@ timeout. The full serial output goes to `build/test-serial.log`.
 |---|---|
 | `help`, `echo`, `clear` (also ^L) | the basics |
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
-| `stats` | uptime, free memory, context switches, IPC and syscall counts |
+| `stats` | uptime, timer interrupts, free memory, context switches, IPC and syscall counts |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
+| `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
@@ -90,7 +93,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
 boot/    BOOTX64.EFI: hand-written UEFI bindings, ELF loader, page tables
 kernel/  the microkernel
-  src/arch.rs     GDT, TSS + I/O bitmap, IDT, 8259 PIC, PIT, APIC virtual-wire
+  src/arch.rs     GDT, TSS + I/O bitmap, IDT, 8259 PIC, LAPIC timer + TSC clock
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
@@ -143,9 +146,23 @@ struct definitions. It does the following:
   double fault on its own IST stack, which panics and names the task. NMI and
   machine checks also get an IST stack, because they can arrive in the first
   instructions of `syscall_entry`, before it has left the user stack.
-- **Scheduling.** The PIT runs at 100 Hz and drives preemptive round-robin
-  scheduling. Each task has its own kernel stack, and `switch_context` swaps
-  callee-saved registers xv6-style. The idle task runs `sti; hlt` in ring 0.
+- **Scheduling.** Preemptive round-robin with 10 ms time slices, and
+  *tickless*: there is no periodic timer interrupt. The TSC is the clock
+  (kernel time is in nanoseconds), and the local APIC timer is armed in
+  one-shot mode for the next moment the kernel has to act: the earliest
+  timeout or sleep, and the end of the running task's slice if another task
+  is ready to take over. With neither, the timer is off, and the CPU sleeps
+  in `hlt` until a device interrupt. The kernel only ever moves the alarm
+  earlier: one that is no longer needed goes off once and finds nothing to
+  do, because cancelling it would cost a LAPIC write, and under KVM every
+  LAPIC write is a VM exit (an IPC round trip would arm and cancel the slice
+  timer once each, tripling its cost). Both are calibrated against the PIT
+  once at boot; the PIT and its IRQ 0 are unused after that. `stats` counts
+  timer interrupts, and `spin` shows a busy task left alone until something
+  else wants the CPU. Each task has its own kernel stack, and
+  `switch_context` swaps callee-saved registers xv6-style. The idle task
+  runs in ring 0: it hands the CPU to any task that became ready, then
+  `sti; hlt`.
 - **Kernel concurrency.** The kernel itself never runs with interrupts
   enabled, because every IDT entry is an interrupt gate. This single-CPU model
   is why global state is just `KCell<T>`.
@@ -175,8 +192,9 @@ struct definitions. It does the following:
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
 | 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed |
 
-Timeouts are in milliseconds, with the timer's 10 ms resolution: a wait lasts
-at least the timeout and at most one tick longer. `TIMEOUT_NEVER` waits
+Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
+as soon after as the one-shot timer's interrupt can be taken (well under a
+millisecond in QEMU). `TIMEOUT_NEVER` waits
 forever. 0 fails with `E_TIMEOUT` instead of blocking, which isn't allowed for
 `call`. A `call` timeout covers the whole operation, reply included. If it
 expires after the server took the message, the server's late `reply` gets
@@ -285,9 +303,9 @@ endpoints (see above).
 
 ## Limits (by design, to stay small)
 
-- It is single-CPU and uses the legacy 8259 PIC and PIT. This is fine in
-  QEMU. Real laptops would need LAPIC/HPET timers and possibly a USB keyboard
-  driver.
+- It is single-CPU and routes device interrupts through the legacy 8259
+  PIC. The clock assumes a constant-rate TSC, as on any recent x86 CPU.
+  Real laptops would also need a USB keyboard driver.
 - There is no dynamic task creation, filesystem or name server. The boot
   tasks, their endpoints and their handles are fixed in the boot manifest.
 - RAM and the framebuffer must lie below 4 GiB, the size of the direct map.

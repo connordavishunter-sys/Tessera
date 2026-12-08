@@ -65,6 +65,7 @@ ISR_NOERR 44
 ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
+ISR_NOERR 48
 ISR_NOERR 255
 
 isr_common:
@@ -246,6 +247,7 @@ isr_table:
     .quad isr_45
     .quad isr_46
     .quad isr_47
+    .quad isr_48
 
 // Kernel stack top for syscall_entry (kept equal to TSS.rsp0), and a
 // scratch slot for the user rsp.

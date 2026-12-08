@@ -1,6 +1,6 @@
 //! Trap dispatch: CPU exceptions, hardware IRQs and the system call gate.
 
-use crate::arch::{self, IRQ_BASE};
+use crate::arch::{self, IRQ_BASE, TIMER_VECTOR};
 use crate::{syscall, task};
 
 core::arch::global_asm!(include_str!("trap.s"));
@@ -50,9 +50,16 @@ extern "C" fn trap_handler(f: &mut TrapFrame) {
     match f.vector {
         0..=31 => exception(f),
         v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => irq((v - IRQ_BASE) as u8),
+        TIMER_VECTOR => {
+            arch::lapic_eoi();
+            task::timer_interrupt();
+        }
         0x80 => syscall::dispatch(f), // pushed by syscall_entry
         _ => {} // APIC spurious
     }
+    // Whatever this trap changed (a task blocked with a timeout, one woke
+    // up), set the one-shot timer for what is due next.
+    task::program_timer();
 }
 
 fn exception(f: &mut TrapFrame) {
@@ -140,9 +147,5 @@ fn irq(n: u8) {
         }
     }
     arch::pic_eoi(n);
-    if n == 0 {
-        task::timer_tick();
-    } else {
-        task::deliver_irq(n);
-    }
+    task::deliver_irq(n);
 }
