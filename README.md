@@ -165,14 +165,14 @@ struct definitions. It does the following:
 | 3 | `reply(r, msg)` | never blocks; uses up reply handle `r` |
 | 4–5 | `yield`, `exit` | |
 | 6 | `irq_register(n, h)` | drivers only; binds IRQ *n* to the endpoint behind owner handle `h`, where it arrives with badge `IRQ_BADGE \| n` |
-| 7–8 | `task_info`, `sysinfo` | for `ps` and `stats` |
+| 7–8 | `task_info(tid, info)`, `sysinfo` | for `ps` and `stats`; introspection only (`TASK_SELF` names the caller) |
 | 9 | `map_framebuffer` | drivers only |
 | 10 | `sleep(ms)` | blocks for at least `ms` milliseconds |
 | 11 | | reserved for `ep_create` |
 | 12 | `handle_mint(owner, rights, badge)` | a client handle for the owner's endpoint, in the caller's table; needs `mint` |
 | 13 | `handle_dup(h, rights)` | a copy of client handle `h` with at most `rights` |
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
-| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint and protocol name of a slot |
+| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot |
 
 Timeouts are in milliseconds, with the timer's 10 ms resolution: a wait lasts
 at least the timeout and at most one tick longer. `TIMEOUT_NEVER` waits
@@ -186,8 +186,11 @@ fixed 256-byte messages copied by the kernel. A message carries a badge, a
 label, four argument words, two handle slots and 192 bytes
 of data.
 
-**Handles and endpoints.** Tasks don't name each other by task ID. Each task
-has a table of 32 handles, and IPC goes through them:
+**Handles and endpoints.** Tasks don't name each other by task ID: no IPC
+call takes one, `abi` defines no task numbers, and a server can't choose
+which client to receive from, only which endpoint. Task IDs appear only in
+`ps` and the kernel's log. Each task has a table of 32 handles, and IPC goes
+through them:
 
 - an *owner* handle receives on an endpoint;
 - a *client* handle sends or calls to one, and stamps every message with the

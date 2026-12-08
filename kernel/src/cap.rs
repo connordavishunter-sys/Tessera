@@ -7,8 +7,9 @@
 //! Endpoints outlive the instances of their owner: a restarted server gets
 //! the same endpoint back, with its epoch one higher, and its clients'
 //! handles keep working. Interrupts are bound to an endpoint, and pending
-//! ones wait there, so they survive a driver restart too. Every message a client sends is checked against the
-//! protocol of the endpoint (`check`); state is kept per client handle.
+//! ones wait there, so they survive a driver restart too. Every message a
+//! client sends is checked against the protocol of the endpoint (`check`);
+//! state is kept per client handle.
 //!
 //! An owner mints badged client handles (`handle_mint`), a client handle can
 //! be copied with fewer rights (`handle_dup`), and a message can pass up to
@@ -17,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State};
+use crate::task::{self, State, TID_CONSOLE, TID_GLAZE, TID_PING};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,8 +57,8 @@ pub struct Endpoint {
     pub irq_pending: u16,
 }
 
-const fn ep(owner: u64, protocol: &'static Protocol) -> Endpoint {
-    Endpoint { owner: owner as usize, protocol, epoch: 0, irq_pending: 0 }
+const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
+    Endpoint { owner, protocol, epoch: 0, irq_pending: 0 }
 }
 
 pub const EP_CONSOLE: usize = 0;
@@ -83,7 +84,7 @@ pub fn owner_restarted(tid: usize) {
 
 /// One handle the boot manifest puts in a boot task's table.
 struct Grant {
-    tid: u64,
+    tid: usize,
     slot: u64,
     kind: Kind,
     ep: usize,
@@ -118,7 +119,7 @@ const MANIFEST: &[Grant] = &[
 pub fn install_boot_handles(tid: usize) {
     let table = &mut task::k().tasks[tid].handles;
     *table = [Handle::FREE; MAX_HANDLES];
-    for g in MANIFEST.iter().filter(|g| g.tid as usize == tid) {
+    for g in MANIFEST.iter().filter(|g| g.tid == tid) {
         table[g.slot as usize] =
             Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge, state: 0 };
     }

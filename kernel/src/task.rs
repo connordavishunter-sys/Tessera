@@ -9,6 +9,12 @@ use abi::{Framebuffer, Message, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES};
 use core::mem::size_of;
 
 pub const MAX_TASKS: usize = 16;
+
+// Where the boot tasks go in the task table. Only the kernel knows these:
+// tasks reach each other through handles, never by task id.
+pub const TID_CONSOLE: usize = 1;
+pub const TID_PING: usize = 2;
+pub const TID_GLAZE: usize = 3;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -364,9 +370,9 @@ pub fn init(fb: Framebuffer) {
     init_guard_pages();
     k().fb = Some(fb);
     spawn_idle();
-    spawn(abi::TID_CONSOLE as usize, "console", CONSOLE_ELF, true, true);
-    spawn(abi::TID_PING as usize, "ping", PING_ELF, false, true);
-    spawn(abi::TID_GLAZE as usize, "glaze", GLAZE_ELF, false, true);
+    spawn(TID_CONSOLE, "console", CONSOLE_ELF, true, true);
+    spawn(TID_PING, "ping", PING_ELF, false, true);
+    spawn(TID_GLAZE, "glaze", GLAZE_ELF, false, true);
 }
 
 /// Enter the first task (idle); the timer takes it from there.

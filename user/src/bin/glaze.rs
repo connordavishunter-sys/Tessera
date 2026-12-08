@@ -1,4 +1,4 @@
-//! glaze, the kiln shell (task 3). An ordinary unprivileged task: it can only reach the
+//! glaze, the kiln shell. An ordinary unprivileged task: it can only reach the
 //! hardware by sending messages to the console server, through the handles
 //! the kernel's boot manifest gives it (`handles` lists them).
 #![no_std]
@@ -12,7 +12,7 @@ const PROMPT: &str = "\x1b[1;32mkiln\x1b[0m> ";
 
 fn main() {
     let mut me = TaskInfo::default();
-    task_info(TID_GLAZE, &mut me);
+    task_info(TASK_SELF, &mut me);
     if me.restarts == 0 {
         banner();
     } else {

@@ -83,7 +83,7 @@ pub const SYS_TASK_INFO: u64 = 7;
 pub const SYS_SYSINFO: u64 = 8;
 pub const SYS_MAP_FRAMEBUFFER: u64 = 9;
 pub const SYS_SLEEP: u64 = 10;
-// 11-13 (ep_create, handle_mint, handle_dup) come with handle passing.
+// 11 is reserved for ep_create.
 pub const SYS_HANDLE_MINT: u64 = 12;
 pub const SYS_HANDLE_DUP: u64 = 13;
 pub const SYS_HANDLE_CLOSE: u64 = 14;
@@ -144,8 +144,8 @@ pub struct Message {
     pub badge: u64,
     pub label: u64,
     pub args: [u64; 4],
-    /// Handles to pass (indices in the sender's table; 0 = none). Not
-    /// supported yet: the kernel rejects a message with any set.
+    /// Client handles to pass (slots in the sender's table; 0 = none). The
+    /// receiver sees them rewritten to slots in its own table.
     pub handles: [u32; 2],
     pub len: u64,
     pub data: [u8; MSG_DATA],
@@ -176,6 +176,9 @@ pub struct TaskInfo {
     pub restarts: u64,
     pub user_pages: u64,
 }
+
+/// `task_info` argument naming the calling task itself.
+pub const TASK_SELF: u64 = u64::MAX;
 
 pub const TASK_FREE: u64 = 0;
 pub const TASK_READY: u64 = 1;
@@ -289,16 +292,6 @@ pub const H_SELF: u64 = 3;
 
 /// glaze's badge on the handles the manifest gives it ("glaze").
 pub const BADGE_GLAZE: u64 = u64::from_le_bytes(*b"glaze\0\0\0");
-
-// ---------------------------------------------------------------------------
-// Well-known task ids (the kernel starts tasks in this order; used for
-// introspection only, not for IPC)
-// ---------------------------------------------------------------------------
-
-pub const TID_IDLE: u64 = 0;
-pub const TID_CONSOLE: u64 = 1;
-pub const TID_PING: u64 = 2;
-pub const TID_GLAZE: u64 = 3;
 
 // ---------------------------------------------------------------------------
 // Protocols

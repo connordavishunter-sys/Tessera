@@ -383,6 +383,7 @@ fn irq_register(irq: u64, h: u64) -> u64 {
 }
 
 fn task_info(tid: u64, uptr: u64) -> u64 {
+    let tid = if tid == TASK_SELF { task::k().current as u64 } else { tid };
     if tid as usize >= MAX_TASKS {
         return E_INVAL;
     }
