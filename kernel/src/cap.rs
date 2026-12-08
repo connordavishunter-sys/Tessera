@@ -38,7 +38,8 @@ pub struct Handle {
     /// Client: the badge the server sees. Reply: the call sequence number of
     /// the call it answers.
     pub badge: u64,
-    /// Client: protocol state (0 at first, or `ST_UNCERTAIN`).
+    /// Client: protocol state (0 at first, or `ST_UNCERTAIN`). Reply: how
+    /// many times the call has been replayed.
     pub state: u8,
 }
 
@@ -144,12 +145,13 @@ pub fn free(tid: usize, h: u64) {
 
 /// May client handle `hd` send `label` now, as a call or a one-way send?
 /// Returns the state the handle moves to once the message is delivered (a
-/// send) or answered without an error (a call).
+/// send) or answered without an error (a call), and whether the rule allows
+/// the call to be replayed after a server restart.
 ///
 /// The scan is linear: protocols have a handful of rules. In the uncertain
 /// state only `ST_ANY` rules match.
 #[inline]
-pub fn check(hd: &Handle, label: u64, is_call: bool) -> Result<u8, u64> {
+pub fn check(hd: &Handle, label: u64, is_call: bool) -> Result<(u8, bool), u64> {
     let proto = endpoint(hd.object as usize).protocol;
     let op = if is_call { OP_CALL } else { OP_SEND };
     let Some(rule) = proto.rules.iter().find(|r| r.label == label && (r.state == ST_ANY || r.state == hd.state))
@@ -162,7 +164,8 @@ pub fn check(hd: &Handle, label: u64, is_call: bool) -> Result<u8, u64> {
     if rule.right & !(hd.rights as u64) != 0 {
         return Err(E_PERM);
     }
-    Ok(if rule.next == ST_SAME { hd.state } else { rule.next })
+    let next = if rule.next == ST_SAME { hd.state } else { rule.next };
+    Ok((next, is_call && rule.op & OP_REPLAY != 0))
 }
 
 /// A call through client handle `h` of `tid` was delivered but never

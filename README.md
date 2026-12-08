@@ -60,7 +60,8 @@ needs `GRANT`, and a full table fails the whole message), `sleep`, crash and
 exit restarts, NX on the user stack, read-only user text, the removed
 `int 0x80` gate, a check that free memory is back to its boot value after
 eight restarts, a ping server crash in the middle of a session (glaze's
-handle keeps working, the endpoint's epoch goes up, nothing leaks), and
+handle keeps working, the endpoint's epoch goes up, nothing leaks), replay
+of a call whose server crashed (once, and only for replayable labels), and
 `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
 timeout. The full serial output goes to `build/test-serial.log`.
@@ -77,7 +78,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
-| `call <h> <label> [ms] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally passing handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
+| `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -172,7 +173,7 @@ struct definitions. It does the following:
 | 12 | `handle_mint(owner, rights, badge)` | a client handle for the owner's endpoint, in the caller's table; needs `mint` |
 | 13 | `handle_dup(h, rights)` | a copy of client handle `h` with at most `rights` |
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
-| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot |
+| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed |
 
 Timeouts are in milliseconds, with the timer's 10 ms resolution: a wait lasts
 at least the timeout and at most one tick longer. `TIMEOUT_NEVER` waits
@@ -212,7 +213,8 @@ is restarted, its endpoint stays, with its *epoch* (shown by `handles`) one
 higher. Clients blocked sending to it whose message it never took keep
 waiting, and the new instance receives them. Clients waiting for a reply get
 `E_DEAD` (in a multi-state protocol their handle becomes uncertain, since
-the server may have acted on the request). Every client handle keeps
+the server may have acted on the request), unless their call is replayable
+(see below). Every client handle keeps
 working. `call 2 CRASH` makes the ping server fault, to try it.
 
 An owner can *mint* client handles for its endpoint, each with its own badge
@@ -246,6 +248,21 @@ whether the server acted on it. The handle becomes *uncertain*: only
 any-state rules match until one sets a known state again (`RESET` for
 ping). glaze's `handles` shows each handle's state.
 
+**Replay after a restart.** A rule can mark a call as safe to perform twice
+(`OP_REPLAY`). If the server dies holding such a call and is restarted, the
+kernel doesn't fail it: it puts the caller back in line on the endpoint, and
+the new instance receives the same message again, passed handles included.
+The caller just gets the answer, and its handle's state moves as for any
+answered call. The original timeout still applies. A call is replayed at
+most once (`MAX_REPLAYS`), so a request that kills its server every time
+ends in `E_DEAD` instead of a crash loop. The server can tell a replay:
+`handle_info` on the reply handle reports how many times the call was
+replayed, so it can skip side effects a dead instance may already have had.
+The console's `READ` and `CLEAR` replay; `WRITE` doesn't, since it could
+print twice. In ping, `ECHO`, `RESET` and `FLAKY` replay, but not `BEGIN`,
+`END` or `CRASH`. `call 2 FLAKY =1` makes ping crash once on the call and
+answer the replay; `=2` crashes the replay too, and the call fails.
+
 A server does `recv(H_SERVICE)` followed by `reply`, and a client uses
 `call`. The console uses a *deferred reply* for `CON_READ`: it keeps the
 reader's reply handle and replies only when a key arrives.
@@ -262,7 +279,7 @@ reader's reply handle and replies only when a key arrives.
 
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
-reply with `E_DEAD`. Then, on another task's stack, it frees the address
+reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
 space and reloads the task from its ELF, with its boot handles and its
 endpoints (see above).
 

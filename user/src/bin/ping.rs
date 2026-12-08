@@ -1,4 +1,4 @@
-//! Ping server (task 2). Speaks the test protocol `PROTO_PING`:
+//! Ping server. Speaks the test protocol `PROTO_PING`:
 //! - ECHO replies with `args[0] + 1` (glaze's `ping` command uses it to
 //!   measure IPC round-trip cost);
 //! - DROP gets no reply, so the caller can test its timeout;
@@ -7,7 +7,9 @@
 //! - PRINT writes a line through a console handle passed with it;
 //! - KEEP holds on to the handles passed with it, and FREE lets them go;
 //! - CRASH makes it fault, to show that its endpoint and its clients'
-//!   handles survive the restart.
+//!   handles survive the restart;
+//! - FLAKY faults until the kernel has replayed the call `args[0]` times,
+//!   to show replay after a restart.
 //!
 //! Handles passed with any other label are closed.
 #![no_std]
@@ -43,6 +45,15 @@ fn main() {
             PING_CRASH => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
             },
+            PING_FLAKY => {
+                let mut hi = HandleInfo::default();
+                handle_info(r, &mut hi);
+                if hi.replays < m.args[0] {
+                    unsafe { core::ptr::read_volatile(0x10 as *const u8) };
+                }
+                m.label = 0;
+                m.args[0] = hi.replays;
+            }
             PING_PRINT => {
                 m.label = if passed[0] == 0 {
                     E_INVAL

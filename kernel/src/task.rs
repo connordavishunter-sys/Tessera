@@ -5,7 +5,7 @@ use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
 use crate::mm::{self, PAGE, PTE_NX, PTE_U, PTE_W};
 use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
-use abi::{Framebuffer, Message, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES};
+use abi::{Framebuffer, Message, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS};
 use core::mem::size_of;
 
 pub const MAX_TASKS: usize = 16;
@@ -67,6 +67,11 @@ pub struct Task {
     /// Counts this task's calls; a reply handle records the number of the
     /// call it answers.
     pub call_seq: u64,
+    /// The current call may be replayed (its rule has `OP_REPLAY`); `msg`,
+    /// `blocked_ep` and `is_call` then keep the call as it was sent.
+    pub replay_ok: bool,
+    /// How many times the current call has been replayed.
+    pub replays: u8,
     pub status: u64,
     /// What a woken `recv` returns: a reply handle, or 0.
     pub recv_ret: u64,
@@ -97,6 +102,8 @@ impl Task {
         is_call: false,
         delivered: false,
         call_seq: 0,
+        replay_ok: false,
+        replays: 0,
         status: 0,
         recv_ret: 0,
         deadline: 0,
@@ -483,9 +490,9 @@ pub fn exit_current() -> ! {
     let tid = kk.current;
     kk.tasks[tid].state = State::Zombie;
     if kk.tasks[tid].restart {
-        // Callers whose message the dead instance took get E_DEAD; senders
-        // it never got to keep waiting and go to the new instance (as do
-        // tasks that send to it from now on; see `send`).
+        // Callers whose message the dead instance took get E_DEAD, or are
+        // replayed; senders it never got to keep waiting and go to the new
+        // instance (as do tasks that send to it from now on; see `send`).
         wake_blocked_on(tid, false);
     } else {
         wake_blocked_on(tid, true);
@@ -527,15 +534,27 @@ pub fn restarting(tid: usize) -> bool {
     t.state == State::Zombie && t.restart
 }
 
-/// Fail IPC operations blocked on `tid` with E_DEAD: calls waiting for its
-/// reply, and also senders it never received from if `senders`.
+/// `tid` died. Fail IPC operations blocked on it with E_DEAD: calls waiting
+/// for its reply, and also senders it never received from if `senders`
+/// (it won't be restarted). If it will be (`!senders`), a call waiting for
+/// its reply that may be replayed, and has replays left, goes back to
+/// waiting for the endpoint's owner to receive it, so the new instance gets
+/// it again. It stays marked delivered: if it fails after all, the first
+/// instance may have acted on it.
 fn wake_blocked_on(tid: usize, senders: bool) {
+    let dead = name(tid);
     for (i, t) in k().tasks.iter_mut().enumerate() {
-        if i == tid {
+        if i == tid || t.target != tid as u64 {
+            continue;
+        }
+        if !senders && t.state == State::WaitReply && t.replay_ok && (t.replays as u64) < MAX_REPLAYS {
+            t.replays += 1;
+            t.state = State::Sending;
+            kprintln!("kiln: task {} '{}' died in a call from task {}; replaying it", tid, dead, i);
             continue;
         }
         let blocked = t.state == State::WaitReply || (senders && t.state == State::Sending);
-        if blocked && t.target == tid as u64 {
+        if blocked {
             t.status = E_DEAD;
             t.state = State::Ready;
         }

@@ -280,6 +280,10 @@ pub struct HandleInfo {
     pub state: u64,
     /// The endpoint's epoch: how many times its owner has been restarted.
     pub epoch: u64,
+    /// Reply handle: how many times the call it answers has been replayed
+    /// (0 the first time it arrives). Lets a server skip repeating side
+    /// effects a dead instance may already have had.
+    pub replays: u64,
 }
 
 /// Handles the boot manifest gives each server.
@@ -316,6 +320,14 @@ pub const ST_UNCERTAIN: u8 = 0xFE;
 pub const OP_CALL: u8 = 1;
 pub const OP_SEND: u8 = 2;
 pub const OP_EITHER: u8 = OP_CALL | OP_SEND;
+/// With `OP_CALL`: the call is safe to perform twice. If the server dies
+/// before answering it and is restarted, the kernel delivers the call again
+/// to the new instance (at most `MAX_REPLAYS` times) instead of failing it
+/// with `E_DEAD`. The caller just sees the answer.
+pub const OP_REPLAY: u8 = 4;
+/// How many times one call is replayed. A request that kills its server
+/// every time then fails with `E_DEAD` instead of crashing it forever.
+pub const MAX_REPLAYS: u64 = 1;
 
 #[derive(Clone, Copy)]
 pub struct Rule {
@@ -369,8 +381,8 @@ pub const PROTO_CONSOLE: Protocol = Protocol {
     labels: &[("WRITE", CON_WRITE), ("READ", CON_READ), ("CLEAR", CON_CLEAR), ("REBOOT", CON_REBOOT), ("POWEROFF", CON_POWEROFF)],
     rules: &[
         rule(0, CON_WRITE, OP_CALL, 0, 0),
-        rule(0, CON_READ, OP_CALL, 0, 0),
-        rule(0, CON_CLEAR, OP_CALL, 0, 0),
+        rule(0, CON_READ, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, CON_CLEAR, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, CON_REBOOT, OP_CALL, R_CON_POWER, 0),
         rule(0, CON_POWEROFF, OP_CALL, R_CON_POWER, 0),
     ],
@@ -393,14 +405,20 @@ pub const PING_PRINT: u64 = 6;
 pub const PING_KEEP: u64 = 7;
 /// Ping closes every handle it kept; `args[0]` is how many.
 pub const PING_FREE: u64 = 8;
-/// Ping faults on purpose (and the kernel restarts it).
+/// Ping faults on purpose (and the kernel restarts it). Not replayed.
 pub const PING_CRASH: u64 = 9;
+/// Replayable. Ping faults while the call has been replayed fewer than
+/// `args[0]` times, then answers with `args[0]` = the replay count. So
+/// `args[0] = 1` succeeds through one replay, and 2 runs out of replays.
+pub const PING_FLAKY: u64 = 10;
 
 pub const PING_IDLE: u8 = 0;
 pub const PING_SESSION: u8 = 1;
 
 /// Two states, to exercise transitions and recovery: idle -BEGIN-> session
-/// -END-> idle, with ECHO, DROP and RESET allowed anywhere.
+/// -END-> idle, with ECHO, DROP and RESET allowed anywhere. ECHO, RESET and
+/// FLAKY are replayed after a crash; BEGIN and END are not, because the new
+/// instance has no record of the session they act on.
 pub const PROTO_PING: Protocol = Protocol {
     name: "ping",
     states: &["idle", "session"],
@@ -414,17 +432,19 @@ pub const PROTO_PING: Protocol = Protocol {
         ("KEEP", PING_KEEP),
         ("FREE", PING_FREE),
         ("CRASH", PING_CRASH),
+        ("FLAKY", PING_FLAKY),
     ],
     rules: &[
-        rule(ST_ANY, PING_ECHO, OP_CALL, 0, ST_SAME),
+        rule(ST_ANY, PING_ECHO, OP_CALL | OP_REPLAY, 0, ST_SAME),
         rule(ST_ANY, PING_DROP, OP_CALL, 0, ST_SAME),
         rule(PING_IDLE, PING_BEGIN, OP_CALL, 0, PING_SESSION),
         rule(PING_SESSION, PING_END, OP_CALL, 0, PING_IDLE),
-        rule(ST_ANY, PING_RESET, OP_CALL, 0, PING_IDLE),
+        rule(ST_ANY, PING_RESET, OP_CALL | OP_REPLAY, 0, PING_IDLE),
         rule(ST_ANY, PING_PRINT, OP_CALL, 0, ST_SAME),
         rule(ST_ANY, PING_KEEP, OP_CALL, 0, ST_SAME),
         rule(ST_ANY, PING_FREE, OP_CALL, 0, ST_SAME),
         rule(ST_ANY, PING_CRASH, OP_CALL, 0, ST_SAME),
+        rule(ST_ANY, PING_FLAKY, OP_CALL | OP_REPLAY, 0, ST_SAME),
     ],
 };
 

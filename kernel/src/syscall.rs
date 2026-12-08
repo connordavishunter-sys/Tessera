@@ -116,8 +116,8 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         return e;
     }
     // The protocol check: nothing it rejects ever reaches the server.
-    let next = match cap::check(&hd, msg.label, is_call) {
-        Ok(next) => next,
+    let (next, replay) = match cap::check(&hd, msg.label, is_call) {
+        Ok(r) => r,
         Err(e) => return e,
     };
     msg.badge = hd.badge;
@@ -128,7 +128,17 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         return E_TIMEOUT;
     }
     if is_call {
-        k.tasks[cur].call_seq += 1;
+        let me = &mut k.tasks[cur];
+        me.call_seq += 1;
+        me.replay_ok = replay;
+        me.replays = 0;
+        if replay && receiving {
+            // Keep the call as sent, to deliver again if the server dies
+            // (the queued path below keeps it anyway).
+            me.msg = msg;
+            me.blocked_ep = ep;
+            me.is_call = true;
+        }
     }
     if receiving {
         // The owner is already waiting: hand the message over directly, with
@@ -303,9 +313,11 @@ fn reply(r: u64, uptr: u64) -> u64 {
     0
 }
 
-/// A reply handle for the call task `caller` is making now.
+/// A reply handle for the call task `caller` is making now. Its state
+/// records how many times the call has been replayed.
 fn reply_handle(caller: usize) -> Handle {
-    Handle { kind: Kind::Reply, rights: 0, object: caller as u16, badge: task::k().tasks[caller].call_seq, state: 0 }
+    let t = &task::k().tasks[caller];
+    Handle { kind: Kind::Reply, rights: 0, object: caller as u16, badge: t.call_seq, state: t.replays }
 }
 
 fn handle_close(h: u64) -> u64 {
@@ -343,6 +355,7 @@ fn handle_info(h: u64, uptr: u64) -> u64 {
         } else {
             0
         },
+        replays: if hd.kind == Kind::Reply { hd.state as u64 } else { 0 },
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }

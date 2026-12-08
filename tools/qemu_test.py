@@ -480,6 +480,47 @@ def test_ping_restart(m, st):
     check(after == free, f"free memory {after} KiB after ping restarted, {free} KiB before")
 
 
+def test_replay(m, st):
+    """A replayable call survives its server's crash: the kernel delivers it
+    again to the restarted instance, at most once."""
+    free = free_kib(m)
+    r0 = ps(m)["ping"][3]
+
+    def call(cmd):
+        out = m.run(cmd)
+        f = re.search(r": (\w+) \(0x[0-9a-f]+\), state now (\S+)", out)
+        check(f, f"no result for {cmd!r}", out)
+        return out, (f[1], f[2])
+
+    check(raw(m, "call 2 BEGIN") == ("ok", "session"), "BEGIN")
+    # FLAKY =1: the first instance dies holding the call, the new one gets it
+    # again (with the console handle passed along) and answers. glaze just
+    # sees the answer, and its handle is still in a known state.
+    out, res = call("call 2 FLAKY =1 +1")
+    check(out.count("killed: page fault") == 1, "ping should crash once", out)
+    check("died in a call from task 3; replaying it" in out, "no replay", out)
+    check(res == ("ok", "session"), f"a replayed call: {res}", out)
+    check("reply args[0] = 1" in out, "the server should see one replay", out)
+    check(ps(m)["ping"][3] == r0 + 1, "ping restarts after one replay")
+    # FLAKY =2 kills the replay too: one replay only, then E_DEAD.
+    out, res = call("call 2 FLAKY =2")
+    check(out.count("killed: page fault") == 2, "ping should crash twice", out)
+    check(out.count("replaying it") == 1, "a call is replayed at most once", out)
+    check(res == ("E_DEAD", "uncertain"), f"a call out of replays: {res}", out)
+    # CRASH isn't replayable: E_DEAD at once.
+    check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET")
+    out, res = call("call 2 CRASH")
+    check("replaying" not in out and res == ("E_DEAD", "uncertain"), f"CRASH: {res}", out)
+    check(raw(m, "call 2 ECHO") == ("ok", "uncertain"), "ECHO after the restarts")
+    rows = ps(m)
+    check(rows["ping"][3] == r0 + 4, f"ping: {rows['ping']}")
+    check(rows["console"][3] == 0, f"the console restarted: {rows['console']}")
+    check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET at the end")
+    test_handles(m, st)
+    after = free_kib(m)
+    check(after == free, f"free memory {after} KiB after the replays, {free} KiB before")
+
+
 def test_poweroff(m, st):
     m.type("poweroff\r")
     status = m.wait_exit(15)
@@ -511,6 +552,7 @@ TESTS = [
     test_ipc_after_restarts,
     test_no_leak_across_restarts,
     test_ping_restart,
+    test_replay,
     test_poweroff,
 ]
 

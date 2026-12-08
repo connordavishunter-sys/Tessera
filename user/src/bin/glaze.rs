@@ -150,7 +150,7 @@ fn help() {
     println!("  handles         list my handles: kind, badge, endpoint, protocol state, rights");
     println!("  call <h> <label> [ms]  call through handle h with any label (name or number)");
     println!("  send <h> <label>       the same as a one-way send");
-    println!("                         (both also take +slot to pass a handle, and text)");
+    println!("                         (both also take =n for args[0], +slot to pass a handle, and text)");
     println!("  dup <h> <rights>       copy a client handle with fewer rights");
     println!("  mint <h> <badge> <rights>  make a client handle for the endpoint I own in h");
     println!("  close <h>              free a handle slot");
@@ -291,17 +291,18 @@ fn handle_state(h: u64) -> &'static str {
     handle_protocol(&hi).map_or("?", |p| p.state_name(hi.state))
 }
 
-/// `call <slot> <label> [ms] [+slot ...] [text]` / `send ...`: send any
-/// label, by name or number, through one of my handles, passing up to two
-/// handles (`+slot`) and some text, and show what the kernel and the server
-/// made of it.
+/// `call <slot> <label> [ms] [=arg] [+slot ...] [text]` / `send ...`: send
+/// any label, by name or number, through one of my handles, with `args[0]`,
+/// up to two handles (`+slot`) and some text, and show what the kernel and
+/// the server made of it.
 fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     let op = if is_call { "call" } else { "send" };
     let (Some(h), Some(label)) = (args.next().and_then(|s| s.parse::<u64>().ok()), args.next()) else {
-        println!("usage: {} <slot> <label> [timeout ms] [+slot ...] [text]", op);
+        println!("usage: {} <slot> <label> [timeout ms] [=arg] [+slot ...] [text]", op);
         return;
     };
     let mut ms = 1000;
+    let mut arg = 0;
     let mut pass = [0u32; 2];
     let mut npass = 0;
     let mut text = [0u8; MSG_DATA];
@@ -314,6 +315,8 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
             }
             pass[npass] = slot;
             npass += 1;
+        } else if let Some(n) = a.strip_prefix('=').and_then(|s| s.parse().ok()) {
+            arg = n;
         } else if let (Ok(n), 0) = (a.parse(), ntext) {
             ms = n;
         } else {
@@ -338,6 +341,7 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     let name = proto.and_then(|p| p.label_name(l)).unwrap_or("?");
     let mut m = Message::new(l);
     m.handles = pass;
+    m.args[0] = arg;
     m.set_bytes(&text[..ntext]);
     let r = if is_call { call_timeout(h, &mut m, ms) } else { send_timeout(h, &m, ms) };
     let res = if r == 0 && is_call { m.label } else { r };
