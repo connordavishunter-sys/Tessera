@@ -9,11 +9,21 @@ fn simple(label: u64) -> u64 {
 }
 
 pub fn write(bytes: &[u8]) {
+    write_to(H_CONSOLE, bytes);
+}
+
+/// Write through console handle `h` (for a task that was passed one).
+/// Returns 0, or the first error.
+pub fn write_to(h: u64, bytes: &[u8]) -> u64 {
     for chunk in bytes.chunks(MSG_DATA) {
         let mut m = Message::new(CON_WRITE);
         m.set_bytes(chunk);
-        call(H_CONSOLE, &mut m);
+        let r = call(h, &mut m);
+        if is_err(r) {
+            return r;
+        }
     }
+    0
 }
 
 /// Block until at least one byte of input is available; returns the count.

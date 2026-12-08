@@ -306,6 +306,79 @@ def test_protocols(m, st):
     check(rows["ping"][1] == "recv-blocked" and rows["ping"][3] == 0, f"ping server is unwell: {rows['ping']}")
 
 
+def new_handle(m, cmd):
+    out = m.run(cmd)
+    f = re.search(r": new handle in slot (\d+)", out)
+    check(f, f"{cmd!r} made no handle", out)
+    return int(f[1])
+
+
+def handle_rows(m):
+    out = m.run("handles")
+    rows = {}
+    for line in out.splitlines():
+        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s*(.*)$", line)
+        if f:
+            rows[int(f[1])] = (f[2], f[3], f[4], f[6].split())
+    return rows
+
+
+def test_handle_passing(m, st):
+    # A copy of the console handle without POWER can't power off: the
+    # kernel refuses (E_PERM) and the console never hears of it.
+    nopower = new_handle(m, "dup 1 call grant")
+    check(raw(m, f"call {nopower} POWEROFF") == ("E_PERM", "ready"), "poweroff without POWER was not refused")
+    # Rights only shrink: asking for POWER back gives a copy without it.
+    again = new_handle(m, f"dup {nopower} call grant POWER")
+    check(handle_rows(m)[again][3] == ["call", "grant"], f"dup added rights: {handle_rows(m)[again]}")
+    m.run(f"close {again}")
+
+    # glaze passes ping the POWER-less console handle; ping writes through it.
+    out = m.run(f"call 2 PRINT +{nopower} hello from ping")
+    check(re.search(r"^ping: hello from ping$", out, re.M), "ping did not write through the passed handle", out)
+    check(": ok (0x0)" in out, "PRINT failed", out)
+    check(nopower in handle_rows(m), "passing a handle took it away from glaze")
+
+    # Passing needs GRANT on the handle passed, and only client handles pass.
+    nogrant = new_handle(m, "dup 1 call")
+    out = m.run(f"call 2 PRINT +{nogrant} should not appear")
+    check(": E_PERM" in out and "ping: should" not in out, "a handle without GRANT was passed", out)
+    check(raw(m, "call 2 PRINT +3 owner")[0] == "E_BADHANDLE", "an owner handle was passed")
+    check(raw(m, "call 2 PRINT +9 empty")[0] == "E_BADHANDLE", "an empty slot was passed")
+
+    # Fill ping's table, two passed handles at a time. Each call also needs a
+    # slot for its reply handle, so with 30 free slots 14 calls fit and the
+    # 15th fails as a whole.
+    kept = 0
+    for i in range(20):
+        out = m.run("call 2 KEEP +2 +2")
+        if ": E_NOSPACE" in out:
+            break
+        f = re.search(r"reply args\[0\] = (\d+)", out)
+        check(f and int(f[1]) == kept + 2, f"KEEP #{i + 1}", out)
+        kept += 2
+    check(kept == 28, f"ping's table took {kept} passed handles before E_NOSPACE, expected 28")
+    # Nothing was half-passed: one handle (two slots with the reply) still fits.
+    out = m.run("call 2 KEEP +2")
+    check("reply args[0] = 29" in out, "a failed message left a handle behind", out)
+    out = m.run("call 2 FREE")
+    check("reply args[0] = 29" in out, "FREE", out)
+
+    # Minting: the owner of glaze's endpoint makes a badged client handle.
+    visitor = new_handle(m, "mint 3 visitor call")
+    check(handle_rows(m)[visitor] == ("client", "'visitor'", "glaze", ["call"]), f"minted {handle_rows(m)[visitor]}")
+    for cmd, err in (("mint 3 1 recv", "E_INVAL"), ("mint 1 x call", "E_BADHANDLE"),
+                     (f"mint 3 {1 << 63} call", "E_INVAL"), (f"dup 3 call", "E_BADHANDLE")):
+        out = m.run(cmd)
+        check(f": {err}" in out, f"{cmd!r} should fail with {err}", out)
+
+    for h in (nopower, nogrant, visitor):
+        m.run(f"close {h}")
+    test_handles(m, st)  # back to the boot handles
+    rows = ps(m)
+    check(rows["ping"][1] == "recv-blocked" and rows["console"][1] == "recv-blocked", f"a server is stuck: {rows}")
+
+
 def test_sleep(m, st):
     out = m.run("sleep 200")
     f = re.search(r"slept (\d+) ms \(asked for 200\)", out)
@@ -400,6 +473,7 @@ TESTS = [
     test_syscall_preserves_registers,
     test_ipc_timeouts,
     test_protocols,
+    test_handle_passing,
     test_sleep,
     test_crash_restarts_glaze,
     test_exit_restarts_glaze,

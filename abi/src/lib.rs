@@ -84,6 +84,8 @@ pub const SYS_SYSINFO: u64 = 8;
 pub const SYS_MAP_FRAMEBUFFER: u64 = 9;
 pub const SYS_SLEEP: u64 = 10;
 // 11-13 (ep_create, handle_mint, handle_dup) come with handle passing.
+pub const SYS_HANDLE_MINT: u64 = 12;
+pub const SYS_HANDLE_DUP: u64 = 13;
 pub const SYS_HANDLE_CLOSE: u64 = 14;
 pub const SYS_HANDLE_INFO: u64 = 15;
 
@@ -254,6 +256,10 @@ pub const R_CALL: u64 = 1 << 1;
 pub const R_RECV: u64 = 1 << 2;
 pub const R_MINT: u64 = 1 << 3;
 pub const R_GRANT: u64 = 1 << 4;
+/// All protocol rights (the high 8 bits).
+pub const R_PROTOCOL: u64 = 0xFF00;
+/// Rights a client handle can have (what `handle_mint` accepts).
+pub const R_CLIENT: u64 = R_SEND | R_CALL | R_GRANT | R_PROTOCOL;
 /// Console protocol right: reboot and power off.
 pub const R_CON_POWER: u64 = 1 << 8;
 
@@ -384,6 +390,14 @@ pub const PING_BEGIN: u64 = 3;
 pub const PING_END: u64 = 4;
 /// Back to idle from any state, including uncertain.
 pub const PING_RESET: u64 = 5;
+/// Passes a console handle in `handles[0]`; ping writes `"ping: " + data`
+/// through it, then closes it.
+pub const PING_PRINT: u64 = 6;
+/// Ping keeps the handles passed with it; the reply's `args[0]` is how many
+/// it now holds. For filling a handle table in tests.
+pub const PING_KEEP: u64 = 7;
+/// Ping closes every handle it kept; `args[0]` is how many.
+pub const PING_FREE: u64 = 8;
 
 pub const PING_IDLE: u8 = 0;
 pub const PING_SESSION: u8 = 1;
@@ -393,13 +407,25 @@ pub const PING_SESSION: u8 = 1;
 pub const PROTO_PING: Protocol = Protocol {
     name: "ping",
     states: &["idle", "session"],
-    labels: &[("ECHO", PING_ECHO), ("DROP", PING_DROP), ("BEGIN", PING_BEGIN), ("END", PING_END), ("RESET", PING_RESET)],
+    labels: &[
+        ("ECHO", PING_ECHO),
+        ("DROP", PING_DROP),
+        ("BEGIN", PING_BEGIN),
+        ("END", PING_END),
+        ("RESET", PING_RESET),
+        ("PRINT", PING_PRINT),
+        ("KEEP", PING_KEEP),
+        ("FREE", PING_FREE),
+    ],
     rules: &[
         rule(ST_ANY, PING_ECHO, OP_CALL, 0, ST_SAME),
         rule(ST_ANY, PING_DROP, OP_CALL, 0, ST_SAME),
         rule(PING_IDLE, PING_BEGIN, OP_CALL, 0, PING_SESSION),
         rule(PING_SESSION, PING_END, OP_CALL, 0, PING_IDLE),
         rule(ST_ANY, PING_RESET, OP_CALL, 0, PING_IDLE),
+        rule(ST_ANY, PING_PRINT, OP_CALL, 0, ST_SAME),
+        rule(ST_ANY, PING_KEEP, OP_CALL, 0, ST_SAME),
+        rule(ST_ANY, PING_FREE, OP_CALL, 0, ST_SAME),
     ],
 };
 

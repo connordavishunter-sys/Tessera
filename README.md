@@ -54,7 +54,9 @@ make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "
 order: boot, shell basics, `ps`, glaze's boot handles, `stats`, a 5000-call IPC benchmark, register
 preservation across 20000 system calls, IPC timeouts, protocol enforcement
 (unknown labels, out-of-order labels, the wrong operation, and recovery from
-the uncertain state), `sleep`, crash and
+the uncertain state), handle minting, narrowing and passing (a console handle
+without `POWER` can't power off, ping writes through a passed handle, passing
+needs `GRANT`, and a full table fails the whole message), `sleep`, crash and
 exit restarts, NX on the user stack, read-only user text, the removed
 `int 0x80` gate, a check that free memory is back to its boot value after
 eight restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
@@ -72,7 +74,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state and rights |
-| `call <h> <label> [ms]`, `send <h> <label>` | send any label (by name, such as `BEGIN`, or number) through handle `h`, and show the result and the handle's state afterwards |
+| `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
+| `call <h> <label> [ms] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally passing handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -163,7 +166,9 @@ struct definitions. It does the following:
 | 7–8 | `task_info`, `sysinfo` | for `ps` and `stats` |
 | 9 | `map_framebuffer` | drivers only |
 | 10 | `sleep(ms)` | blocks for at least `ms` milliseconds |
-| 11–13 | | reserved for `ep_create`, `mint` and `dup` |
+| 11 | | reserved for `ep_create` |
+| 12 | `handle_mint(owner, rights, badge)` | a client handle for the owner's endpoint, in the caller's table; needs `mint` |
+| 13 | `handle_dup(h, rights)` | a copy of client handle `h` with at most `rights` |
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
 | 15 | `handle_info(h, info)` | kind, rights, badge, endpoint and protocol name of a slot |
 
@@ -176,7 +181,7 @@ expires after the server took the message, the server's late `reply` gets
 
 **IPC** is synchronous and rendezvous-based, in the style of L4/QNX, with
 fixed 256-byte messages copied by the kernel. A message carries a badge, a
-label, four argument words, two handle slots (unused for now) and 192 bytes
+label, four argument words, two handle slots and 192 bytes
 of data.
 
 **Handles and endpoints.** Tasks don't name each other by task ID. Each task
@@ -196,8 +201,18 @@ plus up to eight protocol rights such as the console's `POWER` (reboot and
 power off). The endpoints, and the handles each boot task starts with, come
 from a *boot manifest* in `kernel/src/cap.rs`. A restarted task gets its
 manifest handles again, and a restarted server keeps its endpoint, so
-clients' handles keep working. Creating endpoints, minting badged handles
-and passing handles in messages come later.
+clients' handles keep working.
+
+An owner can *mint* client handles for its endpoint, each with its own badge
+and rights. Any client handle can be copied with *dup*, but rights only
+shrink: glaze can make a console handle without `POWER`, and nobody can add
+it back. A message passes up to two client handles in `handles`: each needs
+`grant`. The kernel copies them into the receiver's table and rewrites the
+slots to the receiver's numbers. The sender keeps its own handle. Delivery is
+all or nothing: if the receiver's table can't take every passed handle plus
+the reply handle, the message fails with `E_NOSPACE` and nothing is copied. A
+minted, copied or passed handle starts its own protocol session in state 0.
+Creating new endpoints at run time comes later.
 
 **Protocols.** Each endpoint has a protocol (constants in `abi`): rules
 saying which label a client may send in which state, whether as a `call` or

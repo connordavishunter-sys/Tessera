@@ -78,6 +78,18 @@ pub fn handle_close(h: u64) -> u64 {
     syscall(SYS_HANDLE_CLOSE, h, 0)
 }
 
+/// Make a client handle for the endpoint behind owner handle `h`, with
+/// `rights` (from `R_CLIENT`) and a badge the server will see. Returns its slot.
+pub fn handle_mint(h: u64, rights: u64, badge: u64) -> u64 {
+    syscall3(SYS_HANDLE_MINT, h, rights, badge)
+}
+
+/// Copy client handle `h` keeping at most `rights`. The copy has the same
+/// badge and starts a fresh protocol session. Returns its slot.
+pub fn handle_dup(h: u64, rights: u64) -> u64 {
+    syscall(SYS_HANDLE_DUP, h, rights)
+}
+
 pub fn handle_info(h: u64, info: &mut HandleInfo) -> u64 {
     syscall(SYS_HANDLE_INFO, h, info as *mut _ as u64)
 }

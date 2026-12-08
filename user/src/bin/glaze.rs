@@ -113,6 +113,15 @@ fn run(cmdline: &str) {
         "timeout" => timeouts(),
         "handles" => handles(),
         "call" => raw(true, parts),
+        "dup" => dup(parts),
+        "mint" => mint(parts),
+        "close" => match parts.next().and_then(|s| s.parse().ok()) {
+            Some(h) => {
+                let r = handle_close(h);
+                println!("close: {}", err_name(r));
+            }
+            None => println!("usage: close <slot>"),
+        },
         "send" => raw(false, parts),
         "regs" => regs(parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000)),
         "exit" => {
@@ -141,6 +150,10 @@ fn help() {
     println!("  handles         list my handles: kind, badge, endpoint, protocol state, rights");
     println!("  call <h> <label> [ms]  call through handle h with any label (name or number)");
     println!("  send <h> <label>       the same as a one-way send");
+    println!("                         (both also take +slot to pass a handle, and text)");
+    println!("  dup <h> <rights>       copy a client handle with fewer rights");
+    println!("  mint <h> <badge> <rights>  make a client handle for the endpoint I own in h");
+    println!("  close <h>              free a handle slot");
     println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
@@ -278,16 +291,40 @@ fn handle_state(h: u64) -> &'static str {
     handle_protocol(&hi).map_or("?", |p| p.state_name(hi.state))
 }
 
-/// `call <slot> <label> [ms]` / `send <slot> <label>`: send any label, by
-/// name or number, through one of my handles, and show what the kernel and
-/// the server made of it.
+/// `call <slot> <label> [ms] [+slot ...] [text]` / `send ...`: send any
+/// label, by name or number, through one of my handles, passing up to two
+/// handles (`+slot`) and some text, and show what the kernel and the server
+/// made of it.
 fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     let op = if is_call { "call" } else { "send" };
     let (Some(h), Some(label)) = (args.next().and_then(|s| s.parse::<u64>().ok()), args.next()) else {
-        println!("usage: {} <slot> <label> [timeout ms]", op);
+        println!("usage: {} <slot> <label> [timeout ms] [+slot ...] [text]", op);
         return;
     };
-    let ms = args.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let mut ms = 1000;
+    let mut pass = [0u32; 2];
+    let mut npass = 0;
+    let mut text = [0u8; MSG_DATA];
+    let mut ntext = 0;
+    for a in args {
+        if let Some(slot) = a.strip_prefix('+').and_then(|s| s.parse().ok()) {
+            if npass == 2 {
+                println!("{}: at most two handles per message", op);
+                return;
+            }
+            pass[npass] = slot;
+            npass += 1;
+        } else if let (Ok(n), 0) = (a.parse(), ntext) {
+            ms = n;
+        } else {
+            for &b in if ntext > 0 { b" ".as_slice() } else { b"".as_slice() }.iter().chain(a.as_bytes()) {
+                if ntext < MSG_DATA {
+                    text[ntext] = b;
+                    ntext += 1;
+                }
+            }
+        }
+    }
     let mut hi = HandleInfo::default();
     if handle_info(h, &mut hi) != 0 {
         println!("{}: no handle in slot {}", op, h);
@@ -300,9 +337,70 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     };
     let name = proto.and_then(|p| p.label_name(l)).unwrap_or("?");
     let mut m = Message::new(l);
+    m.handles = pass;
+    m.set_bytes(&text[..ntext]);
     let r = if is_call { call_timeout(h, &mut m, ms) } else { send_timeout(h, &m, ms) };
     let res = if r == 0 && is_call { m.label } else { r };
     println!("{} {} {} ({}): {} ({:#x}), state now {}", op, h, name, l, err_name(res), res, handle_state(h));
+    if r == 0 && is_call && m.args[0] != 0 {
+        println!("reply args[0] = {}", m.args[0]);
+    }
+}
+
+const RIGHT_NAMES: [(u64, &str); 6] =
+    [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_CON_POWER, "POWER")];
+
+/// Rights by name ("call grant POWER"); "none" for no rights.
+fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
+    let mut rights = 0;
+    for n in names {
+        if n == "none" {
+            continue;
+        }
+        rights |= RIGHT_NAMES.iter().find(|(_, s)| s.eq_ignore_ascii_case(n))?.0;
+    }
+    Some(rights)
+}
+
+fn show_new(op: &str, r: u64) {
+    if is_err(r) {
+        println!("{}: {} ({:#x})", op, err_name(r), r);
+    } else {
+        println!("{}: new handle in slot {}", op, r);
+    }
+}
+
+/// `dup <slot> <rights...>`: copy a client handle with fewer rights.
+fn dup(mut args: core::str::SplitWhitespace) {
+    let Some(h) = args.next().and_then(|s| s.parse().ok()) else {
+        println!("usage: dup <slot> <rights...|none>");
+        return;
+    };
+    let Some(rights) = parse_rights(args) else {
+        println!("dup: rights are send, call, grant, POWER or none");
+        return;
+    };
+    show_new("dup", handle_dup(h, rights));
+}
+
+/// `mint <owner slot> <badge> <rights...>`: a badge is a number or up to 8
+/// characters of text.
+fn mint(mut args: core::str::SplitWhitespace) {
+    let (Some(h), Some(b)) = (args.next().and_then(|s| s.parse().ok()), args.next()) else {
+        println!("usage: mint <owner slot> <badge> <rights...|none>");
+        return;
+    };
+    let badge = b.parse().unwrap_or_else(|_| {
+        let mut bytes = [0u8; 8];
+        let n = b.len().min(8);
+        bytes[..n].copy_from_slice(&b.as_bytes()[..n]);
+        u64::from_le_bytes(bytes)
+    });
+    let Some(rights) = parse_rights(args) else {
+        println!("mint: rights are send, call, grant, POWER or none");
+        return;
+    };
+    show_new("mint", handle_mint(h, rights, badge));
 }
 
 /// Print a badge as text if it is printable ASCII ('glaze'), else as hex.
@@ -321,8 +419,6 @@ fn show_badge(b: u64) {
 }
 
 fn handles() {
-    const RIGHTS: [(u64, &str); 6] =
-        [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_CON_POWER, "POWER")];
     println!("SLOT  KIND    BADGE       ENDPOINT  STATE      RIGHTS");
     for h in 1..MAX_HANDLES as u64 {
         let mut hi = HandleInfo::default();
@@ -333,7 +429,7 @@ fn handles() {
         show_badge(hi.badge);
         let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
         print!("  {:<8}  {:<9} ", core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?"), handle_state(h));
-        for (bit, name) in RIGHTS {
+        for (bit, name) in RIGHT_NAMES {
             if hi.rights & bit != 0 {
                 print!(" {}", name);
             }

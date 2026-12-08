@@ -39,6 +39,8 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_SYSINFO => sysinfo(a),
         SYS_MAP_FRAMEBUFFER => map_framebuffer(a),
         SYS_SLEEP => sleep(a),
+        SYS_HANDLE_MINT => cap::mint(task::current(), a, b, c),
+        SYS_HANDLE_DUP => cap::dup(task::current(), a, b),
         SYS_HANDLE_CLOSE => handle_close(a),
         SYS_HANDLE_INFO => handle_info(a, b),
         _ => E_INVAL,
@@ -110,8 +112,8 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         return E_FAULT;
     }
     let Some(mut msg) = read_user::<Message>(uptr) else { return E_FAULT };
-    if msg.handles != [0, 0] {
-        return E_INVAL; // passing handles isn't supported yet
+    if let Err(e) = cap::check_pass(cur, &msg) {
+        return e;
     }
     // The protocol check: nothing it rejects ever reaches the server.
     let next = match cap::check(&hd, msg.label, is_call) {
@@ -130,15 +132,11 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     }
     if receiving {
         // The owner is already waiting: hand the message over directly, with
-        // a reply handle in its table if this is a call.
-        let ret = if is_call {
-            let reply = Handle { kind: Kind::Reply, rights: 0, object: cur as u16, badge: k.tasks[cur].call_seq, state: 0 };
-            match cap::alloc(dst, reply) {
-                Some(r) => r,
-                None => return E_NOSPACE,
-            }
-        } else {
-            0
+        // any passed handles and, for a call, a reply handle in its table.
+        let reply = is_call.then(|| reply_handle(cur));
+        let ret = match cap::transfer(cur, dst, &mut msg, reply) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         k.ipc_messages += 1;
         let d = &mut k.tasks[dst];
@@ -227,17 +225,20 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
         if k.tasks[s].state != State::Sending || k.tasks[s].blocked_ep != ep || k.tasks[s].target != cur as u64 {
             continue;
         }
-        let ret = if k.tasks[s].is_call {
-            let reply = Handle { kind: Kind::Reply, rights: 0, object: s as u16, badge: k.tasks[s].call_seq, state: 0 };
-            match cap::alloc(cur, reply) {
-                Some(r) => r,
-                None => return E_NOSPACE,
+        let reply = k.tasks[s].is_call.then(|| reply_handle(s));
+        let mut m = k.tasks[s].msg;
+        let ret = match cap::transfer(s, cur, &mut m, reply) {
+            Ok(r) => r,
+            Err(e) => {
+                // No room here for what it passes: that message fails as a
+                // whole, and we look for another.
+                let t = &mut k.tasks[s];
+                t.status = e;
+                t.state = State::Ready;
+                continue;
             }
-        } else {
-            0
         };
         let t = &mut k.tasks[s];
-        let m = t.msg;
         if t.is_call {
             t.state = State::WaitReply; // stays blocked until we reply
             t.delivered = true;
@@ -280,13 +281,19 @@ fn reply(r: u64, uptr: u64) -> u64 {
     if hd.kind != Kind::Reply {
         return E_BADHANDLE;
     }
-    if msg.handles != [0, 0] {
-        return E_INVAL; // checked first, so the reply handle survives a bad message
+    // Errors up to the transfer leave the reply handle in place, so the
+    // server can still answer (without the handles, say).
+    if let Err(e) = cap::check_pass(cur, &msg) {
+        return e;
     }
-    cap::free(cur, r);
     if !cap::reply_live(cur, &hd) {
+        cap::free(cur, r);
         return E_NOT_WAITING; // the caller timed out or died
     }
+    if let Err(e) = cap::transfer(cur, hd.object as usize, &mut msg, None) {
+        return e;
+    }
+    cap::free(cur, r);
     msg.badge = 0;
     k.ipc_messages += 1;
     let d = &mut k.tasks[hd.object as usize];
@@ -294,6 +301,11 @@ fn reply(r: u64, uptr: u64) -> u64 {
     d.status = 0;
     d.state = State::Ready;
     0
+}
+
+/// A reply handle for the call task `caller` is making now.
+fn reply_handle(caller: usize) -> Handle {
+    Handle { kind: Kind::Reply, rights: 0, object: caller as u16, badge: task::k().tasks[caller].call_seq, state: 0 }
 }
 
 fn handle_close(h: u64) -> u64 {

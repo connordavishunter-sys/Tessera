@@ -7,6 +7,12 @@
 //! so a restarted server gets the same endpoint back and its clients' handles
 //! keep working. Every message a client sends is checked against the
 //! protocol of the endpoint (`check`); state is kept per client handle.
+//!
+//! An owner mints badged client handles (`handle_mint`), a client handle can
+//! be copied with fewer rights (`handle_dup`), and a message can pass up to
+//! two client handles that carry `GRANT` (`check_pass`, then `transfer` at
+//! delivery). Passing copies: the sender keeps its handle. Every copy starts
+//! a fresh protocol session in state 0.
 
 use crate::task::{self, State};
 use abi::*;
@@ -160,24 +166,98 @@ pub fn reply_live(server: usize, hd: &Handle) -> bool {
     t.state == State::WaitReply && t.target == server as u64 && t.call_seq == hd.badge
 }
 
-/// Put `hd` in a free slot of `tid`'s table. If the table is full, first
-/// drop reply handles whose caller has stopped waiting (it timed out or
-/// died), so a server that never answers some calls can't run out of slots.
-pub fn alloc(tid: usize, hd: Handle) -> Option<u64> {
-    for pass in 0..2 {
-        let table = &mut task::k().tasks[tid].handles;
-        if let Some(i) = (1..MAX_HANDLES).find(|&i| table[i].kind == Kind::Free) {
-            table[i] = hd;
-            return Some(i as u64);
-        }
-        if pass == 0 {
-            for i in 1..MAX_HANDLES {
-                let h = task::k().tasks[tid].handles[i];
-                if h.kind == Kind::Reply && !reply_live(tid, &h) {
-                    free(tid, i as u64);
-                }
-            }
+fn free_slots(tid: usize) -> usize {
+    task::k().tasks[tid].handles[1..].iter().filter(|h| h.kind == Kind::Free).count()
+}
+
+/// Make sure `tid` has `n` free slots. If not, first drop reply handles whose
+/// caller has stopped waiting (it timed out or died), so a server that never
+/// answers some calls can't run out of slots.
+fn reserve(tid: usize, n: usize) -> bool {
+    if free_slots(tid) >= n {
+        return true;
+    }
+    for i in 1..MAX_HANDLES {
+        let h = task::k().tasks[tid].handles[i];
+        if h.kind == Kind::Reply && !reply_live(tid, &h) {
+            free(tid, i as u64);
         }
     }
-    None
+    free_slots(tid) >= n
+}
+
+/// Put `hd` in a free slot of `tid`'s table (call `reserve` first).
+fn put(tid: usize, hd: Handle) -> u64 {
+    let table = &mut task::k().tasks[tid].handles;
+    let i = (1..MAX_HANDLES).find(|&i| table[i].kind == Kind::Free).expect("reserved slot");
+    table[i] = hd;
+    i as u64
+}
+
+pub fn alloc(tid: usize, hd: Handle) -> Option<u64> {
+    reserve(tid, 1).then(|| put(tid, hd))
+}
+
+/// Check the handles message `msg` from `tid` passes: each nonzero slot must
+/// hold a client handle with `GRANT`. Done before anything is delivered.
+pub fn check_pass(tid: usize, msg: &Message) -> Result<(), u64> {
+    for &h in msg.handles.iter().filter(|&&h| h != 0) {
+        let hd = get(tid, h as u64).ok_or(E_BADHANDLE)?;
+        if hd.kind != Kind::Client {
+            return Err(E_BADHANDLE);
+        }
+        if hd.rights as u64 & R_GRANT == 0 {
+            return Err(E_PERM);
+        }
+    }
+    Ok(())
+}
+
+/// Deliver the handles `msg` passes from `from` to `to`, plus a reply handle
+/// if `reply` is given, all or nothing: if `to` lacks room for every one of
+/// them, nothing is copied and the message fails with `E_NOSPACE`, so a
+/// handle is never half-passed. Rewrites `msg.handles` to `to`'s slots and
+/// returns the reply handle's slot (or 0). `from`'s table hasn't changed since
+/// `check_pass`: a task blocked in IPC can't touch its own table.
+pub fn transfer(from: usize, to: usize, msg: &mut Message, reply: Option<Handle>) -> Result<u64, u64> {
+    let passed = msg.handles.iter().filter(|&&h| h != 0).count();
+    if passed == 0 && reply.is_none() {
+        return Ok(0);
+    }
+    if !reserve(to, passed + reply.is_some() as usize) {
+        return Err(E_NOSPACE);
+    }
+    for slot in msg.handles.iter_mut().filter(|h| **h != 0) {
+        let hd = task::k().tasks[from].handles[*slot as usize];
+        *slot = put(to, Handle { state: 0, ..hd }) as u32;
+    }
+    Ok(reply.map_or(0, |r| put(to, r)))
+}
+
+/// A new client handle for the endpoint behind owner handle `h`, with the
+/// given rights and badge, in `tid`'s own table.
+pub fn mint(tid: usize, h: u64, rights: u64, badge: u64) -> u64 {
+    let Some(hd) = get(tid, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Owner {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & R_MINT == 0 {
+        return E_PERM;
+    }
+    if rights & !R_CLIENT != 0 || badge & IRQ_BADGE != 0 {
+        return E_INVAL; // not client rights, or a badge reserved for interrupts
+    }
+    let new = Handle { kind: Kind::Client, rights: rights as u16, object: hd.object, badge, state: 0 };
+    alloc(tid, new).unwrap_or(E_NOSPACE)
+}
+
+/// A copy of client handle `h` with at most `rights` (rights only shrink).
+/// It keeps the badge and starts a fresh protocol session.
+pub fn dup(tid: usize, h: u64, rights: u64) -> u64 {
+    let Some(hd) = get(tid, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Client {
+        return E_BADHANDLE;
+    }
+    let new = Handle { rights: hd.rights & rights as u16, state: 0, ..hd };
+    alloc(tid, new).unwrap_or(E_NOSPACE)
 }
