@@ -55,6 +55,9 @@ pub struct Task {
     pub target: u64,
     pub blocked_ep: u16,
     pub is_call: bool,
+    /// Set when this task's call reaches the server (enters WaitReply), so a
+    /// call that then fails is known to have been delivered.
+    pub delivered: bool,
     /// Counts this task's calls; a reply handle records the number of the
     /// call it answers.
     pub call_seq: u64,
@@ -87,6 +90,7 @@ impl Task {
         target: NOBODY,
         blocked_ep: 0,
         is_call: false,
+        delivered: false,
         call_seq: 0,
         status: 0,
         recv_ret: 0,

@@ -112,6 +112,8 @@ fn run(cmdline: &str) {
         },
         "timeout" => timeouts(),
         "handles" => handles(),
+        "call" => raw(true, parts),
+        "send" => raw(false, parts),
         "regs" => regs(parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000)),
         "exit" => {
             println!("bye (the kernel will restart me)");
@@ -136,7 +138,9 @@ fn help() {
     println!("  ping [n]        time n IPC round trips to the ping server");
     println!("  sleep <ms>      sleep, and show how long it took");
     println!("  timeout         try IPC timeouts: recv, a call nobody answers, a poll");
-    println!("  handles         list my handles: kind, rights, badge, endpoint");
+    println!("  handles         list my handles: kind, badge, endpoint, protocol state, rights");
+    println!("  call <h> <label> [ms]  call through handle h with any label (name or number)");
+    println!("  send <h> <label>       the same as a one-way send");
     println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
@@ -197,9 +201,10 @@ fn ping(n: u64) {
     let c0 = rdtsc();
     let mut m = Message::new(0);
     for i in 0..n {
-        m.label = i;
+        m.label = PING_ECHO;
+        m.args[0] = i;
         let r = call(H_PING, &mut m);
-        if is_err(r) || m.label != i + 1 {
+        if is_err(r) || m.label != 0 || m.args[0] != i + 1 {
             println!("ping: bad reply at {} (err {:#x})", i, r);
             return;
         }
@@ -234,8 +239,8 @@ fn timeouts() {
     let r = recv_timeout(H_SELF, &mut m, 50);
     show("recv on my endpoint, 50 ms timeout:", r, t0);
 
-    // The ping server drops PING_NO_REPLY messages without replying.
-    m.label = PING_NO_REPLY;
+    // The ping server takes DROP messages and never replies.
+    m.label = PING_DROP;
     let t0 = now_ms();
     let r = call_timeout(H_PING, &mut m, 100);
     show("call with no reply, 100 ms timeout:", r, t0);
@@ -245,9 +250,59 @@ fn timeouts() {
     show("recv poll (0 ms):", r, t0);
 
     // The server is fine afterwards; its dropped call doesn't linger.
-    m.label = 41;
+    m.label = PING_ECHO;
+    m.args[0] = 41;
     let r = call_timeout(H_PING, &mut m, 1000);
-    println!("ping server still answers: {}", if r == 0 && m.label == 42 { "yes" } else { "no" });
+    println!("ping server still answers: {}", if r == 0 && m.args[0] == 42 { "yes" } else { "no" });
+
+    // The dropped call was delivered but never answered, so the kernel no
+    // longer knows the handle's protocol state. RESET puts it back to idle.
+    println!("ping handle after the dropped call: {}", handle_state(H_PING));
+    m.label = PING_RESET;
+    call(H_PING, &mut m);
+    println!("ping handle after RESET: {}", handle_state(H_PING));
+}
+
+/// The protocol a handle speaks, by name.
+fn handle_protocol(hi: &HandleInfo) -> Option<&'static Protocol> {
+    let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
+    protocol(core::str::from_utf8(&hi.protocol[..n]).ok()?)
+}
+
+/// The protocol state of client handle `h`, by name.
+fn handle_state(h: u64) -> &'static str {
+    let mut hi = HandleInfo::default();
+    if handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_CLIENT {
+        return "-";
+    }
+    handle_protocol(&hi).map_or("?", |p| p.state_name(hi.state))
+}
+
+/// `call <slot> <label> [ms]` / `send <slot> <label>`: send any label, by
+/// name or number, through one of my handles, and show what the kernel and
+/// the server made of it.
+fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
+    let op = if is_call { "call" } else { "send" };
+    let (Some(h), Some(label)) = (args.next().and_then(|s| s.parse::<u64>().ok()), args.next()) else {
+        println!("usage: {} <slot> <label> [timeout ms]", op);
+        return;
+    };
+    let ms = args.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let mut hi = HandleInfo::default();
+    if handle_info(h, &mut hi) != 0 {
+        println!("{}: no handle in slot {}", op, h);
+        return;
+    }
+    let proto = handle_protocol(&hi);
+    let Some(l) = label.parse().ok().or_else(|| proto.and_then(|p| p.label(label))) else {
+        println!("{}: unknown label '{}'", op, label);
+        return;
+    };
+    let name = proto.and_then(|p| p.label_name(l)).unwrap_or("?");
+    let mut m = Message::new(l);
+    let r = if is_call { call_timeout(h, &mut m, ms) } else { send_timeout(h, &m, ms) };
+    let res = if r == 0 && is_call { m.label } else { r };
+    println!("{} {} {} ({}): {} ({:#x}), state now {}", op, h, name, l, err_name(res), res, handle_state(h));
 }
 
 /// Print a badge as text if it is printable ASCII ('glaze'), else as hex.
@@ -268,7 +323,7 @@ fn show_badge(b: u64) {
 fn handles() {
     const RIGHTS: [(u64, &str); 6] =
         [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_CON_POWER, "POWER")];
-    println!("SLOT  KIND    BADGE       ENDPOINT  RIGHTS");
+    println!("SLOT  KIND    BADGE       ENDPOINT  STATE      RIGHTS");
     for h in 1..MAX_HANDLES as u64 {
         let mut hi = HandleInfo::default();
         if handle_info(h, &mut hi) != 0 {
@@ -277,7 +332,7 @@ fn handles() {
         print!("{:>4}  {:<6}  ", h, handle_kind_name(hi.kind));
         show_badge(hi.badge);
         let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
-        print!("  {:<8} ", core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?"));
+        print!("  {:<8}  {:<9} ", core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?"), handle_state(h));
         for (bit, name) in RIGHTS {
             if hi.rights & bit != 0 {
                 print!(" {}", name);

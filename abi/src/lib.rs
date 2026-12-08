@@ -105,11 +105,30 @@ pub const E_NOT_WAITING: u64 = -5i64 as u64;
 pub const E_TIMEOUT: u64 = -6i64 as u64;
 /// Not a valid handle of the right kind in this task.
 pub const E_BADHANDLE: u64 = -7i64 as u64;
+/// No protocol rule allows this label in the handle's state, or the label
+/// must be sent with the other operation (`call` vs one-way `send`).
+pub const E_PROTOCOL: u64 = -8i64 as u64;
 /// A handle table is full.
 pub const E_NOSPACE: u64 = -9i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0
+}
+
+pub fn err_name(v: u64) -> &'static str {
+    match v {
+        E_INVAL => "E_INVAL",
+        E_DEAD => "E_DEAD",
+        E_FAULT => "E_FAULT",
+        E_PERM => "E_PERM",
+        E_NOT_WAITING => "E_NOT_WAITING",
+        E_TIMEOUT => "E_TIMEOUT",
+        E_BADHANDLE => "E_BADHANDLE",
+        E_PROTOCOL => "E_PROTOCOL",
+        E_NOSPACE => "E_NOSPACE",
+        _ if is_err(v) => "error",
+        _ => "ok",
+    }
 }
 
 pub const MSG_DATA: usize = 192;
@@ -248,6 +267,8 @@ pub struct HandleInfo {
     pub object: u64,
     /// The endpoint's protocol name (owner, client).
     pub protocol: [u8; 16],
+    /// Protocol state of a client handle (or `ST_UNCERTAIN`).
+    pub state: u64,
 }
 
 /// Handles the boot manifest gives each server.
@@ -271,8 +292,67 @@ pub const TID_CONSOLE: u64 = 1;
 pub const TID_PING: u64 = 2;
 pub const TID_GLAZE: u64 = 3;
 
-/// Ping server: a message with this label gets no reply (for timeout tests).
-pub const PING_NO_REPLY: u64 = u64::MAX;
+// ---------------------------------------------------------------------------
+// Protocols
+//
+// A protocol lists which labels a client may send in which state, whether as a
+// `call` or a one-way `send`, which protocol right each needs, and the state it
+// leads to. The kernel checks every message against the protocol of the
+// endpoint it is sent to; anything without a matching rule fails with
+// `E_PROTOCOL` (or `E_PERM` for a missing right) and is never delivered.
+// State is kept per client handle and starts at 0.
+// ---------------------------------------------------------------------------
+
+/// Rule state: matches in every state, including `ST_UNCERTAIN`.
+pub const ST_ANY: u8 = 0xFF;
+/// Rule next state: leave the state as it is.
+pub const ST_SAME: u8 = 0xFF;
+/// A handle's state after a call that was delivered but never answered (it
+/// timed out, or the server died) in a protocol with more than one state.
+/// Only `ST_ANY` rules match until one of them sets a known state again.
+pub const ST_UNCERTAIN: u8 = 0xFE;
+
+pub const OP_CALL: u8 = 1;
+pub const OP_SEND: u8 = 2;
+pub const OP_EITHER: u8 = OP_CALL | OP_SEND;
+
+#[derive(Clone, Copy)]
+pub struct Rule {
+    pub state: u8,
+    pub label: u64,
+    pub op: u8,
+    /// Protocol rights the handle needs (0: none).
+    pub right: u64,
+    pub next: u8,
+}
+
+pub struct Protocol {
+    pub name: &'static str,
+    /// State names; state 0 is the initial state. At most 8.
+    pub states: &'static [&'static str],
+    /// Label names, for tools such as glaze's `call` command.
+    pub labels: &'static [(&'static str, u64)],
+    pub rules: &'static [Rule],
+}
+
+impl Protocol {
+    pub fn state_name(&self, st: u64) -> &'static str {
+        match st {
+            s if s == ST_UNCERTAIN as u64 => "uncertain",
+            s => self.states.get(s as usize).copied().unwrap_or("?"),
+        }
+    }
+    pub fn label(&self, name: &str) -> Option<u64> {
+        self.labels.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, l)| l)
+    }
+    pub fn label_name(&self, label: u64) -> Option<&'static str> {
+        self.labels.iter().find(|&&(_, l)| l == label).map(|&(n, _)| n)
+    }
+}
+
+const fn rule(state: u8, label: u64, op: u8, right: u64, next: u8) -> Rule {
+    Rule { state, label, op, right, next }
+}
 
 // Console server protocol (message labels).
 pub const CON_WRITE: u64 = 1;
@@ -280,3 +360,54 @@ pub const CON_READ: u64 = 2;
 pub const CON_CLEAR: u64 = 3;
 pub const CON_REBOOT: u64 = 4;
 pub const CON_POWEROFF: u64 = 5;
+
+/// One state: the protocol enforces the label set and the POWER right.
+pub const PROTO_CONSOLE: Protocol = Protocol {
+    name: "console",
+    states: &["ready"],
+    labels: &[("WRITE", CON_WRITE), ("READ", CON_READ), ("CLEAR", CON_CLEAR), ("REBOOT", CON_REBOOT), ("POWEROFF", CON_POWEROFF)],
+    rules: &[
+        rule(0, CON_WRITE, OP_CALL, 0, 0),
+        rule(0, CON_READ, OP_CALL, 0, 0),
+        rule(0, CON_CLEAR, OP_CALL, 0, 0),
+        rule(0, CON_REBOOT, OP_CALL, R_CON_POWER, 0),
+        rule(0, CON_POWEROFF, OP_CALL, R_CON_POWER, 0),
+    ],
+};
+
+// Ping server test protocol (message labels).
+/// Replies with `args[0] + 1`, in any state.
+pub const PING_ECHO: u64 = 1;
+/// Gets no reply, so the caller can test its timeout.
+pub const PING_DROP: u64 = 2;
+pub const PING_BEGIN: u64 = 3;
+pub const PING_END: u64 = 4;
+/// Back to idle from any state, including uncertain.
+pub const PING_RESET: u64 = 5;
+
+pub const PING_IDLE: u8 = 0;
+pub const PING_SESSION: u8 = 1;
+
+/// Two states, to exercise transitions and recovery: idle -BEGIN-> session
+/// -END-> idle, with ECHO, DROP and RESET allowed anywhere.
+pub const PROTO_PING: Protocol = Protocol {
+    name: "ping",
+    states: &["idle", "session"],
+    labels: &[("ECHO", PING_ECHO), ("DROP", PING_DROP), ("BEGIN", PING_BEGIN), ("END", PING_END), ("RESET", PING_RESET)],
+    rules: &[
+        rule(ST_ANY, PING_ECHO, OP_CALL, 0, ST_SAME),
+        rule(ST_ANY, PING_DROP, OP_CALL, 0, ST_SAME),
+        rule(PING_IDLE, PING_BEGIN, OP_CALL, 0, PING_SESSION),
+        rule(PING_SESSION, PING_END, OP_CALL, 0, PING_IDLE),
+        rule(ST_ANY, PING_RESET, OP_CALL, 0, PING_IDLE),
+    ],
+};
+
+/// glaze's own endpoint. Nothing may be sent to it yet.
+pub const PROTO_GLAZE: Protocol = Protocol { name: "glaze", states: &["ready"], labels: &[], rules: &[] };
+
+pub const PROTOCOLS: [&Protocol; 3] = [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE];
+
+pub fn protocol(name: &str) -> Option<&'static Protocol> {
+    PROTOCOLS.iter().copied().find(|p| p.name == name)
+}

@@ -113,7 +113,13 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     if msg.handles != [0, 0] {
         return E_INVAL; // passing handles isn't supported yet
     }
+    // The protocol check: nothing it rejects ever reaches the server.
+    let next = match cap::check(&hd, msg.label, is_call) {
+        Ok(next) => next,
+        Err(e) => return e,
+    };
     msg.badge = hd.badge;
+    k.tasks[cur].delivered = false;
 
     let receiving = k.tasks[dst].state == State::Receiving && k.tasks[dst].blocked_ep == ep;
     if !receiving && timeout == 0 {
@@ -126,7 +132,7 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         // The owner is already waiting: hand the message over directly, with
         // a reply handle in its table if this is a call.
         let ret = if is_call {
-            let reply = Handle { kind: Kind::Reply, rights: 0, object: cur as u16, badge: k.tasks[cur].call_seq };
+            let reply = Handle { kind: Kind::Reply, rights: 0, object: cur as u16, badge: k.tasks[cur].call_seq, state: 0 };
             match cap::alloc(dst, reply) {
                 Some(r) => r,
                 None => return E_NOSPACE,
@@ -141,11 +147,13 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         d.recv_ret = ret;
         d.state = State::Ready;
         if !is_call {
+            cap::set_state(cur, h, next);
             return 0;
         }
         let me = &mut k.tasks[cur];
         me.state = State::WaitReply;
         me.target = dst as u64;
+        me.delivered = true;
     } else {
         // Block until the owner receives on this endpoint.
         k.ipc_messages += 1;
@@ -161,13 +169,26 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     task::schedule();
 
     // Woken: the message was taken (and, for call, replied to), the owner
-    // died, or the timeout expired.
+    // died, or the timeout expired. Only this task changes its own handles'
+    // state, so slot `h` still holds the handle the message went through.
     let me = &task::k().tasks[cur];
     if me.status != 0 {
+        if me.delivered {
+            cap::mark_uncertain(cur, h); // the server has it, but no answer came
+        }
         return me.status;
     }
-    if is_call && !write_user(uptr, me.msg) {
-        return E_FAULT;
+    if is_call {
+        let reply = me.msg;
+        // An error reply means the request didn't happen: the state stays.
+        if !is_err(reply.label) {
+            cap::set_state(cur, h, next);
+        }
+        if !write_user(uptr, reply) {
+            return E_FAULT;
+        }
+    } else {
+        cap::set_state(cur, h, next);
     }
     0
 }
@@ -207,7 +228,7 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
             continue;
         }
         let ret = if k.tasks[s].is_call {
-            let reply = Handle { kind: Kind::Reply, rights: 0, object: s as u16, badge: k.tasks[s].call_seq };
+            let reply = Handle { kind: Kind::Reply, rights: 0, object: s as u16, badge: k.tasks[s].call_seq, state: 0 };
             match cap::alloc(cur, reply) {
                 Some(r) => r,
                 None => return E_NOSPACE,
@@ -219,6 +240,7 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
         let m = t.msg;
         if t.is_call {
             t.state = State::WaitReply; // stays blocked until we reply
+            t.delivered = true;
         } else {
             t.status = 0;
             t.state = State::Ready;
@@ -285,13 +307,26 @@ fn handle_close(h: u64) -> u64 {
 
 fn handle_info(h: u64, uptr: u64) -> u64 {
     let Some(hd) = cap::get(task::current(), h) else { return E_BADHANDLE };
-    let (kind, protocol) = match hd.kind {
-        Kind::Free => (HANDLE_FREE, [0; 16]),
-        Kind::Owner => (HANDLE_OWNER, cap::endpoint(hd.object as usize).protocol),
-        Kind::Client => (HANDLE_CLIENT, cap::endpoint(hd.object as usize).protocol),
-        Kind::Reply => (HANDLE_REPLY, [0; 16]),
+    let kind = match hd.kind {
+        Kind::Free => HANDLE_FREE,
+        Kind::Owner => HANDLE_OWNER,
+        Kind::Client => HANDLE_CLIENT,
+        Kind::Reply => HANDLE_REPLY,
     };
-    let info = HandleInfo { kind, rights: hd.rights as u64, badge: hd.badge, object: hd.object as u64, protocol };
+    let mut protocol = [0u8; 16];
+    if matches!(hd.kind, Kind::Owner | Kind::Client) {
+        let name = cap::endpoint(hd.object as usize).protocol.name.as_bytes();
+        let n = name.len().min(15);
+        protocol[..n].copy_from_slice(&name[..n]);
+    }
+    let info = HandleInfo {
+        kind,
+        rights: hd.rights as u64,
+        badge: hd.badge,
+        object: hd.object as u64,
+        protocol,
+        state: hd.state as u64,
+    };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
 

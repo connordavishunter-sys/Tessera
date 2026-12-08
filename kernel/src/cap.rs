@@ -5,7 +5,8 @@
 //! handle answers one call. For now the endpoints are fixed at boot and the
 //! boot manifest below fills each boot task's table whenever it (re)starts,
 //! so a restarted server gets the same endpoint back and its clients' handles
-//! keep working. Protocols are only named here; enforcement comes later.
+//! keep working. Every message a client sends is checked against the
+//! protocol of the endpoint (`check`); state is kept per client handle.
 
 use crate::task::{self, State};
 use abi::*;
@@ -27,27 +28,18 @@ pub struct Handle {
     /// Client: the badge the server sees. Reply: the call sequence number of
     /// the call it answers.
     pub badge: u64,
+    /// Client: protocol state (0 at first, or `ST_UNCERTAIN`).
+    pub state: u8,
 }
 
 impl Handle {
-    pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0 };
+    pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0 };
 }
 
 pub struct Endpoint {
     /// The task that receives on it.
     pub owner: usize,
-    pub protocol: [u8; 16],
-}
-
-const fn name16(s: &str) -> [u8; 16] {
-    let b = s.as_bytes();
-    let mut out = [0u8; 16];
-    let mut i = 0;
-    while i < b.len() && i < 15 {
-        out[i] = b[i];
-        i += 1;
-    }
-    out
+    pub protocol: &'static Protocol,
 }
 
 pub const EP_CONSOLE: usize = 0;
@@ -55,9 +47,9 @@ pub const EP_PING: usize = 1;
 pub const EP_GLAZE: usize = 2;
 
 const ENDPOINTS: [Endpoint; 3] = [
-    Endpoint { owner: TID_CONSOLE as usize, protocol: name16("console") },
-    Endpoint { owner: TID_PING as usize, protocol: name16("ping") },
-    Endpoint { owner: TID_GLAZE as usize, protocol: name16("glaze") },
+    Endpoint { owner: TID_CONSOLE as usize, protocol: &PROTO_CONSOLE },
+    Endpoint { owner: TID_PING as usize, protocol: &PROTO_PING },
+    Endpoint { owner: TID_GLAZE as usize, protocol: &PROTO_GLAZE },
 ];
 
 pub fn endpoint(ep: usize) -> &'static Endpoint {
@@ -103,7 +95,7 @@ pub fn install_boot_handles(tid: usize) {
     *table = [Handle::FREE; MAX_HANDLES];
     for g in MANIFEST.iter().filter(|g| g.tid as usize == tid) {
         table[g.slot as usize] =
-            Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge };
+            Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge, state: 0 };
     }
 }
 
@@ -122,6 +114,43 @@ pub fn get(tid: usize, h: u64) -> Option<Handle> {
 
 pub fn free(tid: usize, h: u64) {
     task::k().tasks[tid].handles[h as usize] = Handle::FREE;
+}
+
+/// May client handle `hd` send `label` now, as a call or a one-way send?
+/// Returns the state the handle moves to once the message is delivered (a
+/// send) or answered without an error (a call).
+///
+/// The scan is linear: protocols have a handful of rules. In the uncertain
+/// state only `ST_ANY` rules match.
+#[inline]
+pub fn check(hd: &Handle, label: u64, is_call: bool) -> Result<u8, u64> {
+    let proto = ENDPOINTS[hd.object as usize].protocol;
+    let op = if is_call { OP_CALL } else { OP_SEND };
+    let Some(rule) = proto.rules.iter().find(|r| r.label == label && (r.state == ST_ANY || r.state == hd.state))
+    else {
+        return Err(E_PROTOCOL);
+    };
+    if rule.op & op == 0 {
+        return Err(E_PROTOCOL);
+    }
+    if rule.right & !(hd.rights as u64) != 0 {
+        return Err(E_PERM);
+    }
+    Ok(if rule.next == ST_SAME { hd.state } else { rule.next })
+}
+
+/// A call through client handle `h` of `tid` was delivered but never
+/// answered. In a protocol with more than one state the server may or may not
+/// have acted on it, so the handle's state is no longer known.
+pub fn mark_uncertain(tid: usize, h: u64) {
+    let hd = &mut task::k().tasks[tid].handles[h as usize];
+    if hd.kind == Kind::Client && ENDPOINTS[hd.object as usize].protocol.states.len() > 1 {
+        hd.state = ST_UNCERTAIN;
+    }
+}
+
+pub fn set_state(tid: usize, h: u64, st: u8) {
+    task::k().tasks[tid].handles[h as usize].state = st;
 }
 
 /// Is the caller named by reply handle `hd` (held by `server`) still

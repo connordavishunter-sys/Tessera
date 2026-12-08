@@ -52,7 +52,9 @@ make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "
 
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
 order: boot, shell basics, `ps`, glaze's boot handles, `stats`, a 5000-call IPC benchmark, register
-preservation across 20000 system calls, IPC timeouts and `sleep`, crash and
+preservation across 20000 system calls, IPC timeouts, protocol enforcement
+(unknown labels, out-of-order labels, the wrong operation, and recovery from
+the uncertain state), `sleep`, crash and
 exit restarts, NX on the user stack, read-only user text, the removed
 `int 0x80` gate, a check that free memory is back to its boot value after
 eight restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
@@ -69,7 +71,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
-| `handles` | glaze's handle table: slot, kind, badge, endpoint and rights |
+| `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state and rights |
+| `call <h> <label> [ms]`, `send <h> <label>` | send any label (by name, such as `BEGIN`, or number) through handle `h`, and show the result and the handle's state afterwards |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -193,10 +196,28 @@ plus up to eight protocol rights such as the console's `POWER` (reboot and
 power off). The endpoints, and the handles each boot task starts with, come
 from a *boot manifest* in `kernel/src/cap.rs`. A restarted task gets its
 manifest handles again, and a restarted server keeps its endpoint, so
-clients' handles keep working. Each endpoint names its protocol (`console`,
-`ping`, `glaze`), but the kernel doesn't check labels or protocol rights yet.
-Creating endpoints, minting badged handles and passing handles in messages
-come later.
+clients' handles keep working. Creating endpoints, minting badged handles
+and passing handles in messages come later.
+
+**Protocols.** Each endpoint has a protocol (constants in `abi`): rules
+saying which label a client may send in which state, whether as a `call` or
+a one-way `send`, which protocol right it needs, and the state it leads to.
+The kernel checks every message before delivery. A label with no matching
+rule, or sent with the wrong operation, fails with `E_PROTOCOL`, and a
+missing protocol right fails with `E_PERM`; either way the server never
+sees the message. State is kept per client handle. A one-way send moves it
+when delivered, and a call moves it when answered with a non-error label.
+
+- `console` has one state, so it enforces the label set and the `POWER`
+  right on `REBOOT` and `POWEROFF`.
+- `ping` is a two-state test protocol: idle `BEGIN`→ session `END`→ idle,
+  with `ECHO`, `DROP` (never answered) and `RESET` allowed in any state.
+
+If a call is delivered but never answered (it timed out, or the server
+died) in a protocol with more than one state, the kernel can't know
+whether the server acted on it. The handle becomes *uncertain*: only
+any-state rules match until one sets a known state again (`RESET` for
+ping). glaze's `handles` shows each handle's state.
 
 A server does `recv(H_SERVICE)` followed by `reply`, and a client uses
 `call`. The console uses a *deferred reply* for `CON_READ`: it keeps the

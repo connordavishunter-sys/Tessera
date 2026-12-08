@@ -209,13 +209,13 @@ def test_handles(m, st):
     out = m.run("handles")
     rows = {}
     for line in out.splitlines():
-        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s*(.*)$", line)
+        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s*(.*)$", line)
         if f:
-            rows[int(f[1])] = (f[2], f[3], f[4], f[5].split())
+            rows[int(f[1])] = (f[2], f[3], f[4], f[5], f[6].split())
     want = {
-        1: ("client", "'glaze'", "console", ["call", "grant", "POWER"]),
-        2: ("client", "'glaze'", "ping", ["send", "call", "grant"]),
-        3: ("owner", "0x00000000", "glaze", ["recv", "mint"]),
+        1: ("client", "'glaze'", "console", "ready", ["call", "grant", "POWER"]),
+        2: ("client", "'glaze'", "ping", "idle", ["send", "call", "grant"]),
+        3: ("owner", "0x00000000", "glaze", "-", ["recv", "mint"]),
     }
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
@@ -258,8 +258,52 @@ def test_ipc_timeouts(m, st):
     res, t, code = elapsed(out, "recv poll (0 ms):")
     check(res == "timed out" and t <= 10, f"recv poll: {res} after {t} ms", out)
     check("ping server still answers: yes" in out, "ping server broken after a timed-out call", out)
+    check("ping handle after the dropped call: uncertain" in out, "a delivered, unanswered call left the state known", out)
+    check("ping handle after RESET: idle" in out, "RESET did not bring the ping handle back to idle", out)
     rows = ps(m)
     check(rows["ping"][1] == "recv-blocked", f"ping server is {rows['ping'][1]}")
+
+
+def raw(m, cmd):
+    """Run a glaze `call`/`send` command; return (result name, state after)."""
+    out = m.run(cmd)
+    f = re.search(r": (\w+) \(0x[0-9a-f]+\), state now (\S+)", out)
+    check(f, f"no result for {cmd!r}", out)
+    return f[1], f[2]
+
+
+def test_protocols(m, st):
+    steps = [
+        # The console's protocol has no label 99. If the console had seen it,
+        # it would have answered E_INVAL.
+        ("call 1 99", "E_PROTOCOL", "ready"),
+        ("call 2 END", "E_PROTOCOL", "idle"),  # END while idle
+        ("send 2 BEGIN", "E_PROTOCOL", "idle"),  # BEGIN must be a call
+        ("call 2 BEGIN", "ok", "session"),
+        ("call 2 BEGIN", "E_PROTOCOL", "session"),
+        ("call 2 ECHO", "ok", "session"),
+        ("call 2 END", "ok", "idle"),
+        # A call that times out after the server took it leaves the state
+        # unknown: only rules for any state (ECHO, DROP, RESET) match.
+        ("call 2 BEGIN", "ok", "session"),
+        ("call 2 DROP 50", "E_TIMEOUT", "uncertain"),
+        ("call 2 END", "E_PROTOCOL", "uncertain"),
+        ("call 2 BEGIN", "E_PROTOCOL", "uncertain"),
+        ("call 2 ECHO", "ok", "uncertain"),
+        ("call 2 RESET", "ok", "idle"),
+        ("call 2 BEGIN", "ok", "session"),
+        ("call 2 END", "ok", "idle"),
+        ("call 3 1", "E_BADHANDLE", "-"),  # an owner handle can't call
+        ("call 9 1", None, None),
+    ]
+    for cmd, want_res, want_state in steps:
+        if want_res is None:
+            check("no handle in slot 9" in m.run(cmd), f"{cmd!r} found a handle")
+            continue
+        res, state = raw(m, cmd)
+        check((res, state) == (want_res, want_state), f"{cmd!r}: {res}, state {state}; expected {want_res}, state {want_state}")
+    rows = ps(m)
+    check(rows["ping"][1] == "recv-blocked" and rows["ping"][3] == 0, f"ping server is unwell: {rows['ping']}")
 
 
 def test_sleep(m, st):
@@ -355,6 +399,7 @@ TESTS = [
     test_ping_ipc,
     test_syscall_preserves_registers,
     test_ipc_timeouts,
+    test_protocols,
     test_sleep,
     test_crash_restarts_glaze,
     test_exit_restarts_glaze,
