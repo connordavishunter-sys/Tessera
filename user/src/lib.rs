@@ -26,35 +26,39 @@ pub fn syscall(n: u64, a: u64, b: u64) -> u64 {
     syscall3(n, a, b, 0)
 }
 
-/// Send `m` to `dst`; blocks until `dst` receives it.
-pub fn send(dst: u64, m: &Message) -> u64 {
-    send_timeout(dst, m, TIMEOUT_NEVER)
+/// Send `m` through client handle `h`; blocks until the endpoint's owner
+/// receives it.
+pub fn send(h: u64, m: &Message) -> u64 {
+    send_timeout(h, m, TIMEOUT_NEVER)
 }
 
 /// `send`, giving up with `E_TIMEOUT` after `ms` milliseconds (0: don't block).
-pub fn send_timeout(dst: u64, m: &Message, ms: u64) -> u64 {
-    syscall3(SYS_SEND, dst, m as *const _ as u64, ms)
+pub fn send_timeout(h: u64, m: &Message, ms: u64) -> u64 {
+    syscall3(SYS_SEND, h, m as *const _ as u64, ms)
 }
 
-/// Receive a message from `from` (or `ANY`). Returns the sender id.
-pub fn recv(from: u64, m: &mut Message) -> u64 {
-    recv_timeout(from, m, TIMEOUT_NEVER)
+/// Receive on the endpoint behind owner handle `h`. Returns a reply handle
+/// if the message came from a `call` (answer it with `reply`), 0 for a
+/// one-way send or an interrupt (`m.badge & IRQ_BADGE`), or an error.
+pub fn recv(h: u64, m: &mut Message) -> u64 {
+    recv_timeout(h, m, TIMEOUT_NEVER)
 }
 
 /// `recv`, giving up with `E_TIMEOUT` after `ms` milliseconds (0: don't block).
-pub fn recv_timeout(from: u64, m: &mut Message, ms: u64) -> u64 {
-    syscall3(SYS_RECV, from, m as *mut _ as u64, ms)
+pub fn recv_timeout(h: u64, m: &mut Message, ms: u64) -> u64 {
+    syscall3(SYS_RECV, h, m as *mut _ as u64, ms)
 }
 
-/// Send `m` to `dst` and wait for the reply, which overwrites `m`.
-pub fn call(dst: u64, m: &mut Message) -> u64 {
-    call_timeout(dst, m, TIMEOUT_NEVER)
+/// Send `m` through client handle `h` and wait for the reply, which
+/// overwrites `m`.
+pub fn call(h: u64, m: &mut Message) -> u64 {
+    call_timeout(h, m, TIMEOUT_NEVER)
 }
 
 /// `call`, giving up with `E_TIMEOUT` if no reply came within `ms`
 /// milliseconds (`ms` must be at least 1). A late reply is then dropped.
-pub fn call_timeout(dst: u64, m: &mut Message, ms: u64) -> u64 {
-    syscall3(SYS_CALL, dst, m as *mut _ as u64, ms)
+pub fn call_timeout(h: u64, m: &mut Message, ms: u64) -> u64 {
+    syscall3(SYS_CALL, h, m as *mut _ as u64, ms)
 }
 
 /// Block for at least `ms` milliseconds (the timer ticks every 10 ms).
@@ -62,9 +66,20 @@ pub fn sleep(ms: u64) {
     syscall(SYS_SLEEP, ms, 0);
 }
 
-/// Reply to a task blocked in `call` to us. Never blocks.
-pub fn reply(dst: u64, m: &Message) -> u64 {
-    syscall(SYS_REPLY, dst, m as *const _ as u64)
+/// Answer a call through the reply handle `recv` returned; uses it up.
+/// Never blocks. `E_NOT_WAITING` if the caller gave up or died.
+pub fn reply(r: u64, m: &Message) -> u64 {
+    syscall(SYS_REPLY, r, m as *const _ as u64)
+}
+
+/// Free a handle slot. A server that won't answer a call closes its reply
+/// handle.
+pub fn handle_close(h: u64) -> u64 {
+    syscall(SYS_HANDLE_CLOSE, h, 0)
+}
+
+pub fn handle_info(h: u64, info: &mut HandleInfo) -> u64 {
+    syscall(SYS_HANDLE_INFO, h, info as *mut _ as u64)
 }
 
 pub fn yield_now() {

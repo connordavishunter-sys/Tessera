@@ -18,6 +18,7 @@
 #[macro_use]
 mod serial;
 mod arch;
+mod cap;
 mod mm;
 mod syscall;
 mod task;

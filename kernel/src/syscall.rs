@@ -1,15 +1,18 @@
 //! System calls and synchronous IPC.
 //!
-//! IPC is a rendezvous: `send` blocks until the receiver takes the message,
-//! `recv` blocks until someone sends. `call` = send + wait for `reply`, as one
-//! operation, which is how clients talk to servers. `reply` never blocks.
-//! Messages are fixed-size (256 bytes) and copied by the kernel.
+//! IPC is a rendezvous on endpoints, named through handles (see cap.rs):
+//! `send` on a client handle blocks until the endpoint's owner takes the
+//! message, `recv` on an owner handle blocks until a client sends. `call` =
+//! send + wait for `reply`, as one operation, which is how clients talk to
+//! servers; `recv` hands the server a reply handle for it. `reply` never
+//! blocks. Messages are fixed-size (256 bytes) and copied by the kernel.
 //!
 //! send, recv and call take a timeout in milliseconds (`TIMEOUT_NEVER` to
 //! wait forever, 0 to fail with `E_TIMEOUT` instead of blocking). For call it
 //! covers the whole operation, including the wait for the reply.
 
 use crate::arch::{self, TIMER_HZ};
+use crate::cap::{self, Handle, Kind};
 use crate::mm::{self, PAGE, PTE_DEVICE, PTE_PWT, PTE_U, PTE_W};
 use crate::task::{self, MAX_TASKS, State};
 use crate::trap::TrapFrame;
@@ -36,6 +39,8 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_SYSINFO => sysinfo(a),
         SYS_MAP_FRAMEBUFFER => map_framebuffer(a),
         SYS_SLEEP => sleep(a),
+        SYS_HANDLE_CLOSE => handle_close(a),
+        SYS_HANDLE_INFO => handle_info(a, b),
         _ => E_INVAL,
     };
 }
@@ -74,60 +79,88 @@ fn deadline(ms: u64) -> u64 {
     task::k().ticks.saturating_add(ticks).saturating_add(1)
 }
 
-fn valid_peer(tid: u64) -> bool {
-    tid != 0
-        && (tid as usize) < MAX_TASKS
-        && !matches!(task::k().tasks[tid as usize].state, State::Free | State::Zombie)
+fn valid_peer(tid: usize) -> bool {
+    tid != 0 && tid < MAX_TASKS && !matches!(task::k().tasks[tid].state, State::Free | State::Zombie)
 }
 
-fn send(dst: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
+fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     let k = task::k();
     let cur = k.current;
     if is_call && timeout == 0 {
         return E_INVAL; // a call always waits for its reply
     }
-    // A crashed task that is being restarted is still a valid destination:
-    // the sender blocks below and the new instance picks the message up.
-    let restarting = (dst as usize) < MAX_TASKS && task::restarting(dst as usize);
-    if !(valid_peer(dst) || restarting) || dst as usize == cur {
+    let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Client {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & if is_call { R_CALL } else { R_SEND } == 0 {
+        return E_PERM;
+    }
+    let ep = hd.object;
+    let dst = cap::endpoint(ep as usize).owner;
+    if dst == cur {
         return E_INVAL;
+    }
+    // An owner that crashed and is being restarted still counts: the sender
+    // blocks below and the new instance picks the message up.
+    if !(valid_peer(dst) || task::restarting(dst)) {
+        return E_DEAD;
     }
     if is_call && !mm::user_range_ok(cur_pml4(), uptr, MSG_SIZE, true) {
         return E_FAULT;
     }
     let Some(mut msg) = read_user::<Message>(uptr) else { return E_FAULT };
-    msg.sender = cur as u64;
+    if msg.handles != [0, 0] {
+        return E_INVAL; // passing handles isn't supported yet
+    }
+    msg.badge = hd.badge;
 
-    let d = &mut k.tasks[dst as usize];
-    let receiving = d.state == State::Receiving && (d.target == ANY || d.target == cur as u64);
+    let receiving = k.tasks[dst].state == State::Receiving && k.tasks[dst].blocked_ep == ep;
     if !receiving && timeout == 0 {
         return E_TIMEOUT;
     }
-    k.ipc_messages += 1;
+    if is_call {
+        k.tasks[cur].call_seq += 1;
+    }
     if receiving {
-        // Receiver is already waiting: hand the message over directly.
+        // The owner is already waiting: hand the message over directly, with
+        // a reply handle in its table if this is a call.
+        let ret = if is_call {
+            let reply = Handle { kind: Kind::Reply, rights: 0, object: cur as u16, badge: k.tasks[cur].call_seq };
+            match cap::alloc(dst, reply) {
+                Some(r) => r,
+                None => return E_NOSPACE,
+            }
+        } else {
+            0
+        };
+        k.ipc_messages += 1;
+        let d = &mut k.tasks[dst];
         d.msg = msg;
         d.status = 0;
+        d.recv_ret = ret;
         d.state = State::Ready;
         if !is_call {
             return 0;
         }
         let me = &mut k.tasks[cur];
         me.state = State::WaitReply;
-        me.target = dst;
+        me.target = dst as u64;
     } else {
-        // Block until the receiver picks the message up.
+        // Block until the owner receives on this endpoint.
+        k.ipc_messages += 1;
         let me = &mut k.tasks[cur];
         me.msg = msg;
         me.state = State::Sending;
-        me.target = dst;
+        me.target = dst as u64;
+        me.blocked_ep = ep;
         me.is_call = is_call;
     }
     k.tasks[cur].status = 0;
     k.tasks[cur].deadline = deadline(timeout);
     task::schedule();
 
-    // Woken: the message was taken (and, for call, replied to), the peer
+    // Woken: the message was taken (and, for call, replied to), the owner
     // died, or the timeout expired.
     let me = &task::k().tasks[cur];
     if me.status != 0 {
@@ -139,58 +172,61 @@ fn send(dst: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     0
 }
 
-fn recv(from: u64, uptr: u64, timeout: u64) -> u64 {
+/// Receive on the endpoint behind owner handle `h`. Returns a reply handle
+/// for a call, or 0 for a one-way send or an interrupt.
+fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
     let k = task::k();
     let cur = k.current;
+    let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Owner {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & R_RECV == 0 {
+        return E_PERM;
+    }
+    let ep = hd.object;
     if !mm::user_range_ok(cur_pml4(), uptr, MSG_SIZE, true) {
         return E_FAULT;
     }
 
-    // Waiting for one specific interrupt: it must be a line we own.
-    if from != ANY && from >= IRQ_SENDER_BASE {
-        let irq = from - IRQ_SENDER_BASE;
-        if irq >= 16 || k.irq_owner[irq as usize] != Some(cur) {
-            return E_INVAL;
-        }
-    }
-
-    // 1. Pending interrupts (only the requested one, unless from == ANY).
+    // 1. Pending interrupts (drivers have one endpoint for now).
     let me = &mut k.tasks[cur];
-    let wanted: u16 = match from {
-        ANY => 0xFFFF,
-        f if f >= IRQ_SENDER_BASE => 1 << (f - IRQ_SENDER_BASE),
-        _ => 0,
-    };
-    if me.irq_pending & wanted != 0 {
-        let irq = (me.irq_pending & wanted).trailing_zeros() as u64;
+    if me.irq_pending != 0 {
+        let irq = me.irq_pending.trailing_zeros() as u64;
         me.irq_pending &= !(1 << irq);
         let mut m = Message::new(irq);
-        m.sender = IRQ_SENDER_BASE + irq;
+        m.badge = IRQ_BADGE | irq;
         write_user(uptr, m);
-        return m.sender;
+        return 0;
     }
 
-    // 2. A task already blocked sending to us (round-robin from cur+1).
+    // 2. A task already blocked sending to this endpoint (round-robin).
     for i in 1..MAX_TASKS {
         let s = (cur + i) % MAX_TASKS;
-        let t = &mut k.tasks[s];
-        if t.state == State::Sending && t.target == cur as u64 && (from == ANY || from == s as u64) {
-            let m = t.msg;
-            if t.is_call {
-                t.state = State::WaitReply; // stays blocked until we reply
-                t.target = cur as u64;
-            } else {
-                t.status = 0;
-                t.state = State::Ready;
-            }
-            write_user(uptr, m);
-            return s as u64;
+        if k.tasks[s].state != State::Sending || k.tasks[s].blocked_ep != ep || k.tasks[s].target != cur as u64 {
+            continue;
         }
+        let ret = if k.tasks[s].is_call {
+            let reply = Handle { kind: Kind::Reply, rights: 0, object: s as u16, badge: k.tasks[s].call_seq };
+            match cap::alloc(cur, reply) {
+                Some(r) => r,
+                None => return E_NOSPACE,
+            }
+        } else {
+            0
+        };
+        let t = &mut k.tasks[s];
+        let m = t.msg;
+        if t.is_call {
+            t.state = State::WaitReply; // stays blocked until we reply
+        } else {
+            t.status = 0;
+            t.state = State::Ready;
+        }
+        write_user(uptr, m);
+        return ret;
     }
 
-    if from != ANY && from < IRQ_SENDER_BASE && !valid_peer(from) {
-        return E_DEAD;
-    }
     if timeout == 0 {
         return E_TIMEOUT;
     }
@@ -198,7 +234,8 @@ fn recv(from: u64, uptr: u64, timeout: u64) -> u64 {
     // 3. Block.
     let me = &mut k.tasks[cur];
     me.state = State::Receiving;
-    me.target = from;
+    me.blocked_ep = ep;
+    me.target = task::NOBODY;
     me.status = 0;
     me.deadline = deadline(timeout);
     task::schedule();
@@ -209,26 +246,53 @@ fn recv(from: u64, uptr: u64, timeout: u64) -> u64 {
     }
     let m = me.msg;
     write_user(uptr, m);
-    m.sender
+    me.recv_ret
 }
 
-fn reply(dst: u64, uptr: u64) -> u64 {
+/// Answer the call behind reply handle `r`, which this uses up.
+fn reply(r: u64, uptr: u64) -> u64 {
     let k = task::k();
-    let cur = k.current as u64;
+    let cur = k.current;
     let Some(mut msg) = read_user::<Message>(uptr) else { return E_FAULT };
-    if (dst as usize) >= MAX_TASKS {
-        return E_INVAL;
+    let Some(hd) = cap::get(cur, r) else { return E_BADHANDLE };
+    if hd.kind != Kind::Reply {
+        return E_BADHANDLE;
     }
-    let d = &mut k.tasks[dst as usize];
-    if d.state != State::WaitReply || d.target != cur {
-        return E_NOT_WAITING;
+    if msg.handles != [0, 0] {
+        return E_INVAL; // checked first, so the reply handle survives a bad message
     }
-    msg.sender = cur;
+    cap::free(cur, r);
+    if !cap::reply_live(cur, &hd) {
+        return E_NOT_WAITING; // the caller timed out or died
+    }
+    msg.badge = 0;
     k.ipc_messages += 1;
+    let d = &mut k.tasks[hd.object as usize];
     d.msg = msg;
     d.status = 0;
     d.state = State::Ready;
     0
+}
+
+fn handle_close(h: u64) -> u64 {
+    let cur = task::current();
+    if cap::get(cur, h).is_none() {
+        return E_BADHANDLE;
+    }
+    cap::free(cur, h);
+    0
+}
+
+fn handle_info(h: u64, uptr: u64) -> u64 {
+    let Some(hd) = cap::get(task::current(), h) else { return E_BADHANDLE };
+    let (kind, protocol) = match hd.kind {
+        Kind::Free => (HANDLE_FREE, [0; 16]),
+        Kind::Owner => (HANDLE_OWNER, cap::endpoint(hd.object as usize).protocol),
+        Kind::Client => (HANDLE_CLIENT, cap::endpoint(hd.object as usize).protocol),
+        Kind::Reply => (HANDLE_REPLY, [0; 16]),
+    };
+    let info = HandleInfo { kind, rights: hd.rights as u64, badge: hd.badge, object: hd.object as u64, protocol };
+    if write_user(uptr, info) { 0 } else { E_FAULT }
 }
 
 /// Block for at least `ms` milliseconds; 0 just yields.

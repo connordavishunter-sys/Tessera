@@ -351,18 +351,19 @@ impl Input {
     }
 }
 
-/// Clients blocked in CON_READ, served first come, first served.
+/// Clients blocked in CON_READ, as (reply handle, max bytes), served first
+/// come, first served.
 struct Readers {
     q: [(u64, usize); 8],
     len: usize,
 }
 
 impl Readers {
-    fn push(&mut self, tid: u64, max: usize) -> bool {
+    fn push(&mut self, r: u64, max: usize) -> bool {
         if self.len == self.q.len() {
             return false;
         }
-        self.q[self.len] = (tid, max);
+        self.q[self.len] = (r, max);
         self.len += 1;
         true
     }
@@ -393,12 +394,12 @@ fn main() {
     let mut m = Message::new(0);
 
     loop {
-        let sender = recv(ANY, &mut m);
-        if is_err(sender) {
+        let r = recv(H_SERVICE, &mut m);
+        if is_err(r) {
             continue;
         }
-        if sender >= IRQ_SENDER_BASE {
-            match sender - IRQ_SENDER_BASE {
+        if m.badge & IRQ_BADGE != 0 {
+            match m.badge & !IRQ_BADGE {
                 IRQ_KBD => {
                     while inb(0x64) & 1 != 0 {
                         if let Some(c) = kbd.scancode(inb(0x60)) {
@@ -418,6 +419,8 @@ fn main() {
                 }
                 _ => {}
             }
+        } else if r == 0 {
+            // A one-way send: the console only answers calls.
         } else {
             match m.label {
                 CON_WRITE => {
@@ -426,15 +429,15 @@ fn main() {
                         t.write(m.bytes());
                     }
                     m.len = 0;
-                    reply(sender, &m);
+                    reply(r, &m);
                 }
                 CON_READ => {
                     // Deferred reply: the client stays blocked until input arrives.
                     let max = (m.args[0] as usize).clamp(1, MSG_DATA);
-                    if !readers.push(sender, max) {
+                    if !readers.push(r, max) {
                         m.label = E_INVAL; // too many waiting readers
                         m.len = 0;
-                        reply(sender, &m);
+                        reply(r, &m);
                     }
                 }
                 CON_CLEAR => {
@@ -444,35 +447,35 @@ fn main() {
                         t.clear();
                         t.toggle_cursor();
                     }
-                    reply(sender, &m);
+                    reply(r, &m);
                 }
                 CON_REBOOT => {
                     ps2_wait_write();
                     outb(0x64, 0xFE); // pulse the CPU reset line
-                    reply(sender, &m);
+                    reply(r, &m);
                 }
                 CON_POWEROFF => {
                     outw(0x604, 0x2000); // QEMU ACPI PM1a_CNT: SLP_EN, S5
-                    reply(sender, &m);
+                    reply(r, &m);
                 }
                 _ => {
                     m.label = E_INVAL;
-                    reply(sender, &m);
+                    reply(r, &m);
                 }
             }
         }
 
         // Hand buffered input to waiting readers, oldest first. Input is only
         // consumed once a reply is delivered, so a reader that is no longer
-        // waiting (it died) doesn't swallow keystrokes.
-        while let Some((tid, max)) = readers.front() {
+        // waiting (it died or timed out) doesn't swallow keystrokes.
+        while let Some((rh, max)) = readers.front() {
             if input.is_empty() {
                 break;
             }
-            let mut r = Message::new(CON_READ);
-            input.peek_into(&mut r, max);
-            if reply(tid, &r) == 0 {
-                input.consume(r.len as usize);
+            let mut out = Message::new(CON_READ);
+            input.peek_into(&mut out, max);
+            if reply(rh, &out) == 0 {
+                input.consume(out.len as usize);
             }
             readers.pop_front();
         }

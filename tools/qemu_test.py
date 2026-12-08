@@ -185,7 +185,7 @@ def test_ctrl_c_cancels_line(m, st):
 
 def test_help(m, st):
     out = m.run("help")
-    for cmd in ("echo", "ps", "stats", "ping", "crash", "exit", "poweroff"):
+    for cmd in ("echo", "ps", "stats", "ping", "handles", "crash", "exit", "poweroff"):
         check(re.search(rf"^\s+{cmd}\b", out, re.M), f"help does not list '{cmd}'", out)
 
 
@@ -204,6 +204,22 @@ def test_ps(m, st):
     st.glaze_pages = rows["glaze"][2]
 
 
+def test_handles(m, st):
+    """glaze boots holding exactly the boot manifest's three handles."""
+    out = m.run("handles")
+    rows = {}
+    for line in out.splitlines():
+        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s*(.*)$", line)
+        if f:
+            rows[int(f[1])] = (f[2], f[3], f[4], f[5].split())
+    want = {
+        1: ("client", "'glaze'", "console", ["call", "grant", "POWER"]),
+        2: ("client", "'glaze'", "ping", ["send", "call", "grant"]),
+        3: ("owner", "0x00000000", "glaze", ["recv", "mint"]),
+    }
+    check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
+
+
 def test_stats(m, st):
     st.free_at_boot = free_kib(m)
     out = m.run("stats")
@@ -214,7 +230,7 @@ def test_stats(m, st):
 
 def test_ping_ipc(m, st):
     out = m.run("ping 5000", timeout=60)
-    f = re.search(r"5000 round trips to task 2 in ~\d+ ms: (\d+) cycles per call\+reply", out)
+    f = re.search(r"5000 round trips to the ping server in ~\d+ ms: (\d+) cycles per call\+reply", out)
     check(f, "ping did not complete 5000 round trips", out)
     st.info.append(f"ping: {f[1]} cycles per call+reply")
 
@@ -233,7 +249,7 @@ def test_syscall_preserves_registers(m, st):
 def test_ipc_timeouts(m, st):
     out = m.run("timeout")
     E_TIMEOUT = (1 << 64) - 6
-    for what, ms in (("recv from anyone, 50 ms timeout:", 50), ("call with no reply, 100 ms timeout:", 100)):
+    for what, ms in (("recv on my endpoint, 50 ms timeout:", 50), ("call with no reply, 100 ms timeout:", 100)):
         res, t, code = elapsed(out, what)
         check(res == "timed out" and code == E_TIMEOUT, f"{what} {res} with {code:#x}", out)
         # At least the timeout, at most one 10 ms tick more (+ a tick of slack
@@ -307,6 +323,7 @@ def test_ipc_after_restarts(m, st):
     check("100 round trips" in out, "ping failed after glaze restarts", out)
     rows = ps(m)
     check(rows["console"][3] == 0 and rows["ping"][3] == 0, f"a server restarted: {rows}")
+    test_handles(m, st)  # a restarted glaze gets the same handles back
 
 
 def test_no_leak_across_restarts(m, st):
@@ -333,6 +350,7 @@ TESTS = [
     test_ctrl_c_cancels_line,
     test_help,
     test_ps,
+    test_handles,
     test_stats,
     test_ping_ipc,
     test_syscall_preserves_registers,

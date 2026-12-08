@@ -51,7 +51,7 @@ make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "
 ```
 
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
-order: boot, shell basics, `ps`/`stats`, a 5000-call IPC benchmark, register
+order: boot, shell basics, `ps`, glaze's boot handles, `stats`, a 5000-call IPC benchmark, register
 preservation across 20000 system calls, IPC timeouts and `sleep`, crash and
 exit restarts, NX on the user stack, read-only user text, the removed
 `int 0x80` gate, a check that free memory is back to its boot value after
@@ -69,6 +69,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
+| `handles` | glaze's handle table: slot, kind, badge, endpoint and rights |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -86,6 +87,7 @@ kernel/  the microkernel
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
   src/task.rs     tasks, round-robin scheduler, ELF loading, death and restart
   src/syscall.rs  system calls and synchronous IPC
+  src/cap.rs      handles, endpoints and the boot manifest
 user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   ping.rs     IPC echo server (task 2)
@@ -149,15 +151,18 @@ struct definitions. It does the following:
 
 | # | call | |
 |---|---|---|
-| 0 | `send(dst, msg, timeout)` | blocks until `dst` receives |
-| 1 | `recv(from or ANY, msg, timeout)` | blocks until a message or IRQ arrives, returns the sender |
-| 2 | `call(dst, msg, timeout)` | send, then wait for the reply as one operation |
-| 3 | `reply(dst, msg)` | never blocks; `dst` must be waiting in `call` to us |
+| 0 | `send(h, msg, timeout)` | through client handle `h`; blocks until the endpoint's owner receives |
+| 1 | `recv(h, msg, timeout)` | on owner handle `h`; blocks until a message or IRQ arrives, returns a reply handle (0 for a one-way send or an IRQ) |
+| 2 | `call(h, msg, timeout)` | send, then wait for the reply as one operation |
+| 3 | `reply(r, msg)` | never blocks; uses up reply handle `r` |
 | 4–5 | `yield`, `exit` | |
-| 6 | `irq_register(n)` | drivers only; IRQ *n* then arrives as a message from `0x1000 + n` |
+| 6 | `irq_register(n)` | drivers only; IRQ *n* then arrives with badge `IRQ_BADGE \| n` |
 | 7–8 | `task_info`, `sysinfo` | for `ps` and `stats` |
 | 9 | `map_framebuffer` | drivers only |
 | 10 | `sleep(ms)` | blocks for at least `ms` milliseconds |
+| 11–13 | | reserved for `ep_create`, `mint` and `dup` |
+| 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
+| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint and protocol name of a slot |
 
 Timeouts are in milliseconds, with the timer's 10 ms resolution: a wait lasts
 at least the timeout and at most one tick longer. `TIMEOUT_NEVER` waits
@@ -167,10 +172,35 @@ expires after the server took the message, the server's late `reply` gets
 `E_NOT_WAITING`.
 
 **IPC** is synchronous and rendezvous-based, in the style of L4/QNX, with
-fixed 256-byte messages copied by the kernel. A server does `recv(ANY)`
-followed by `reply`. A client uses `call`. The console uses a *deferred
-reply* for `CON_READ`: it remembers the blocked reader and replies only when a
-key arrives.
+fixed 256-byte messages copied by the kernel. A message carries a badge, a
+label, four argument words, two handle slots (unused for now) and 192 bytes
+of data.
+
+**Handles and endpoints.** Tasks don't name each other by task ID. Each task
+has a table of 32 handles, and IPC goes through them:
+
+- an *owner* handle receives on an endpoint;
+- a *client* handle sends or calls to one, and stamps every message with the
+  handle's *badge*, so the server knows who is asking (glaze's handles carry
+  the badge `'glaze'`);
+- a *reply* handle answers one call. `recv` puts it in the server's table when
+  the message came from a `call`, and `reply` uses it up. If the caller timed
+  out or died in the meantime, `reply` gets `E_NOT_WAITING`, and a reply
+  handle nobody answers is reclaimed when the table fills up.
+
+Each handle also carries rights: `send`, `call`, `recv`, `mint` and `grant`,
+plus up to eight protocol rights such as the console's `POWER` (reboot and
+power off). The endpoints, and the handles each boot task starts with, come
+from a *boot manifest* in `kernel/src/cap.rs`. A restarted task gets its
+manifest handles again, and a restarted server keeps its endpoint, so
+clients' handles keep working. Each endpoint names its protocol (`console`,
+`ping`, `glaze`), but the kernel doesn't check labels or protocol rights yet.
+Creating endpoints, minting badged handles and passing handles in messages
+come later.
+
+A server does `recv(H_SERVICE)` followed by `reply`, and a client uses
+`call`. The console uses a *deferred reply* for `CON_READ`: it keeps the
+reader's reply handle and replies only when a key arrives.
 
 **Drivers in user space.** The console task gets three privileges:
 
@@ -189,8 +219,8 @@ reloads the task from its ELF.
 - It is single-CPU and uses the legacy 8259 PIC and PIT. This is fine in
   QEMU. Real laptops would need LAPIC/HPET timers and possibly a USB keyboard
   driver.
-- There is no dynamic task creation, filesystem or name server. Task IDs are
-  fixed constants in `abi`.
+- There is no dynamic task creation, filesystem or name server. The boot
+  tasks, their endpoints and their handles are fixed in the boot manifest.
 - RAM and the framebuffer must lie below 4 GiB, the size of the direct map.
 - User programs can't use SSE: the targets are soft-float, so the kernel never
   saves FPU state.

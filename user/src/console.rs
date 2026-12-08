@@ -5,14 +5,14 @@ use core::fmt::{self, Write};
 
 fn simple(label: u64) -> u64 {
     let mut m = Message::new(label);
-    call(TID_CONSOLE, &mut m)
+    call(H_CONSOLE, &mut m)
 }
 
 pub fn write(bytes: &[u8]) {
     for chunk in bytes.chunks(MSG_DATA) {
         let mut m = Message::new(CON_WRITE);
         m.set_bytes(chunk);
-        call(TID_CONSOLE, &mut m);
+        call(H_CONSOLE, &mut m);
     }
 }
 
@@ -20,7 +20,7 @@ pub fn write(bytes: &[u8]) {
 pub fn read(buf: &mut [u8]) -> usize {
     let mut m = Message::new(CON_READ);
     m.args[0] = buf.len() as u64;
-    if is_err(call(TID_CONSOLE, &mut m)) || is_err(m.label) {
+    if is_err(call(H_CONSOLE, &mut m)) || is_err(m.label) {
         return 0;
     }
     let b = m.bytes();
@@ -50,7 +50,7 @@ impl Writer {
     }
     pub fn flush(&mut self) {
         if self.m.len > 0 {
-            call(TID_CONSOLE, &mut self.m);
+            call(H_CONSOLE, &mut self.m);
             self.m = Message::new(CON_WRITE);
         }
     }

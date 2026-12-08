@@ -1,5 +1,6 @@
 //! glaze, the kiln shell (task 3). An ordinary unprivileged task: it can only reach the
-//! hardware by sending messages to the console server.
+//! hardware by sending messages to the console server, through the handles
+//! the kernel's boot manifest gives it (`handles` lists them).
 #![no_std]
 #![no_main]
 
@@ -110,6 +111,7 @@ fn run(cmdline: &str) {
             None => println!("usage: sleep <ms>"),
         },
         "timeout" => timeouts(),
+        "handles" => handles(),
         "regs" => regs(parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000)),
         "exit" => {
             println!("bye (the kernel will restart me)");
@@ -134,6 +136,7 @@ fn help() {
     println!("  ping [n]        time n IPC round trips to the ping server");
     println!("  sleep <ms>      sleep, and show how long it took");
     println!("  timeout         try IPC timeouts: recv, a call nobody answers, a poll");
+    println!("  handles         list my handles: kind, rights, badge, endpoint");
     println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
@@ -195,7 +198,7 @@ fn ping(n: u64) {
     let mut m = Message::new(0);
     for i in 0..n {
         m.label = i;
-        let r = call(TID_PING, &mut m);
+        let r = call(H_PING, &mut m);
         if is_err(r) || m.label != i + 1 {
             println!("ping: bad reply at {} (err {:#x})", i, r);
             return;
@@ -205,9 +208,8 @@ fn ping(n: u64) {
     sysinfo(&mut si);
     let ms = (si.ticks - t0) * 1000 / si.hz;
     println!(
-        "{} round trips to task {} in ~{} ms: {} cycles per call+reply",
+        "{} round trips to the ping server in ~{} ms: {} cycles per call+reply",
         n,
-        TID_PING,
         ms,
         cycles / n
     );
@@ -227,25 +229,62 @@ fn timeouts() {
         println!("{:<40} {} after {} ms (result {:#x})", what, res, now_ms() - t0, r);
     };
 
-    // Nobody ever sends to glaze.
+    // Nobody holds a handle to glaze's endpoint, so nothing ever arrives.
     let t0 = now_ms();
-    let r = recv_timeout(ANY, &mut m, 50);
-    show("recv from anyone, 50 ms timeout:", r, t0);
+    let r = recv_timeout(H_SELF, &mut m, 50);
+    show("recv on my endpoint, 50 ms timeout:", r, t0);
 
     // The ping server drops PING_NO_REPLY messages without replying.
     m.label = PING_NO_REPLY;
     let t0 = now_ms();
-    let r = call_timeout(TID_PING, &mut m, 100);
+    let r = call_timeout(H_PING, &mut m, 100);
     show("call with no reply, 100 ms timeout:", r, t0);
 
     let t0 = now_ms();
-    let r = recv_timeout(ANY, &mut m, 0);
+    let r = recv_timeout(H_SELF, &mut m, 0);
     show("recv poll (0 ms):", r, t0);
 
     // The server is fine afterwards; its dropped call doesn't linger.
     m.label = 41;
-    let r = call_timeout(TID_PING, &mut m, 1000);
+    let r = call_timeout(H_PING, &mut m, 1000);
     println!("ping server still answers: {}", if r == 0 && m.label == 42 { "yes" } else { "no" });
+}
+
+/// Print a badge as text if it is printable ASCII ('glaze'), else as hex.
+fn show_badge(b: u64) {
+    let bytes = b.to_le_bytes();
+    let n = bytes.iter().position(|&c| c == 0).unwrap_or(8);
+    if n > 0 && bytes[n..].iter().all(|&c| c == 0) && bytes[..n].iter().all(|c| c.is_ascii_graphic()) {
+        let s = core::str::from_utf8(&bytes[..n]).unwrap_or("?");
+        print!("'{}'", s);
+        for _ in n..8 {
+            print!(" ");
+        }
+    } else {
+        print!("{:#010x}", b);
+    }
+}
+
+fn handles() {
+    const RIGHTS: [(u64, &str); 6] =
+        [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_CON_POWER, "POWER")];
+    println!("SLOT  KIND    BADGE       ENDPOINT  RIGHTS");
+    for h in 1..MAX_HANDLES as u64 {
+        let mut hi = HandleInfo::default();
+        if handle_info(h, &mut hi) != 0 {
+            continue;
+        }
+        print!("{:>4}  {:<6}  ", h, handle_kind_name(hi.kind));
+        show_badge(hi.badge);
+        let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
+        print!("  {:<8} ", core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?"));
+        for (bit, name) in RIGHTS {
+            if hi.rights & bit != 0 {
+                print!(" {}", name);
+            }
+        }
+        println!();
+    }
 }
 
 /// Fill every general-purpose register (except rsp, and rax/rcx/r11, which

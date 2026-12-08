@@ -83,15 +83,17 @@ pub const SYS_TASK_INFO: u64 = 7;
 pub const SYS_SYSINFO: u64 = 8;
 pub const SYS_MAP_FRAMEBUFFER: u64 = 9;
 pub const SYS_SLEEP: u64 = 10;
+// 11-13 (ep_create, handle_mint, handle_dup) come with handle passing.
+pub const SYS_HANDLE_CLOSE: u64 = 14;
+pub const SYS_HANDLE_INFO: u64 = 15;
 
 /// Timeout argument (milliseconds) of send / recv / call: block for as long
 /// as it takes. A timeout of 0 means "don't block" (not allowed for call).
 pub const TIMEOUT_NEVER: u64 = u64::MAX;
 
-/// `recv` from any sender.
-pub const ANY: u64 = u64::MAX;
-/// Hardware interrupts arrive as messages from pseudo-sender `IRQ_SENDER_BASE + irq`.
-pub const IRQ_SENDER_BASE: u64 = 0x1000;
+/// Badge of an interrupt message: `IRQ_BADGE | irq`. Client badges never
+/// have the top bit set.
+pub const IRQ_BADGE: u64 = 1 << 63;
 
 // Error returns (negative numbers as u64).
 pub const E_INVAL: u64 = -1i64 as u64;
@@ -101,28 +103,36 @@ pub const E_PERM: u64 = -4i64 as u64;
 pub const E_NOT_WAITING: u64 = -5i64 as u64;
 /// The timeout passed to send / recv / call expired first.
 pub const E_TIMEOUT: u64 = -6i64 as u64;
+/// Not a valid handle of the right kind in this task.
+pub const E_BADHANDLE: u64 = -7i64 as u64;
+/// A handle table is full.
+pub const E_NOSPACE: u64 = -9i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0
 }
 
-pub const MSG_DATA: usize = 200;
+pub const MSG_DATA: usize = 192;
 
 /// An IPC message. The kernel copies the whole 256 bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Message {
-    /// Filled in by the kernel with the sending task id.
-    pub sender: u64,
+    /// Set by the kernel: the badge of the client handle it was sent
+    /// through, `IRQ_BADGE | irq` for an interrupt, 0 for a reply.
+    pub badge: u64,
     pub label: u64,
     pub args: [u64; 4],
+    /// Handles to pass (indices in the sender's table; 0 = none). Not
+    /// supported yet: the kernel rejects a message with any set.
+    pub handles: [u32; 2],
     pub len: u64,
     pub data: [u8; MSG_DATA],
 }
 
 impl Message {
     pub const fn new(label: u64) -> Self {
-        Message { sender: 0, label, args: [0; 4], len: 0, data: [0; MSG_DATA] }
+        Message { badge: 0, label, args: [0; 4], handles: [0; 2], len: 0, data: [0; MSG_DATA] }
     }
     pub fn bytes(&self) -> &[u8] {
         &self.data[..(self.len as usize).min(MSG_DATA)]
@@ -195,7 +205,65 @@ pub struct FbMapping {
 }
 
 // ---------------------------------------------------------------------------
-// Well-known task ids (the kernel starts tasks in this order)
+// Handles
+// ---------------------------------------------------------------------------
+
+/// Slots per task. Slot 0 is never used, so 0 means "no handle".
+pub const MAX_HANDLES: usize = 32;
+
+pub const HANDLE_FREE: u64 = 0;
+/// May `recv` on an endpoint (and later mint client handles for it).
+pub const HANDLE_OWNER: u64 = 1;
+/// May `send` / `call` an endpoint.
+pub const HANDLE_CLIENT: u64 = 2;
+/// Answers one call; made by `recv`, used up by `reply` or `handle_close`.
+pub const HANDLE_REPLY: u64 = 3;
+
+pub fn handle_kind_name(k: u64) -> &'static str {
+    match k {
+        HANDLE_FREE => "free",
+        HANDLE_OWNER => "owner",
+        HANDLE_CLIENT => "client",
+        HANDLE_REPLY => "reply",
+        _ => "?",
+    }
+}
+
+// Rights. The low 8 bits are generic, the high 8 are named by the protocol.
+pub const R_SEND: u64 = 1 << 0;
+pub const R_CALL: u64 = 1 << 1;
+pub const R_RECV: u64 = 1 << 2;
+pub const R_MINT: u64 = 1 << 3;
+pub const R_GRANT: u64 = 1 << 4;
+/// Console protocol right: reboot and power off.
+pub const R_CON_POWER: u64 = 1 << 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct HandleInfo {
+    pub kind: u64,
+    pub rights: u64,
+    pub badge: u64,
+    /// Endpoint index (owner, client), or the caller's task id (reply).
+    pub object: u64,
+    /// The endpoint's protocol name (owner, client).
+    pub protocol: [u8; 16],
+}
+
+/// Handles the boot manifest gives each server.
+pub const H_SERVICE: u64 = 1;
+/// Handles the boot manifest gives glaze.
+pub const H_CONSOLE: u64 = 1;
+pub const H_PING: u64 = 2;
+/// glaze's own endpoint (nobody holds a client handle to it yet).
+pub const H_SELF: u64 = 3;
+
+/// glaze's badge on the handles the manifest gives it ("glaze").
+pub const BADGE_GLAZE: u64 = u64::from_le_bytes(*b"glaze\0\0\0");
+
+// ---------------------------------------------------------------------------
+// Well-known task ids (the kernel starts tasks in this order; used for
+// introspection only, not for IPC)
 // ---------------------------------------------------------------------------
 
 pub const TID_IDLE: u64 = 0;

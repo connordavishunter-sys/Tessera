@@ -4,10 +4,13 @@ use crate::KCell;
 use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
 use crate::mm::{self, PAGE, PTE_NX, PTE_U, PTE_W};
 use crate::trap::TrapFrame;
-use abi::{Framebuffer, Message, E_DEAD, E_TIMEOUT};
+use crate::cap::{self, Handle};
+use abi::{Framebuffer, Message, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES};
 use core::mem::size_of;
 
 pub const MAX_TASKS: usize = 16;
+/// `Task::target` when the task waits on nobody in particular.
+pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
 
 static CONSOLE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/console"));
@@ -19,9 +22,10 @@ pub enum State {
     Free,
     Ready,
     Running,
-    /// Blocked in send/call until `target` receives.
+    /// Blocked in send/call on endpoint `blocked_ep` (owned by `target`)
+    /// until its owner receives.
     Sending,
-    /// Blocked in recv; `target` is the accepted sender (or ANY).
+    /// Blocked in recv on endpoint `blocked_ep`.
     Receiving,
     /// Blocked in call after the message was taken, until `target` replies.
     WaitReply,
@@ -44,10 +48,19 @@ pub struct Task {
     pub image: &'static [u8],
 
     // IPC state
+    pub handles: [Handle; MAX_HANDLES],
     pub msg: Message,
+    /// The task this one waits on (the endpoint owner while Sending, the
+    /// server while WaitReply), so its death can wake us. NOBODY otherwise.
     pub target: u64,
+    pub blocked_ep: u16,
     pub is_call: bool,
+    /// Counts this task's calls; a reply handle records the number of the
+    /// call it answers.
+    pub call_seq: u64,
     pub status: u64,
+    /// What a woken `recv` returns: a reply handle, or 0.
+    pub recv_ret: u64,
     pub irq_pending: u16,
     /// Tick at which a blocked send/recv/call fails with E_TIMEOUT, or a
     /// sleep ends; 0 = no timeout. Set every time the task blocks, and only
@@ -69,10 +82,14 @@ impl Task {
         driver: false,
         restart: false,
         image: &[],
+        handles: [Handle::FREE; MAX_HANDLES],
         msg: Message::new(0),
-        target: 0,
+        target: NOBODY,
+        blocked_ep: 0,
         is_call: false,
+        call_seq: 0,
         status: 0,
+        recv_ret: 0,
         irq_pending: 0,
         deadline: 0,
         cpu_ticks: 0,
@@ -287,6 +304,7 @@ extern "C" fn idle_loop() -> ! {
 fn load_user(tid: usize) -> bool {
     let t = &mut k().tasks[tid];
     t.msg = Message::new(0);
+    t.target = NOBODY;
     t.irq_pending = 0;
     t.cpu_ticks = 0;
     t.user_pages = 0;
@@ -309,6 +327,7 @@ fn load_user(tid: usize) -> bool {
     };
     t.ksp = init_kstack(tid, tf);
     t.state = State::Ready;
+    cap::install_boot_handles(tid);
     true
 }
 
@@ -429,11 +448,12 @@ pub fn deliver_irq(irq: u8) {
     let kk = k();
     let Some(tid) = kk.irq_owner[irq as usize] else { return };
     let t = &mut kk.tasks[tid];
-    let sender = abi::IRQ_SENDER_BASE + irq as u64;
-    if t.state == State::Receiving && (t.target == abi::ANY || t.target == sender) {
+    // Drivers have one endpoint for now, so any recv takes the interrupt.
+    if t.state == State::Receiving {
         t.msg = Message::new(irq as u64);
-        t.msg.sender = sender;
+        t.msg.badge = IRQ_BADGE | irq as u64;
         t.status = 0;
+        t.recv_ret = 0;
         t.state = State::Ready;
         if kk.current == 0 {
             schedule(); // run the driver now rather than at the next tick
@@ -472,6 +492,7 @@ fn reap() {
         }
         mm::free_address_space(kk.tasks[tid].pml4);
         kk.tasks[tid].pml4 = 0;
+        cap::clear(tid); // reloaded from the boot manifest on restart
         if kk.tasks[tid].restart {
             kk.tasks[tid].restarts += 1;
             if load_user(tid) {
