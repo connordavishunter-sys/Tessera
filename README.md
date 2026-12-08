@@ -59,7 +59,9 @@ without `POWER` can't power off, ping writes through a passed handle, passing
 needs `GRANT`, and a full table fails the whole message), `sleep`, crash and
 exit restarts, NX on the user stack, read-only user text, the removed
 `int 0x80` gate, a check that free memory is back to its boot value after
-eight restarts, and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
+eight restarts, a ping server crash in the middle of a session (glaze's
+handle keeps working, the endpoint's epoch goes up, nothing leaks), and
+`poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
 timeout. The full serial output goes to `build/test-serial.log`.
 
@@ -73,7 +75,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
-| `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state and rights |
+| `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally passing handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
@@ -162,7 +164,7 @@ struct definitions. It does the following:
 | 2 | `call(h, msg, timeout)` | send, then wait for the reply as one operation |
 | 3 | `reply(r, msg)` | never blocks; uses up reply handle `r` |
 | 4–5 | `yield`, `exit` | |
-| 6 | `irq_register(n)` | drivers only; IRQ *n* then arrives with badge `IRQ_BADGE \| n` |
+| 6 | `irq_register(n, h)` | drivers only; binds IRQ *n* to the endpoint behind owner handle `h`, where it arrives with badge `IRQ_BADGE \| n` |
 | 7–8 | `task_info`, `sysinfo` | for `ps` and `stats` |
 | 9 | `map_framebuffer` | drivers only |
 | 10 | `sleep(ms)` | blocks for at least `ms` milliseconds |
@@ -200,8 +202,15 @@ Each handle also carries rights: `send`, `call`, `recv`, `mint` and `grant`,
 plus up to eight protocol rights such as the console's `POWER` (reboot and
 power off). The endpoints, and the handles each boot task starts with, come
 from a *boot manifest* in `kernel/src/cap.rs`. A restarted task gets its
-manifest handles again, and a restarted server keeps its endpoint, so
-clients' handles keep working.
+manifest handles again.
+
+Endpoints outlive the instances of their owner. When a server crashes and
+is restarted, its endpoint stays, with its *epoch* (shown by `handles`) one
+higher. Clients blocked sending to it whose message it never took keep
+waiting, and the new instance receives them. Clients waiting for a reply get
+`E_DEAD` (in a multi-state protocol their handle becomes uncertain, since
+the server may have acted on the request). Every client handle keeps
+working. `call 2 CRASH` makes the ping server fault, to try it.
 
 An owner can *mint* client handles for its endpoint, each with its own badge
 and rights. Any client handle can be copied with *dup*, but rights only
@@ -240,15 +249,19 @@ reader's reply handle and replies only when a key arrives.
 
 **Drivers in user space.** The console task gets three privileges:
 
-- IRQs 1 (keyboard) and 4 (COM1), delivered as IPC messages
+- IRQs 1 (keyboard) and 4 (COM1), bound to its service endpoint and
+  delivered there as IPC messages. An interrupt that arrives while the
+  console isn't receiving waits on the endpoint, so it survives a console
+  restart too.
 - I/O-port access through the TSS I/O permission bitmap. The kernel switches
   the bitmap on and off per task, so glaze gets #GP if it tries `out`.
 - the framebuffer mapped into its address space
 
 **Fault isolation.** A user exception never takes the kernel down. The
-kernel logs it, marks the task a zombie and wakes anyone blocked on it with
-`E_DEAD`. Then, on another task's stack, it frees the address space and
-reloads the task from its ELF.
+kernel logs it, marks the task a zombie and fails calls waiting for its
+reply with `E_DEAD`. Then, on another task's stack, it frees the address
+space and reloads the task from its ELF, with its boot handles and its
+endpoints (see above).
 
 ## Limits (by design, to stay small)
 

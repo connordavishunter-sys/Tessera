@@ -275,6 +275,8 @@ pub struct HandleInfo {
     pub protocol: [u8; 16],
     /// Protocol state of a client handle (or `ST_UNCERTAIN`).
     pub state: u64,
+    /// The endpoint's epoch: how many times its owner has been restarted.
+    pub epoch: u64,
 }
 
 /// Handles the boot manifest gives each server.
@@ -398,6 +400,8 @@ pub const PING_PRINT: u64 = 6;
 pub const PING_KEEP: u64 = 7;
 /// Ping closes every handle it kept; `args[0]` is how many.
 pub const PING_FREE: u64 = 8;
+/// Ping faults on purpose (and the kernel restarts it).
+pub const PING_CRASH: u64 = 9;
 
 pub const PING_IDLE: u8 = 0;
 pub const PING_SESSION: u8 = 1;
@@ -416,6 +420,7 @@ pub const PROTO_PING: Protocol = Protocol {
         ("PRINT", PING_PRINT),
         ("KEEP", PING_KEEP),
         ("FREE", PING_FREE),
+        ("CRASH", PING_CRASH),
     ],
     rules: &[
         rule(ST_ANY, PING_ECHO, OP_CALL, 0, ST_SAME),
@@ -426,6 +431,7 @@ pub const PROTO_PING: Protocol = Protocol {
         rule(ST_ANY, PING_PRINT, OP_CALL, 0, ST_SAME),
         rule(ST_ANY, PING_KEEP, OP_CALL, 0, ST_SAME),
         rule(ST_ANY, PING_FREE, OP_CALL, 0, ST_SAME),
+        rule(ST_ANY, PING_CRASH, OP_CALL, 0, ST_SAME),
     ],
 };
 

@@ -5,7 +5,9 @@
 //! - BEGIN, END and RESET just succeed. The kernel enforces their order, so
 //!   this server never checks it;
 //! - PRINT writes a line through a console handle passed with it;
-//! - KEEP holds on to the handles passed with it, and FREE lets them go.
+//! - KEEP holds on to the handles passed with it, and FREE lets them go;
+//! - CRASH makes it fault, to show that its endpoint and its clients'
+//!   handles survive the restart.
 //!
 //! Handles passed with any other label are closed.
 #![no_std]
@@ -38,6 +40,9 @@ fn main() {
                 continue;
             }
             PING_BEGIN | PING_END | PING_RESET => m.label = 0,
+            PING_CRASH => unsafe {
+                core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
+            },
             PING_PRINT => {
                 m.label = if passed[0] == 0 {
                     E_INVAL

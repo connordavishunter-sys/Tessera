@@ -209,13 +209,15 @@ def test_handles(m, st):
     out = m.run("handles")
     rows = {}
     for line in out.splitlines():
-        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s*(.*)$", line)
+        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s+(\d+)\s*(.*)$", line)
         if f:
-            rows[int(f[1])] = (f[2], f[3], f[4], f[5], f[6].split())
+            rows[int(f[1])] = (f[2], f[3], f[4], f[5], int(f[6]), f[7].split())
+    # An endpoint's epoch counts its owner's restarts.
+    restarts = {name: row[3] for name, row in ps(m).items()}
     want = {
-        1: ("client", "'glaze'", "console", "ready", ["call", "grant", "POWER"]),
-        2: ("client", "'glaze'", "ping", "idle", ["send", "call", "grant"]),
-        3: ("owner", "0x00000000", "glaze", "-", ["recv", "mint"]),
+        1: ("client", "'glaze'", "console", "ready", restarts["console"], ["call", "grant", "POWER"]),
+        2: ("client", "'glaze'", "ping", "idle", restarts["ping"], ["send", "call", "grant"]),
+        3: ("owner", "0x00000000", "glaze", "-", restarts["glaze"], ["recv", "mint"]),
     }
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
@@ -317,9 +319,9 @@ def handle_rows(m):
     out = m.run("handles")
     rows = {}
     for line in out.splitlines():
-        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s*(.*)$", line)
+        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s+(\d+)\s*(.*)$", line)
         if f:
-            rows[int(f[1])] = (f[2], f[3], f[4], f[6].split())
+            rows[int(f[1])] = (f[2], f[3], f[4], f[7].split())
     return rows
 
 
@@ -452,6 +454,32 @@ def test_no_leak_across_restarts(m, st):
     check(free == st.free_at_boot, f"free memory {free} KiB after 8 restarts, {st.free_at_boot} KiB at boot")
 
 
+def test_ping_restart(m, st):
+    """A server crash doesn't cut its clients off: the endpoint survives."""
+    free = free_kib(m)
+    check(raw(m, "call 2 BEGIN") == ("ok", "session"), "BEGIN")
+    # glaze was waiting for the reply when ping died: E_DEAD, and since ping
+    # took the call, glaze can't know whether it acted on it.
+    out = m.run("call 2 CRASH")
+    check("kiln: task 2 'ping' killed: page fault" in out, "ping did not crash", out)
+    f = re.search(r": (\w+) \(0x[0-9a-f]+\), state now (\S+)", out)
+    check(f and (f[1], f[2]) == ("E_DEAD", "uncertain"), "a call to a crashing server", out)
+    # The same handle reaches the new instance (a call made before the
+    # restart finishes waits for it).
+    check(raw(m, "call 2 ECHO") == ("ok", "uncertain"), "ECHO after the restart")
+    check("kiln: restarted task 2 'ping'" in m.text(), "ping was not restarted")
+    check(raw(m, "call 2 END")[0] == "E_PROTOCOL", "END from the uncertain state")
+    check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET after the restart")
+    out = m.run("ping 1000", timeout=60)
+    check("1000 round trips" in out, "ping failed after the ping server restarted", out)
+    rows = ps(m)
+    check(rows["ping"][3] == 1 and rows["ping"][1] == "recv-blocked", f"ping: {rows['ping']}")
+    check(rows["console"][3] == 0, f"the console restarted: {rows['console']}")
+    test_handles(m, st)  # ping's endpoint is now at epoch 1
+    after = free_kib(m)
+    check(after == free, f"free memory {after} KiB after ping restarted, {free} KiB before")
+
+
 def test_poweroff(m, st):
     m.type("poweroff\r")
     status = m.wait_exit(15)
@@ -482,6 +510,7 @@ TESTS = [
     test_int80_is_gone,
     test_ipc_after_restarts,
     test_no_leak_across_restarts,
+    test_ping_restart,
     test_poweroff,
 ]
 

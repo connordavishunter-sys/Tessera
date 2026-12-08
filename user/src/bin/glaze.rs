@@ -419,7 +419,7 @@ fn show_badge(b: u64) {
 }
 
 fn handles() {
-    println!("SLOT  KIND    BADGE       ENDPOINT  STATE      RIGHTS");
+    println!("SLOT  KIND    BADGE       ENDPOINT  STATE      EPOCH  RIGHTS");
     for h in 1..MAX_HANDLES as u64 {
         let mut hi = HandleInfo::default();
         if handle_info(h, &mut hi) != 0 {
@@ -428,7 +428,12 @@ fn handles() {
         print!("{:>4}  {:<6}  ", h, handle_kind_name(hi.kind));
         show_badge(hi.badge);
         let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
-        print!("  {:<8}  {:<9} ", core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?"), handle_state(h));
+        print!("  {:<8}  {:<9}  ", core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?"), handle_state(h));
+        if hi.kind == HANDLE_REPLY {
+            print!("{:<5} ", "-");
+        } else {
+            print!("{:<5} ", hi.epoch);
+        }
         for (bit, name) in RIGHT_NAMES {
             if hi.rights & bit != 0 {
                 print!(" {}", name);

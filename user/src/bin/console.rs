@@ -385,8 +385,9 @@ fn main() {
     }
     serial_init();
     kbd_init();
-    irq_register(IRQ_KBD);
-    irq_register(IRQ_COM1);
+    // Interrupts arrive on the service endpoint, with badge IRQ_BADGE | n.
+    irq_register(IRQ_KBD, H_SERVICE);
+    irq_register(IRQ_COM1, H_SERVICE);
 
     let mut input = Input { buf: [0; 256], head: 0, tail: 0 };
     let mut kbd = Kbd { shift: false, ctrl: false, extended: false };

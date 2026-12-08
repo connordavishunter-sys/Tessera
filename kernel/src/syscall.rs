@@ -34,7 +34,7 @@ pub fn dispatch(f: &mut TrapFrame) {
             0
         }
         SYS_EXIT => task::exit_current(),
-        SYS_IRQ_REGISTER => irq_register(a),
+        SYS_IRQ_REGISTER => irq_register(a, b),
         SYS_TASK_INFO => task_info(a, b),
         SYS_SYSINFO => sysinfo(a),
         SYS_MAP_FRAMEBUFFER => map_framebuffer(a),
@@ -208,11 +208,11 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
         return E_FAULT;
     }
 
-    // 1. Pending interrupts (drivers have one endpoint for now).
-    let me = &mut k.tasks[cur];
-    if me.irq_pending != 0 {
-        let irq = me.irq_pending.trailing_zeros() as u64;
-        me.irq_pending &= !(1 << irq);
+    // 1. Interrupts pending on this endpoint.
+    let e = cap::endpoint(ep as usize);
+    if e.irq_pending != 0 {
+        let irq = e.irq_pending.trailing_zeros() as u64;
+        e.irq_pending &= !(1 << irq);
         let mut m = Message::new(irq);
         m.badge = IRQ_BADGE | irq;
         write_user(uptr, m);
@@ -338,6 +338,11 @@ fn handle_info(h: u64, uptr: u64) -> u64 {
         object: hd.object as u64,
         protocol,
         state: hd.state as u64,
+        epoch: if matches!(hd.kind, Kind::Owner | Kind::Client) {
+            cap::endpoint(hd.object as usize).epoch as u64
+        } else {
+            0
+        },
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
@@ -354,7 +359,9 @@ fn sleep(ms: u64) -> u64 {
     0
 }
 
-fn irq_register(irq: u64) -> u64 {
+/// Bind IRQ `irq` to the endpoint behind owner handle `h`: it then arrives
+/// there as a message with badge `IRQ_BADGE | irq`. Drivers only.
+fn irq_register(irq: u64, h: u64) -> u64 {
     let k = task::k();
     let cur = k.current;
     if !k.tasks[cur].driver {
@@ -363,7 +370,14 @@ fn irq_register(irq: u64) -> u64 {
     if irq == 0 || irq == 2 || irq >= 16 {
         return E_INVAL;
     }
-    k.irq_owner[irq as usize] = Some(cur);
+    let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Owner {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & R_RECV == 0 {
+        return E_PERM;
+    }
+    k.irq_ep[irq as usize] = Some(hd.object);
     crate::arch::pic_unmask(irq as u8);
     0
 }

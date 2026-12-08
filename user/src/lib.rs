@@ -103,8 +103,10 @@ pub fn exit() -> ! {
     unreachable!()
 }
 
-pub fn irq_register(irq: u64) -> u64 {
-    syscall(SYS_IRQ_REGISTER, irq, 0)
+/// Bind IRQ `irq` to the endpoint behind owner handle `h`; it then arrives
+/// there with badge `IRQ_BADGE | irq`. Drivers only.
+pub fn irq_register(irq: u64, h: u64) -> u64 {
+    syscall(SYS_IRQ_REGISTER, irq, h)
 }
 
 pub fn task_info(tid: u64, info: &mut TaskInfo) -> u64 {

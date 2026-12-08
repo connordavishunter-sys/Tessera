@@ -64,7 +64,6 @@ pub struct Task {
     pub status: u64,
     /// What a woken `recv` returns: a reply handle, or 0.
     pub recv_ret: u64,
-    pub irq_pending: u16,
     /// Tick at which a blocked send/recv/call fails with E_TIMEOUT, or a
     /// sleep ends; 0 = no timeout. Set every time the task blocks, and only
     /// looked at while it is blocked, so a stale value is harmless.
@@ -94,7 +93,6 @@ impl Task {
         call_seq: 0,
         status: 0,
         recv_ret: 0,
-        irq_pending: 0,
         deadline: 0,
         cpu_ticks: 0,
         restarts: 0,
@@ -109,7 +107,8 @@ pub struct Kernel {
     pub ctx_switches: u64,
     pub ipc_messages: u64,
     pub syscalls: u64,
-    pub irq_owner: [Option<usize>; 16],
+    /// The endpoint each IRQ is bound to.
+    pub irq_ep: [Option<u16>; 16],
     pub fb: Option<Framebuffer>,
 }
 
@@ -120,7 +119,7 @@ static K: KCell<Kernel> = KCell::new(Kernel {
     ctx_switches: 0,
     ipc_messages: 0,
     syscalls: 0,
-    irq_owner: [None; 16],
+    irq_ep: [None; 16],
     fb: None,
 });
 
@@ -309,7 +308,6 @@ fn load_user(tid: usize) -> bool {
     let t = &mut k().tasks[tid];
     t.msg = Message::new(0);
     t.target = NOBODY;
-    t.irq_pending = 0;
     t.cpu_ticks = 0;
     t.user_pages = 0;
     t.pml4 = 0;
@@ -446,14 +444,15 @@ fn expire_timeouts(now: u64) {
     }
 }
 
-/// A hardware interrupt for a user driver: deliver it as a message, or
-/// remember it until the driver next calls recv.
+/// A hardware interrupt for a user driver: deliver it as a message on the
+/// endpoint it is bound to, or leave it pending there until the owner next
+/// receives on it (pending interrupts survive a driver restart).
 pub fn deliver_irq(irq: u8) {
     let kk = k();
-    let Some(tid) = kk.irq_owner[irq as usize] else { return };
-    let t = &mut kk.tasks[tid];
-    // Drivers have one endpoint for now, so any recv takes the interrupt.
-    if t.state == State::Receiving {
+    let Some(ep) = kk.irq_ep[irq as usize] else { return };
+    let e = cap::endpoint(ep as usize);
+    let t = &mut kk.tasks[e.owner];
+    if t.state == State::Receiving && t.blocked_ep == ep {
         t.msg = Message::new(irq as u64);
         t.msg.badge = IRQ_BADGE | irq as u64;
         t.status = 0;
@@ -463,7 +462,7 @@ pub fn deliver_irq(irq: u8) {
             schedule(); // run the driver now rather than at the next tick
         }
     } else {
-        t.irq_pending |= 1 << irq;
+        e.irq_pending |= 1 << irq;
     }
 }
 
@@ -477,10 +476,13 @@ pub fn exit_current() -> ! {
     let kk = k();
     let tid = kk.current;
     kk.tasks[tid].state = State::Zombie;
-    // Anyone blocked on the dead instance gets an error. (Tasks that send to
-    // it from now on wait for the restart instead; see `send`.)
-    wake_blocked_on(tid);
-    if !kk.tasks[tid].restart {
+    if kk.tasks[tid].restart {
+        // Callers whose message the dead instance took get E_DEAD; senders
+        // it never got to keep waiting and go to the new instance (as do
+        // tasks that send to it from now on; see `send`).
+        wake_blocked_on(tid, false);
+    } else {
+        wake_blocked_on(tid, true);
         release_irqs(tid);
     }
     schedule();
@@ -500,12 +502,13 @@ fn reap() {
         if kk.tasks[tid].restart {
             kk.tasks[tid].restarts += 1;
             if load_user(tid) {
+                cap::owner_restarted(tid);
                 kprintln!("kiln: restarted task {} '{}'", tid, name(tid));
                 continue;
             }
             kprintln!("kiln: could not restart task {} '{}'", tid, name(tid));
             // Senders that were waiting for the restart won't get one.
-            wake_blocked_on(tid);
+            wake_blocked_on(tid, true);
             release_irqs(tid);
         }
         kk.tasks[tid].state = State::Free;
@@ -518,13 +521,14 @@ pub fn restarting(tid: usize) -> bool {
     t.state == State::Zombie && t.restart
 }
 
-/// Fail every IPC operation blocked on `tid` with E_DEAD.
-fn wake_blocked_on(tid: usize) {
+/// Fail IPC operations blocked on `tid` with E_DEAD: calls waiting for its
+/// reply, and also senders it never received from if `senders`.
+fn wake_blocked_on(tid: usize, senders: bool) {
     for (i, t) in k().tasks.iter_mut().enumerate() {
         if i == tid {
             continue;
         }
-        let blocked = matches!(t.state, State::Sending | State::WaitReply | State::Receiving);
+        let blocked = t.state == State::WaitReply || (senders && t.state == State::Sending);
         if blocked && t.target == tid as u64 {
             t.status = E_DEAD;
             t.state = State::Ready;
@@ -532,10 +536,11 @@ fn wake_blocked_on(tid: usize) {
     }
 }
 
+/// Unbind the interrupts bound to `tid`'s endpoints (it won't come back).
 fn release_irqs(tid: usize) {
-    for o in k().irq_owner.iter_mut() {
-        if *o == Some(tid) {
-            *o = None;
+    for b in k().irq_ep.iter_mut() {
+        if b.is_some_and(|ep| cap::endpoint(ep as usize).owner == tid) {
+            *b = None;
         }
     }
 }

@@ -3,9 +3,11 @@
 //! A task names everything it talks to by a handle: an index into its own
 //! handle table. Owner and client handles point at an endpoint; a reply
 //! handle answers one call. For now the endpoints are fixed at boot and the
-//! boot manifest below fills each boot task's table whenever it (re)starts,
-//! so a restarted server gets the same endpoint back and its clients' handles
-//! keep working. Every message a client sends is checked against the
+//! boot manifest below fills each boot task's table whenever it (re)starts.
+//! Endpoints outlive the instances of their owner: a restarted server gets
+//! the same endpoint back, with its epoch one higher, and its clients'
+//! handles keep working. Interrupts are bound to an endpoint, and pending
+//! ones wait there, so they survive a driver restart too. Every message a client sends is checked against the
 //! protocol of the endpoint (`check`); state is kept per client handle.
 //!
 //! An owner mints badged client handles (`handle_mint`), a client handle can
@@ -14,6 +16,7 @@
 //! delivery). Passing copies: the sender keeps its handle. Every copy starts
 //! a fresh protocol session in state 0.
 
+use crate::KCell;
 use crate::task::{self, State};
 use abi::*;
 
@@ -46,20 +49,36 @@ pub struct Endpoint {
     /// The task that receives on it.
     pub owner: usize,
     pub protocol: &'static Protocol,
+    /// Bumped each time the owner is restarted.
+    pub epoch: u32,
+    /// Interrupts bound here that arrived while the owner wasn't receiving
+    /// on this endpoint (bit n: IRQ n).
+    pub irq_pending: u16,
+}
+
+const fn ep(owner: u64, protocol: &'static Protocol) -> Endpoint {
+    Endpoint { owner: owner as usize, protocol, epoch: 0, irq_pending: 0 }
 }
 
 pub const EP_CONSOLE: usize = 0;
 pub const EP_PING: usize = 1;
 pub const EP_GLAZE: usize = 2;
 
-const ENDPOINTS: [Endpoint; 3] = [
-    Endpoint { owner: TID_CONSOLE as usize, protocol: &PROTO_CONSOLE },
-    Endpoint { owner: TID_PING as usize, protocol: &PROTO_PING },
-    Endpoint { owner: TID_GLAZE as usize, protocol: &PROTO_GLAZE },
-];
+static ENDPOINTS: KCell<[Endpoint; 3]> = KCell::new([
+    ep(TID_CONSOLE, &PROTO_CONSOLE),
+    ep(TID_PING, &PROTO_PING),
+    ep(TID_GLAZE, &PROTO_GLAZE),
+]);
 
-pub fn endpoint(ep: usize) -> &'static Endpoint {
-    &ENDPOINTS[ep]
+pub fn endpoint(ep: usize) -> &'static mut Endpoint {
+    &mut ENDPOINTS.get()[ep]
+}
+
+/// `tid` was restarted: its endpoints carry on under a new epoch.
+pub fn owner_restarted(tid: usize) {
+    for e in ENDPOINTS.get().iter_mut().filter(|e| e.owner == tid) {
+        e.epoch = e.epoch.wrapping_add(1);
+    }
 }
 
 /// One handle the boot manifest puts in a boot task's table.
@@ -130,7 +149,7 @@ pub fn free(tid: usize, h: u64) {
 /// state only `ST_ANY` rules match.
 #[inline]
 pub fn check(hd: &Handle, label: u64, is_call: bool) -> Result<u8, u64> {
-    let proto = ENDPOINTS[hd.object as usize].protocol;
+    let proto = endpoint(hd.object as usize).protocol;
     let op = if is_call { OP_CALL } else { OP_SEND };
     let Some(rule) = proto.rules.iter().find(|r| r.label == label && (r.state == ST_ANY || r.state == hd.state))
     else {
@@ -150,7 +169,7 @@ pub fn check(hd: &Handle, label: u64, is_call: bool) -> Result<u8, u64> {
 /// have acted on it, so the handle's state is no longer known.
 pub fn mark_uncertain(tid: usize, h: u64) {
     let hd = &mut task::k().tasks[tid].handles[h as usize];
-    if hd.kind == Kind::Client && ENDPOINTS[hd.object as usize].protocol.states.len() > 1 {
+    if hd.kind == Kind::Client && endpoint(hd.object as usize).protocol.states.len() > 1 {
         hd.state = ST_UNCERTAIN;
     }
 }
