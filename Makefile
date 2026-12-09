@@ -66,6 +66,7 @@ run-serial: all build/OVMF_VARS.fd
 # A fresh copy of the UEFI variable store each run, so tests start the same way.
 # TEST_ARGS goes to the runner, e.g. make test TEST_ARGS="-k crash".
 test: all | check-ovmf
+	python3 tools/wat2wasm.py --check
 	mkdir -p build
 	cp $(OVMF_VARS) build/test-OVMF_VARS.fd
 	python3 tools/qemu_test.py --qemu $(QEMU) --cpu $(QEMU_CPU) --memory $(MEMORY) \

@@ -18,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_FILTERS, TID_GLAZE, TID_PING};
+use crate::task::{self, State, TID_CONSOLE, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,8 +71,9 @@ pub const EP_PING: usize = 1;
 pub const EP_GLAZE: usize = 2;
 /// The filters' endpoints, in `TID_FILTERS` order.
 pub const EP_FILTERS: usize = 3;
+pub const EP_WASM: usize = 7;
 
-static ENDPOINTS: KCell<[Endpoint; 7]> = KCell::new([
+static ENDPOINTS: KCell<[Endpoint; 8]> = KCell::new([
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
@@ -80,6 +81,7 @@ static ENDPOINTS: KCell<[Endpoint; 7]> = KCell::new([
     ep(TID_FILTERS[1].0, &PROTO_PIPE),
     ep(TID_FILTERS[2].0, &PROTO_PIPE),
     ep(TID_FILTERS[3].0, &PROTO_PIPE),
+    ep(TID_WASM, &PROTO_WASM),
 ]);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
@@ -136,6 +138,17 @@ const MANIFEST: &[Grant] = &[
     filter_client(1, H_REV),
     filter_client(2, H_GREP),
     filter_client(3, H_WC),
+    // The wasm runtime owns its endpoint and nothing else: what a module
+    // prints goes through the handle each RUN passes it.
+    Grant { tid: TID_WASM, slot: H_SERVICE, kind: Kind::Owner, ep: EP_WASM, rights: R_RECV | R_MINT, badge: 0 },
+    Grant {
+        tid: TID_GLAZE,
+        slot: H_WASM,
+        kind: Kind::Client,
+        ep: EP_WASM,
+        rights: R_CALL | R_GRANT | R_TRACE,
+        badge: BADGE_GLAZE,
+    },
 ];
 
 const fn filter_owner(i: usize) -> Grant {

@@ -18,6 +18,11 @@ pub fn set_output(h: u64) -> u64 {
     OUTPUT.swap(h, Ordering::Relaxed)
 }
 
+/// The handle `print!` output goes to now.
+pub fn output() -> u64 {
+    OUTPUT.load(Ordering::Relaxed)
+}
+
 /// The first error a `print!` got since `set_output` (0 if none).
 pub fn output_error() -> u64 {
     OUTPUT_ERR.load(Ordering::Relaxed)

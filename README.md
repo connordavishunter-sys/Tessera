@@ -2,8 +2,9 @@
 
 kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
-glaze shell and the filter servers that glaze chains into pipelines are
-ordinary user-mode tasks that talk over message passing.
+glaze shell, the filter servers that glaze chains into pipelines and a
+WebAssembly runtime are ordinary user-mode tasks that talk over message
+passing.
 
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
@@ -17,8 +18,13 @@ kiln> ps
    5  rev         recv-blocked     0.2     22         0
    6  grep        recv-blocked     0.2     22         0
    7  wc          recv-blocked     0.2     22         0
+   8  wasm        recv-blocked     0.0    178         0
 kiln> ps | grep ping | upper
    2  PING        RECV-BLOCKED     0.2     21         0
+kiln> wasm run fib 25
+wasm: main returned 75025 (2792027 instructions)
+kiln> wasm run traps.oob
+wasm: oob: trap: out-of-bounds memory access (E_TRAP)
 kiln> crash
 reading kernel memory at 0xffffffff80000000 from user mode...
 [glaze restarted by the kernel, restart #1]
@@ -76,7 +82,14 @@ while tracing is off, and lost events reported when the ring wraps),
 pipelines (filters chained, any command or the keyboard as the source, the
 pipe protocol and `WIRE` enforced, an error downstream reaching the caller,
 the trace of a chain, and 40 pipelines in a row without leaking a handle or
-a page), and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
+a page), WebAssembly (the samples' results and output, 374 integer
+operations against V8's answers, a module feeding a pipeline, each kind of
+trap, exact fuel accounting, a module pasted as base64 over serial with its
+start function and fresh globals on every run, malformed and oversized
+modules refused, the wasm protocol enforced, and 40 runs in a row with no
+restart, leaked handle or page), and `poweroff`. Before booting, `make test`
+runs `tools/wat2wasm.py --check`, so a committed `.wasm` can't drift from
+its `.wat`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
 timeout. The full serial output goes to `build/test-serial.log`.
 
@@ -87,6 +100,9 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `help`, `echo`, `clear` (also ^L) | the basics |
 | `<command> \| <filter> [args] [\| …]` | runs a glaze command with its output going through filter servers by IPC, ending at the console: `upper`, `rev` (reverses each line), `grep <text>`, `wc`. `ps \| grep recv \| wc`, `help \| grep trace \| upper` |
 | `cat` | prints the lines you type until ^C, so `cat \| rev` makes the keyboard a source |
+| `wasm [list]` | the WebAssembly modules glaze carries: `hello`, `fib`, `primes`, `traps` (ways to fail) and `ops` (374 integer operations checked against V8's answers) |
+| `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
+| `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new ELF in the kernel |
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
 | `stats` | uptime, timer interrupts, free memory, context switches, IPC and syscall counts |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
@@ -96,7 +112,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping and filter endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping, filter and wasm endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
@@ -122,7 +138,10 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   ping.rs     IPC echo server (task 2)
   glaze.rs    the glaze shell (task 3)
   filter.rs   a pipeline stage: upper, rev, grep or wc, by task name (tasks 4-7)
-tools/genfont.py  renders the 8x16 console font from DejaVu Sans Mono
+  wasm.rs     the WebAssembly runtime server (task 8)
+user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
+tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
+tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 ```
 
 The build runs in three stages: user programs, then the kernel (which embeds
@@ -282,6 +301,9 @@ when delivered, and a call moves it when answered with a non-error label.
 - `pipe`, spoken by the filter servers: `CONNECT` (needs the `WIRE` right)
   while idle, idle `OPEN`→ streaming, `DATA` only while streaming, and `END`
   back to idle from any state (see *Pipelines*).
+- `wasm`, spoken by the WebAssembly runtime: `BEGIN` from any state →
+  loading, `CHUNK` only while loading, `RUN` → loaded, and `RUN` again
+  while loaded (see *WebAssembly tasks*).
 
 If a call is delivered but never answered (it timed out, or the server
 died) in a protocol with more than one state, the kernel can't know
@@ -334,6 +356,50 @@ back up as the result of glaze's write. The kernel enforces the order
 check it. Since each filter is one server, a filter appears at most once in
 a pipeline. `trace` shows a pipeline's calls nested stage by stage.
 
+**WebAssembly tasks.** The boot tasks are fixed, but programs need not be:
+the `wasm` boot task is a runtime server that runs WebAssembly modules sent
+to it over IPC. A client sends a module in 192-byte `CHUNK`s after a
+`BEGIN`, up to 32 KiB, then `RUN`s an export with up to three integer
+arguments, a fuel budget and a handle for the module's output. The server
+checks the module the first time it runs (sections, types, imports, every
+function body decoded and its blocks matched), gives it fresh memory,
+globals and data on every `RUN`, runs its start function and then the
+export, and answers with the result and the fuel used, a trap (`E_TRAP`,
+with the reason), or `E_INVAL` with what is wrong with the module.
+
+It runs the integer part of WebAssembly 1.0: i32 and i64 with every integer
+instruction and the sign-extension operators, functions and calls, blocks,
+loops, `if`, `br_table`, locals and globals, one memory of up to four 64 KiB
+pages with `memory.grow`, data segments and a start function. A module can
+import two host functions, `env.print(ptr, len)` and `env.print_i64(v)`,
+which write to the output handle. Floats, tables (`call_indirect`), multiple
+results and later proposals are refused at the check. There is no heap in
+kiln's user space, so the module, its memory and the interpreter's value,
+label, local and call stacks are fixed-size buffers. The interpreter
+decodes instructions in place, with a side table, built at the check, that
+gives each block's `else` and `end`; under KVM it runs about 80 million
+instructions a second.
+
+A module is confined twice. The interpreter checks every load and store
+against the module's memory, bounds every stack (512 calls deep), and
+counts fuel, so a module that loops forever runs out (50 million
+instructions by default). Each of those is a trap that ends the `RUN`, and
+the server goes on to the next request. Behind that, the server is an
+ordinary task with only its own endpoint: if the interpreter itself had a
+bug, the module could at worst crash the server, which the kernel restarts.
+And all a module can reach is the one output handle it was given, a copy of
+glaze's output without `POWER` or `WIRE`, which the server closes after the
+`RUN`. When that handle is a pipe, the server opens a session of its own
+(protocol state is per handle) that joins the stream glaze opened, so a
+module can be a pipeline's source: `wasm run primes 1000 | wc`.
+
+The samples are written in WebAssembly text in `user/wasm/`. No wasm
+toolchain is needed: `tools/wat2wasm.py` assembles the text format's
+common subset, and the `.wasm` files are committed. `ops.wat` holds 374
+integer expressions with the values V8 computed for them, so `wasm run ops`
+compares kiln's interpreter with a production engine instruction by
+instruction.
+
 **IPC tracing.** The kernel can record what happens to every message sent
 to an endpoint: a client sends a call or a one-way send (with its handle's
 protocol state before and after), the protocol refuses one, the server takes
@@ -358,7 +424,10 @@ printing doesn't trace itself.
 
 A server does `recv(H_SERVICE)` followed by `reply`, and a client uses
 `call`. The console uses a *deferred reply* for `CON_READ`: it keeps the
-reader's reply handle and replies only when a key arrives.
+reader's reply handle and replies only when a key arrives. Its input
+buffer holds 256 bytes; when it is full, the console leaves serial input in
+the UART instead of dropping it, so QEMU waits, and text pasted faster
+than glaze reads it (such as a module for `wasm load`) arrives whole.
 
 **Drivers in user space.** The console task gets three privileges:
 
@@ -384,7 +453,8 @@ endpoints (see above).
 - There is no dynamic task creation, filesystem or name server. The boot
   tasks, their endpoints and their handles are fixed in the boot manifest,
   so there is one server per filter, and a filter serves one stream at a
-  time.
+  time. New programs run as WebAssembly in the one `wasm` server, one module
+  at a time, without floats or tables.
 - RAM and the framebuffer must lie below 4 GiB, the size of the direct map.
 - User programs can't use SSE: the targets are soft-float, so the kernel never
   saves FPU state.

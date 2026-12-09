@@ -354,6 +354,24 @@ impl Input {
     fn is_empty(&self) -> bool {
         self.head == self.tail
     }
+    fn is_full(&self) -> bool {
+        (self.head + 1) % self.buf.len() == self.tail
+    }
+}
+
+/// Move what COM1 has received into `input`, as long as there is room. What
+/// doesn't fit stays in the UART (whose sender, such as QEMU, then waits)
+/// rather than being dropped, so pasted text arrives whole however slowly
+/// it is read; it is picked up once a reader has made room.
+fn drain_com1(input: &mut Input) {
+    while !input.is_full() && inb(COM1 + 5) & 1 != 0 {
+        let c = match inb(COM1) {
+            b'\r' => b'\n',
+            0x7F => 8,
+            c => c,
+        };
+        input.push(c);
+    }
 }
 
 /// Clients blocked in CON_READ, as (reply handle, max bytes), served first
@@ -413,16 +431,7 @@ fn main() {
                         }
                     }
                 }
-                IRQ_COM1 => {
-                    while inb(COM1 + 5) & 1 != 0 {
-                        let c = match inb(COM1) {
-                            b'\r' => b'\n',
-                            0x7F => 8,
-                            c => c,
-                        };
-                        input.push(c);
-                    }
-                }
+                IRQ_COM1 => drain_com1(&mut input),
                 _ => {}
             }
         } else if r == 0 {
@@ -488,6 +497,7 @@ fn main() {
                 input.consume(out.len as usize);
             }
             readers.pop_front();
+            drain_com1(&mut input); // what waited in the UART for room
         }
     }
 }

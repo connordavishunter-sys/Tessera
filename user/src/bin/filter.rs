@@ -35,6 +35,8 @@ struct Filter {
     down: u64,
     /// The next stage is a filter (gets OPEN and END), not a console.
     down_pipe: bool,
+    /// A stream is open (from the first OPEN to END).
+    open: bool,
     args: [u8; MSG_DATA],
     nargs: usize,
     /// The line being collected (`rev`, `grep`).
@@ -201,6 +203,7 @@ fn main() {
         kind,
         down: 0,
         down_pipe: false,
+        open: false,
         args: [0; MSG_DATA],
         nargs: 0,
         line: [0; LINE],
@@ -229,9 +232,14 @@ fn main() {
                 0
             }
             PIPE_OPEN if f.down == 0 => E_INVAL,
+            // Another writer (with its own handle, so its own session) joins
+            // the stream that is already open.
+            PIPE_OPEN if f.open => 0,
             PIPE_OPEN => {
                 f.reset();
-                if f.down_pipe { call_label(f.down, PIPE_OPEN) } else { 0 }
+                let r = if f.down_pipe { call_label(f.down, PIPE_OPEN) } else { 0 };
+                f.open = !is_err(r);
+                r
             }
             PIPE_DATA if f.down != 0 => {
                 f.err = 0;
@@ -254,6 +262,7 @@ fn main() {
                     }
                 }
                 f.disconnect();
+                f.open = false;
                 err
             }
             _ => E_INVAL,
