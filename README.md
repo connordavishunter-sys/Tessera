@@ -63,7 +63,9 @@ exit restarts, NX on the user stack, read-only user text, the removed
 `int 0x80` gate, a check that free memory is back to its boot value after
 eight restarts, a ping server crash in the middle of a session (glaze's
 handle keeps working, the endpoint's epoch goes up, nothing leaks), replay
-of a call whose server crashed (once, and only for replayable labels), and
+of a call whose server crashed (once, and only for replayable labels), the
+IPC trace (each kind of event in order, `R_TRACE` enforced, nothing recorded
+while tracing is off, and lost events reported when the ring wraps), and
 `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
 timeout. The full serial output goes to `build/test-serial.log`.
@@ -82,6 +84,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
+| `trace <command>` | runs a command with the console and ping endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -100,6 +104,7 @@ kernel/  the microkernel
   src/task.rs     tasks, round-robin scheduler, ELF loading, death and restart
   src/syscall.rs  system calls and synchronous IPC
   src/cap.rs      handles, endpoints and the boot manifest
+  src/trace.rs    the IPC trace ring
 user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   ping.rs     IPC echo server (task 2)
@@ -191,6 +196,8 @@ struct definitions. It does the following:
 | 13 | `handle_dup(h, rights)` | a copy of client handle `h` with at most `rights` |
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
 | 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed |
+| 16 | `trace(h, on)` | turns tracing of `h`'s endpoint on or off; needs `trace`. Returns whether it was on |
+| 17 | `trace_read(h, out, cursor)` | up to 16 trace events of `h`'s endpoint from `cursor` on, the next cursor and how many events were lost; needs `trace` |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -220,8 +227,8 @@ through them:
   out or died in the meantime, `reply` gets `E_NOT_WAITING`, and a reply
   handle nobody answers is reclaimed when the table fills up.
 
-Each handle also carries rights: `send`, `call`, `recv`, `mint` and `grant`,
-plus up to eight protocol rights such as the console's `POWER` (reboot and
+Each handle also carries rights: `send`, `call`, `recv`, `mint`, `grant` and
+`trace` (see below), plus up to eight protocol rights such as the console's `POWER` (reboot and
 power off). The endpoints, and the handles each boot task starts with, come
 from a *boot manifest* in `kernel/src/cap.rs`. A restarted task gets its
 manifest handles again.
@@ -280,6 +287,28 @@ The console's `READ` and `CLEAR` replay; `WRITE` doesn't, since it could
 print twice. In ping, `ECHO`, `RESET` and `FLAKY` replay, but not `BEGIN`,
 `END` or `CRASH`. `call 2 FLAKY =1` makes ping crash once on the call and
 answer the replay; `=2` crashes the replay too, and the call fails.
+
+**IPC tracing.** The kernel can record what happens to every message sent
+to an endpoint: a client sends a call or a one-way send (with its handle's
+protocol state before and after), the protocol refuses one, the server takes
+it (and whether it is a replay), the server answers, the call fails
+(`E_TIMEOUT`, `E_DEAD`, `E_NOSPACE`, and the handle's state afterwards), the
+kernel replays it for a restarted server, a reply comes too late, or an
+interrupt arrives. Events carry a sequence number, a TSC timestamp, the
+client and server tasks, the badge, the label, `args[0]` and the client's
+call number, which ties a call's events together. They go into one ring of
+the last 256 events in the kernel.
+
+Tracing is a capability like everything else: a handle with the `trace`
+right turns it on for its endpoint and reads that endpoint's events, from
+every client, so it reveals badges and labels and is granted on purpose.
+The boot manifest gives it to glaze's console and ping handles; an owner can
+mint it, and `dup` can drop it. A reader keeps a cursor (passing `u64::MAX`
+skips to the present) and is told how many events the ring overwrote before
+it got to them. An endpoint that isn't traced costs one flag test per
+message. glaze decodes events with the endpoint's protocol, so labels and
+states appear by name, and pauses tracing while it prints so that the
+printing doesn't trace itself.
 
 A server does `recv(H_SERVICE)` followed by `reply`, and a client uses
 `call`. The console uses a *deferred reply* for `CON_READ`: it keeps the

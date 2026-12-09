@@ -5,7 +5,8 @@ use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
 use crate::mm::{self, PAGE, PTE_NX, PTE_U, PTE_W};
 use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
-use abi::{Framebuffer, Message, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS};
+use crate::trace;
+use abi::{Framebuffer, Message, TraceEvent, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
 use core::mem::size_of;
 
 pub const MAX_TASKS: usize = 16;
@@ -59,6 +60,7 @@ pub struct Task {
     /// The task this one waits on (the endpoint owner while Sending, the
     /// server while WaitReply), so its death can wake us. NOBODY otherwise.
     pub target: u64,
+    /// The endpoint of the current send, call (also while WaitReply) or recv.
     pub blocked_ep: u16,
     pub is_call: bool,
     /// Set when this task's call reaches the server (enters WaitReply), so a
@@ -548,6 +550,10 @@ pub fn deliver_irq(irq: u8) {
     let kk = k();
     let Some(ep) = kk.irq_ep[irq as usize] else { return };
     let e = cap::endpoint(ep as usize);
+    if e.traced {
+        let badge = IRQ_BADGE | irq as u64;
+        trace::log(TraceEvent { kind: TR_IRQ, server: e.owner as u8, ep, badge, label: irq as u64, ..TraceEvent::EMPTY });
+    }
     let t = &mut kk.tasks[e.owner];
     if t.state == State::Receiving && t.blocked_ep == ep {
         t.msg = Message::new(irq as u64);
@@ -634,6 +640,20 @@ fn wake_blocked_on(tid: usize, senders: bool) {
         if !senders && t.state == State::WaitReply && t.replay_ok && (t.replays as u64) < MAX_REPLAYS {
             t.replays += 1;
             t.state = State::Sending;
+            if trace::on(t.blocked_ep) {
+                trace::log(TraceEvent {
+                    kind: TR_REPLAY,
+                    replays: t.replays,
+                    client: i as u8,
+                    server: tid as u8,
+                    ep: t.blocked_ep,
+                    call: t.call_seq,
+                    badge: t.msg.badge,
+                    label: t.msg.label,
+                    arg0: t.msg.args[0],
+                    ..TraceEvent::EMPTY
+                });
+            }
             kprintln!("kiln: task {} '{}' died in a call from task {}; replaying it", tid, dead, i);
             continue;
         }

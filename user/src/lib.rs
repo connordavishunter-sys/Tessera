@@ -94,6 +94,19 @@ pub fn handle_info(h: u64, info: &mut HandleInfo) -> u64 {
     syscall(SYS_HANDLE_INFO, h, info as *mut _ as u64)
 }
 
+/// Turn tracing of the endpoint behind `h` on or off (needs `R_TRACE`).
+/// Returns 1 if it was on, 0 if not, or an error.
+pub fn trace(h: u64, on: bool) -> u64 {
+    syscall(SYS_TRACE, h, on as u64)
+}
+
+/// Read the trace events of the endpoint behind `h` from sequence number
+/// `cursor` on (`out.next` is the cursor for next time; `u64::MAX` skips to
+/// the end).
+pub fn trace_read(h: u64, cursor: u64, out: &mut TraceRead) -> u64 {
+    syscall3(SYS_TRACE_READ, h, out as *mut _ as u64, cursor)
+}
+
 pub fn yield_now() {
     syscall(SYS_YIELD, 0, 0);
 }

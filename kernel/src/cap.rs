@@ -41,10 +41,12 @@ pub struct Handle {
     /// Client: protocol state (0 at first, or `ST_UNCERTAIN`). Reply: how
     /// many times the call has been replayed.
     pub state: u8,
+    /// Reply: the endpoint the call came through (for the trace).
+    pub via: u16,
 }
 
 impl Handle {
-    pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0 };
+    pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0, via: 0 };
 }
 
 pub struct Endpoint {
@@ -56,10 +58,12 @@ pub struct Endpoint {
     /// Interrupts bound here that arrived while the owner wasn't receiving
     /// on this endpoint (bit n: IRQ n).
     pub irq_pending: u16,
+    /// Its messages are recorded in the trace ring (see trace.rs).
+    pub traced: bool,
 }
 
 const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
-    Endpoint { owner, protocol, epoch: 0, irq_pending: 0 }
+    Endpoint { owner, protocol, epoch: 0, irq_pending: 0, traced: false }
 }
 
 pub const EP_CONSOLE: usize = 0;
@@ -96,13 +100,14 @@ struct Grant {
 const MANIFEST: &[Grant] = &[
     Grant { tid: TID_CONSOLE, slot: H_SERVICE, kind: Kind::Owner, ep: EP_CONSOLE, rights: R_RECV | R_MINT, badge: 0 },
     Grant { tid: TID_PING, slot: H_SERVICE, kind: Kind::Owner, ep: EP_PING, rights: R_RECV | R_MINT, badge: 0 },
-    // glaze is the operator's shell, so it may reboot and power off.
+    // glaze is the operator's shell, so it may reboot and power off, and
+    // trace the servers.
     Grant {
         tid: TID_GLAZE,
         slot: H_CONSOLE,
         kind: Kind::Client,
         ep: EP_CONSOLE,
-        rights: R_CALL | R_GRANT | R_CON_POWER,
+        rights: R_CALL | R_GRANT | R_TRACE | R_CON_POWER,
         badge: BADGE_GLAZE,
     },
     Grant {
@@ -110,7 +115,7 @@ const MANIFEST: &[Grant] = &[
         slot: H_PING,
         kind: Kind::Client,
         ep: EP_PING,
-        rights: R_CALL | R_SEND | R_GRANT,
+        rights: R_CALL | R_SEND | R_GRANT | R_TRACE,
         badge: BADGE_GLAZE,
     },
     Grant { tid: TID_GLAZE, slot: H_SELF, kind: Kind::Owner, ep: EP_GLAZE, rights: R_RECV | R_MINT, badge: 0 },
@@ -122,7 +127,7 @@ pub fn install_boot_handles(tid: usize) {
     *table = [Handle::FREE; MAX_HANDLES];
     for g in MANIFEST.iter().filter(|g| g.tid == tid) {
         table[g.slot as usize] =
-            Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge, state: 0 };
+            Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge, state: 0, via: 0 };
     }
 }
 
@@ -270,7 +275,7 @@ pub fn mint(tid: usize, h: u64, rights: u64, badge: u64) -> u64 {
     if rights & !R_CLIENT != 0 || badge & IRQ_BADGE != 0 {
         return E_INVAL; // not client rights, or a badge reserved for interrupts
     }
-    let new = Handle { kind: Kind::Client, rights: rights as u16, object: hd.object, badge, state: 0 };
+    let new = Handle { kind: Kind::Client, rights: rights as u16, object: hd.object, badge, state: 0, via: 0 };
     alloc(tid, new).unwrap_or(E_NOSPACE)
 }
 

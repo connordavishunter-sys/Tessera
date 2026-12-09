@@ -15,6 +15,7 @@ use crate::arch;
 use crate::cap::{self, Handle, Kind};
 use crate::mm::{self, PAGE, PTE_DEVICE, PTE_PWT, PTE_U, PTE_W};
 use crate::task::{self, MAX_TASKS, State};
+use crate::trace;
 use crate::trap::TrapFrame;
 use abi::*;
 use core::mem::size_of;
@@ -43,6 +44,8 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_HANDLE_DUP => cap::dup(task::current(), a, b),
         SYS_HANDLE_CLOSE => handle_close(a),
         SYS_HANDLE_INFO => handle_info(a, b),
+        SYS_TRACE => trace_ctl(a, b),
+        SYS_TRACE_READ => trace_read(a, b, c),
         _ => E_INVAL,
     };
 }
@@ -118,38 +121,52 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         return e;
     }
     // The protocol check: nothing it rejects ever reaches the server.
+    let traced = trace::on(ep);
     let (next, replay) = match cap::check(&hd, msg.label, is_call) {
         Ok(r) => r,
-        Err(e) => return e,
+        Err(e) => {
+            if traced {
+                trace::log(TraceEvent { result: e, ..client_event(TR_REJECT, cur, &hd, &msg, 0) });
+            }
+            return e;
+        }
     };
     msg.badge = hd.badge;
+    let call = if is_call { k.tasks[cur].call_seq + 1 } else { 0 };
+    if traced {
+        let kind = if is_call { TR_CALL } else { TR_SEND };
+        trace::log(TraceEvent { after: next, ..client_event(kind, cur, &hd, &msg, call) });
+    }
     k.tasks[cur].delivered = false;
+    k.tasks[cur].blocked_ep = ep;
 
     let receiving = k.tasks[dst].state == State::Receiving && k.tasks[dst].blocked_ep == ep;
     if !receiving && timeout == 0 {
-        return E_TIMEOUT;
+        return failed(traced, cur, h, &msg, call, E_TIMEOUT);
     }
     if is_call {
         let me = &mut k.tasks[cur];
-        me.call_seq += 1;
+        me.call_seq = call;
         me.replay_ok = replay;
         me.replays = 0;
         if replay && receiving {
             // Keep the call as sent, to deliver again if the server dies
             // (the queued path below keeps it anyway).
             me.msg = msg;
-            me.blocked_ep = ep;
             me.is_call = true;
         }
     }
     if receiving {
         // The owner is already waiting: hand the message over directly, with
         // any passed handles and, for a call, a reply handle in its table.
-        let reply = is_call.then(|| reply_handle(cur));
+        let reply = is_call.then(|| reply_handle(cur, ep));
         let ret = match cap::transfer(cur, dst, &mut msg, reply) {
             Ok(r) => r,
-            Err(e) => return e,
+            Err(e) => return failed(traced, cur, h, &msg, call, e),
         };
+        if traced {
+            trace::log(deliver_event(cur, dst, ep, &msg, call, 0));
+        }
         k.ipc_messages += 1;
         let d = &mut k.tasks[dst];
         d.msg = msg;
@@ -171,7 +188,6 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         me.msg = msg;
         me.state = State::Sending;
         me.target = dst as u64;
-        me.blocked_ep = ep;
         me.is_call = is_call;
     }
     k.tasks[cur].status = 0;
@@ -186,7 +202,7 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         if me.delivered {
             cap::mark_uncertain(cur, h); // the server has it, but no answer came
         }
-        return me.status;
+        return failed(traced, cur, h, &msg, call, me.status);
     }
     if is_call {
         let reply = me.msg;
@@ -237,7 +253,7 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
         if k.tasks[s].state != State::Sending || k.tasks[s].blocked_ep != ep || k.tasks[s].target != cur as u64 {
             continue;
         }
-        let reply = k.tasks[s].is_call.then(|| reply_handle(s));
+        let reply = k.tasks[s].is_call.then(|| reply_handle(s, ep));
         let mut m = k.tasks[s].msg;
         let ret = match cap::transfer(s, cur, &mut m, reply) {
             Ok(r) => r,
@@ -251,6 +267,9 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
             }
         };
         let t = &mut k.tasks[s];
+        if trace::on(ep) {
+            trace::log(deliver_event(s, cur, ep, &m, if t.is_call { t.call_seq } else { 0 }, t.replays));
+        }
         if t.is_call {
             t.state = State::WaitReply; // stays blocked until we reply
             t.delivered = true;
@@ -300,12 +319,18 @@ fn reply(r: u64, uptr: u64) -> u64 {
     }
     if !cap::reply_live(cur, &hd) {
         cap::free(cur, r);
+        if trace::on(hd.via) {
+            trace::log(TraceEvent { result: E_NOT_WAITING, ..reply_event(TR_LATE, cur, &hd, &msg) });
+        }
         return E_NOT_WAITING; // the caller timed out or died
     }
     if let Err(e) = cap::transfer(cur, hd.object as usize, &mut msg, None) {
         return e;
     }
     cap::free(cur, r);
+    if trace::on(hd.via) {
+        trace::log(reply_event(TR_REPLY, cur, &hd, &msg));
+    }
     msg.badge = 0;
     k.ipc_messages += 1;
     let d = &mut k.tasks[hd.object as usize];
@@ -315,11 +340,109 @@ fn reply(r: u64, uptr: u64) -> u64 {
     0
 }
 
-/// A reply handle for the call task `caller` is making now. Its state
-/// records how many times the call has been replayed.
-fn reply_handle(caller: usize) -> Handle {
+/// A reply handle for the call task `caller` is making now through
+/// endpoint `ep`. Its state records how many times the call has been
+/// replayed.
+fn reply_handle(caller: usize, ep: u16) -> Handle {
     let t = &task::k().tasks[caller];
-    Handle { kind: Kind::Reply, rights: 0, object: caller as u16, badge: t.call_seq, state: t.replays }
+    Handle { kind: Kind::Reply, rights: 0, object: caller as u16, badge: t.call_seq, state: t.replays, via: ep }
+}
+
+// Trace events (built only when the endpoint is traced).
+
+/// Message `msg`, number `call` (0 for a send), that `client` sends through
+/// client handle `hd`.
+fn client_event(kind: u8, client: usize, hd: &Handle, msg: &Message, call: u64) -> TraceEvent {
+    TraceEvent {
+        kind,
+        before: hd.state,
+        after: hd.state,
+        client: client as u8,
+        server: cap::endpoint(hd.object as usize).owner as u8,
+        ep: hd.object,
+        call,
+        badge: hd.badge,
+        label: msg.label,
+        arg0: msg.args[0],
+        ..TraceEvent::EMPTY
+    }
+}
+
+/// `server` received `msg` from `client`.
+fn deliver_event(client: usize, server: usize, ep: u16, msg: &Message, call: u64, replays: u8) -> TraceEvent {
+    TraceEvent {
+        kind: TR_DELIVER,
+        replays,
+        client: client as u8,
+        server: server as u8,
+        ep,
+        call,
+        badge: msg.badge,
+        label: msg.label,
+        arg0: msg.args[0],
+        ..TraceEvent::EMPTY
+    }
+}
+
+/// `server` answers with `msg` the call behind reply handle `hd`.
+fn reply_event(kind: u8, server: usize, hd: &Handle, msg: &Message) -> TraceEvent {
+    TraceEvent {
+        kind,
+        replays: hd.state,
+        client: hd.object as u8,
+        server: server as u8,
+        ep: hd.via,
+        call: hd.badge,
+        label: msg.label,
+        arg0: msg.args[0],
+        ..TraceEvent::EMPTY
+    }
+}
+
+/// The message `client` sent through handle `h` failed with `e`: trace it
+/// (with the handle's state now) and return `e`.
+fn failed(traced: bool, client: usize, h: u64, msg: &Message, call: u64, e: u64) -> u64 {
+    if traced && let Some(hd) = cap::get(client, h) {
+        trace::log(TraceEvent { result: e, ..client_event(TR_FAIL, client, &hd, msg, call) });
+    }
+    e
+}
+
+/// The endpoint behind handle `h`, if the handle may trace it.
+fn trace_ep(h: u64) -> Result<u16, u64> {
+    let hd = cap::get(task::current(), h).ok_or(E_BADHANDLE)?;
+    if !matches!(hd.kind, Kind::Owner | Kind::Client) {
+        return Err(E_BADHANDLE);
+    }
+    if hd.rights as u64 & R_TRACE == 0 {
+        return Err(E_PERM);
+    }
+    Ok(hd.object)
+}
+
+/// Turn tracing of the endpoint behind `h` on (`on` != 0) or off. Returns
+/// whether it was on.
+fn trace_ctl(h: u64, on: u64) -> u64 {
+    match trace_ep(h) {
+        Ok(ep) => {
+            let e = cap::endpoint(ep as usize);
+            let was = e.traced;
+            e.traced = on != 0;
+            was as u64
+        }
+        Err(e) => e,
+    }
+}
+
+/// Copy the endpoint's trace events from sequence number `cursor` on into
+/// the `TraceRead` at `uptr`.
+fn trace_read(h: u64, uptr: u64, cursor: u64) -> u64 {
+    match trace_ep(h) {
+        Ok(ep) => {
+            if write_user(uptr, trace::read(ep, cursor)) { 0 } else { E_FAULT }
+        }
+        Err(e) => e,
+    }
 }
 
 fn handle_close(h: u64) -> u64 {

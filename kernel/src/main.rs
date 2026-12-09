@@ -22,6 +22,7 @@ mod cap;
 mod mm;
 mod syscall;
 mod task;
+mod trace;
 mod trap;
 
 use abi::{BOOTINFO_MAGIC, BootInfo};

@@ -124,6 +124,7 @@ fn run(cmdline: &str) {
             None => println!("usage: close <slot>"),
         },
         "send" => raw(false, parts),
+        "trace" => trace_cmd(cmdline["trace".len()..].trim()),
         "regs" => regs(parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000)),
         "exit" => {
             println!("bye (the kernel will restart me)");
@@ -156,6 +157,8 @@ fn help() {
     println!("  dup <h> <rights>       copy a client handle with fewer rights");
     println!("  mint <h> <badge> <rights>  make a client handle for the endpoint I own in h");
     println!("  close <h>              free a handle slot");
+    println!("  trace <command>        run a command and show the IPC it caused (console and ping)");
+    println!("  trace on|off [console|ping|<h>]  trace in the background; trace show prints what came in");
     println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
@@ -382,8 +385,15 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     }
 }
 
-const RIGHT_NAMES: [(u64, &str); 6] =
-    [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_CON_POWER, "POWER")];
+const RIGHT_NAMES: [(u64, &str); 7] = [
+    (R_SEND, "send"),
+    (R_CALL, "call"),
+    (R_RECV, "recv"),
+    (R_MINT, "mint"),
+    (R_GRANT, "grant"),
+    (R_TRACE, "trace"),
+    (R_CON_POWER, "POWER"),
+];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.
 fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
@@ -412,7 +422,7 @@ fn dup(mut args: core::str::SplitWhitespace) {
         return;
     };
     let Some(rights) = parse_rights(args) else {
-        println!("dup: rights are send, call, grant, POWER or none");
+        println!("dup: rights are send, call, grant, trace, POWER or none");
         return;
     };
     show_new("dup", handle_dup(h, rights));
@@ -432,7 +442,7 @@ fn mint(mut args: core::str::SplitWhitespace) {
         u64::from_le_bytes(bytes)
     });
     let Some(rights) = parse_rights(args) else {
-        println!("mint: rights are send, call, grant, POWER or none");
+        println!("mint: rights are send, call, grant, trace, POWER or none");
         return;
     };
     show_new("mint", handle_mint(h, rights, badge));
@@ -548,4 +558,228 @@ fn crash(what: &str) {
         }
         _ => println!("crash: unknown kind '{}' (kernel, nx, wx or int80)", what),
     }
+}
+
+// ---------------------------------------------------------------------------
+// trace: show the IPC the kernel records on the endpoints glaze may trace
+// ---------------------------------------------------------------------------
+
+/// The handles glaze traces through, and each one's read cursor.
+const TRACED: [(u64, &str); 2] = [(H_CONSOLE, "console"), (H_PING, "ping")];
+static CURSORS: [core::sync::atomic::AtomicU64; 2] =
+    [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
+
+fn cursor(i: usize) -> &'static core::sync::atomic::AtomicU64 {
+    &CURSORS[i]
+}
+
+/// Turn tracing on or off for the endpoints picked by `which` (all of them
+/// for ""). Returns which ones were on before.
+fn set_tracing(which: &str, on: bool) -> [bool; 2] {
+    let mut was = [false; 2];
+    for (i, &(h, name)) in TRACED.iter().enumerate() {
+        if which.is_empty() || which == name {
+            let r = trace(h, on);
+            if is_err(r) {
+                println!("trace {}: {}", name, err_name(r));
+            }
+            was[i] = r == 1;
+        }
+    }
+    was
+}
+
+fn trace_cmd(rest: &str) {
+    let (word, arg) = rest.split_once(' ').map_or((rest, ""), |(w, a)| (w, a.trim()));
+    match word {
+        "" => println!("usage: trace <command> | trace on|off [console|ping|<slot>] | trace show"),
+        "on" | "off" => {
+            if let Ok(slot) = arg.parse::<u64>() {
+                // Any handle of mine: the kernel decides (R_TRACE).
+                let r = trace(slot, word == "on");
+                println!("trace {} {}: {}", word, slot, if is_err(r) { err_name(r) } else { "ok" });
+                return;
+            }
+            if !arg.is_empty() && !TRACED.iter().any(|&(_, n)| n == arg) {
+                println!("trace: I can trace console and ping (or give a handle slot)");
+                return;
+            }
+            if word == "on" {
+                // Show only what happens from now on.
+                for (i, &(h, name)) in TRACED.iter().enumerate() {
+                    if arg.is_empty() || arg == name {
+                        let mut tr = TraceRead::new();
+                        trace_read(h, u64::MAX, &mut tr);
+                        cursor(i).store(tr.next, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            set_tracing(arg, word == "on");
+        }
+        "show" => show_trace(),
+        _ => {
+            for (i, &(h, _)) in TRACED.iter().enumerate() {
+                let mut tr = TraceRead::new();
+                trace_read(h, u64::MAX, &mut tr);
+                cursor(i).store(tr.next, core::sync::atomic::Ordering::Relaxed);
+            }
+            let was = set_tracing("", true);
+            run(rest);
+            for (i, &(h, _)) in TRACED.iter().enumerate() {
+                trace(h, was[i]);
+            }
+            show_trace();
+        }
+    }
+}
+
+/// Events read from one endpoint, a batch at a time.
+struct Source {
+    h: u64,
+    i: usize,
+    proto: Option<&'static Protocol>,
+    batch: TraceRead,
+    pos: usize,
+    lost: u64,
+}
+
+impl Source {
+    fn peek(&mut self) -> Option<TraceEvent> {
+        if self.pos == self.batch.count as usize {
+            let c = cursor(self.i);
+            let at = c.load(core::sync::atomic::Ordering::Relaxed);
+            if is_err(trace_read(self.h, at, &mut self.batch)) {
+                self.batch.count = 0;
+                return None;
+            }
+            self.lost += self.batch.lost;
+            c.store(self.batch.next, core::sync::atomic::Ordering::Relaxed);
+            self.pos = 0;
+            if self.batch.count == 0 {
+                return None;
+            }
+        }
+        Some(self.batch.events[self.pos])
+    }
+}
+
+fn task_name(tid: u8) -> [u8; 16] {
+    let mut t = TaskInfo::default();
+    task_info(tid as u64, &mut t);
+    t.name
+}
+
+fn name_str(n: &[u8; 16]) -> &str {
+    let len = n.iter().position(|&c| c == 0).unwrap_or(16);
+    core::str::from_utf8(&n[..len]).unwrap_or("?")
+}
+
+/// Print the trace events that came in since the last time, from all the
+/// endpoints glaze traces, in order. Tracing is paused meanwhile, so the
+/// printing doesn't trace itself.
+fn show_trace() {
+    let was = set_tracing("", false);
+    let mut src: [Source; 2] = core::array::from_fn(|i| {
+        let mut hi = HandleInfo::default();
+        handle_info(TRACED[i].0, &mut hi);
+        Source { h: TRACED[i].0, i, proto: handle_protocol(&hi), batch: TraceRead::new(), pos: 0, lost: 0 }
+    });
+    // Calls in flight, to show what a reply answers and how long it took:
+    // (client, call number, label, time).
+    let mut calls = [(0u8, 0u64, 0u64, 0u64); 16];
+    let mut ncalls = 0;
+    let mut t0 = None;
+    let mut n = 0;
+    loop {
+        let (a, b) = (src[0].peek(), src[1].peek());
+        let i = match (a, b) {
+            (None, None) => break,
+            (Some(_), None) => 0,
+            (None, Some(_)) => 1,
+            (Some(x), Some(y)) => (y.seq < x.seq) as usize,
+        };
+        let ev = src[i].batch.events[src[i].pos];
+        src[i].pos += 1;
+        let start = *t0.get_or_insert(ev.time_ns);
+        if ev.kind == TR_CALL {
+            calls[ncalls % calls.len()] = (ev.client, ev.call, ev.label, ev.time_ns);
+            ncalls += 1;
+        }
+        let call = calls.iter().find(|c| c.0 == ev.client && c.1 == ev.call && ev.call != 0).copied();
+        print_event(&ev, src[i].proto, TRACED[i].1, ev.time_ns - start, call.map(|c| (c.2, c.3)));
+        n += 1;
+    }
+    let lost = src[0].lost + src[1].lost;
+    if n == 0 {
+        println!("(no IPC traced)");
+    }
+    if lost > 0 {
+        println!("({} events were overwritten before they were shown: the kernel keeps the last {})", lost, TRACE_RING);
+    }
+    for (i, &(h, _)) in TRACED.iter().enumerate() {
+        if was[i] {
+            trace(h, true);
+        }
+    }
+}
+
+fn print_event(ev: &TraceEvent, proto: Option<&'static Protocol>, ep: &str, dt: u64, call: Option<(u64, u64)>) {
+    let label = |l: u64| proto.and_then(|p| p.label_name(l)).unwrap_or("?");
+    let state = |s: u8| proto.map_or("?", |p| p.state_name(s as u64));
+    let multi = proto.is_some_and(|p| p.states.len() > 1);
+    let (client, server) = (task_name(ev.client), task_name(ev.server));
+    let (client, server) = (name_str(&client), name_str(&server));
+    print!("{:>4}.{:03} ms  ", dt / 1_000_000, dt / 1000 % 1000);
+    match ev.kind {
+        TR_CALL | TR_SEND => {
+            print!("{:<8} {:<7} {} {}", client, trace_kind_name(ev.kind), ep, label(ev.label));
+            if ev.arg0 != 0 {
+                print!(" ={}", ev.arg0);
+            }
+            if multi && ev.before != ev.after {
+                print!("  [{} -> {}]", state(ev.before), state(ev.after));
+            } else if multi {
+                print!("  [{}]", state(ev.before));
+            }
+        }
+        TR_REJECT => {
+            print!("{:<8} REJECT  {} {}: {}", client, ep, label(ev.label), err_name(ev.result));
+            if multi {
+                print!(" in state {}", state(ev.before));
+            }
+        }
+        TR_DELIVER => {
+            print!("{:<8} took    {} from {}", server, label(ev.label), client);
+            if ev.replays > 0 {
+                print!(" (replay {})", ev.replays);
+            }
+        }
+        TR_REPLY => {
+            let what = call.map_or("?", |c| label(c.0));
+            let res = if is_err(ev.label) { err_name(ev.label) } else { "ok" };
+            print!("{:<8} reply   {} -> {}", server, what, res);
+            if ev.arg0 != 0 {
+                print!(" ={}", ev.arg0);
+            }
+            print!(" to {}", client);
+            if let Some((_, t)) = call {
+                print!("  ({} us)", (ev.time_ns - t) / 1000);
+            }
+        }
+        TR_FAIL => {
+            print!("{:<8} FAIL    {} {}: {}", client, ep, label(ev.label), err_name(ev.result));
+            if multi {
+                print!(", state now {}", state(ev.after));
+            }
+        }
+        TR_REPLAY => {
+            print!("{:<8} replay  {} from {} to the restarted {}", "kiln", label(ev.label), client, server);
+        }
+        TR_LATE => {
+            print!("{:<8} late    reply to {}, who stopped waiting: dropped", server, client);
+        }
+        TR_IRQ => print!("{:<8} irq     {} -> {}", "kiln", ev.label, server),
+        _ => print!("? event {}", ev.kind),
+    }
+    println!();
 }

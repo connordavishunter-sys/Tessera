@@ -88,6 +88,8 @@ pub const SYS_HANDLE_MINT: u64 = 12;
 pub const SYS_HANDLE_DUP: u64 = 13;
 pub const SYS_HANDLE_CLOSE: u64 = 14;
 pub const SYS_HANDLE_INFO: u64 = 15;
+pub const SYS_TRACE: u64 = 16;
+pub const SYS_TRACE_READ: u64 = 17;
 
 /// Timeout argument (milliseconds) of send / recv / call: block for as long
 /// as it takes. A timeout of 0 means "don't block" (not allowed for call).
@@ -265,10 +267,13 @@ pub const R_CALL: u64 = 1 << 1;
 pub const R_RECV: u64 = 1 << 2;
 pub const R_MINT: u64 = 1 << 3;
 pub const R_GRANT: u64 = 1 << 4;
+/// May turn tracing of the endpoint on and off and read its trace
+/// (`trace`, `trace_read`): every message to it, from every client.
+pub const R_TRACE: u64 = 1 << 5;
 /// All protocol rights (the high 8 bits).
 pub const R_PROTOCOL: u64 = 0xFF00;
 /// Rights a client handle can have (what `handle_mint` accepts).
-pub const R_CLIENT: u64 = R_SEND | R_CALL | R_GRANT | R_PROTOCOL;
+pub const R_CLIENT: u64 = R_SEND | R_CALL | R_GRANT | R_TRACE | R_PROTOCOL;
 /// Console protocol right: reboot and power off.
 pub const R_CON_POWER: u64 = 1 << 8;
 
@@ -290,6 +295,117 @@ pub struct HandleInfo {
     /// (0 the first time it arrives). Lets a server skip repeating side
     /// effects a dead instance may already have had.
     pub replays: u64,
+}
+
+// ---------------------------------------------------------------------------
+// IPC tracing
+//
+// The kernel can record what happens to the messages sent to an endpoint, in
+// a ring of the last `TRACE_RING` events (of all traced endpoints together).
+// A handle with `R_TRACE` turns it on for its endpoint (`trace`) and reads
+// that endpoint's events (`trace_read`). An endpoint that isn't traced costs
+// one test per message.
+// ---------------------------------------------------------------------------
+
+pub const TRACE_RING: usize = 256;
+/// Events returned by one `trace_read`.
+pub const TRACE_BATCH: usize = 16;
+
+/// A client sent a call (it was allowed by the protocol). `before` is its
+/// handle's state, `after` the state it moves to if the call succeeds.
+pub const TR_CALL: u8 = 1;
+/// A one-way send (allowed by the protocol), as `TR_CALL`.
+pub const TR_SEND: u8 = 2;
+/// The protocol refused a message (`result`: E_PROTOCOL or E_PERM). It was
+/// never delivered.
+pub const TR_REJECT: u8 = 3;
+/// The server received the message (`replays`: how many times this call had
+/// been replayed).
+pub const TR_DELIVER: u8 = 4;
+/// The server answered a call: `label` and `arg0` are the reply's.
+pub const TR_REPLY: u8 = 5;
+/// A send or call failed with `result` (E_TIMEOUT, E_DEAD, E_NOSPACE): the
+/// client gets that error. `after` is its handle's state now (uncertain if
+/// the server had the call).
+pub const TR_FAIL: u8 = 6;
+/// The server died while it had the call; the kernel queues it again for the
+/// restarted server.
+pub const TR_REPLAY: u8 = 7;
+/// The server answered a call whose client had stopped waiting (it timed
+/// out or died): the reply is dropped, the server gets E_NOT_WAITING.
+pub const TR_LATE: u8 = 8;
+/// Interrupt `label` arrived at the endpoint.
+pub const TR_IRQ: u8 = 9;
+
+/// One traced event. Task numbers are for display (`task_info`), like `ps`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TraceEvent {
+    /// Numbers all events in the ring, from 1, in order.
+    pub seq: u64,
+    pub time_ns: u64,
+    pub kind: u8,
+    /// Client handle protocol states (`TR_CALL`, `TR_SEND`, `TR_FAIL`,
+    /// `TR_REJECT`).
+    pub before: u8,
+    pub after: u8,
+    pub replays: u8,
+    /// The client task (0 for an interrupt) and the server task.
+    pub client: u8,
+    pub server: u8,
+    /// Endpoint index.
+    pub ep: u16,
+    /// The client's call number: all events of one call have the same
+    /// (client, call). 0 for a one-way send.
+    pub call: u64,
+    pub badge: u64,
+    pub label: u64,
+    pub arg0: u64,
+    /// Error, for `TR_REJECT`, `TR_FAIL` and `TR_LATE`.
+    pub result: u64,
+}
+
+impl TraceEvent {
+    pub const EMPTY: TraceEvent = TraceEvent {
+        seq: 0, time_ns: 0, kind: 0, before: 0, after: 0, replays: 0, client: 0, server: 0, ep: 0,
+        call: 0, badge: 0, label: 0, arg0: 0, result: 0,
+    };
+}
+
+const _: () = assert!(core::mem::size_of::<TraceEvent>() == 64);
+
+/// What `trace_read` fills in.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TraceRead {
+    /// The cursor to pass next time.
+    pub next: u64,
+    /// Events (of any endpoint) overwritten before they were read: the ring
+    /// had moved past the cursor.
+    pub lost: u64,
+    pub count: u64,
+    pub events: [TraceEvent; TRACE_BATCH],
+}
+
+impl TraceRead {
+    pub const fn new() -> Self {
+        TraceRead { next: 0, lost: 0, count: 0, events: [TraceEvent::EMPTY; TRACE_BATCH] }
+    }
+}
+
+pub fn trace_kind_name(k: u8) -> &'static str {
+    match k {
+        TR_CALL => "call",
+        TR_SEND => "send",
+        TR_REJECT => "reject",
+        TR_DELIVER => "deliver",
+        TR_REPLY => "reply",
+        TR_FAIL => "fail",
+        TR_REPLAY => "replay",
+        TR_LATE => "late",
+        TR_IRQ => "irq",
+        _ => "?",
+    }
 }
 
 /// Handles the boot manifest gives each server.
