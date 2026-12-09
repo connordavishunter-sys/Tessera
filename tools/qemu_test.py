@@ -185,7 +185,7 @@ def test_ctrl_c_cancels_line(m, st):
 
 def test_help(m, st):
     out = m.run("help")
-    for cmd in ("echo", "ps", "stats", "ping", "handles", "trace", "crash", "exit", "poweroff"):
+    for cmd in ("echo", "cat", "ps", "stats", "ping", "handles", "trace", "crash", "exit", "poweroff"):
         check(re.search(rf"^\s+{cmd}\b", out, re.M), f"help does not list '{cmd}'", out)
 
 
@@ -219,6 +219,8 @@ def test_handles(m, st):
         2: ("client", "'glaze'", "ping", "idle", restarts["ping"], ["send", "call", "grant", "trace"]),
         3: ("owner", "0x00000000", "glaze", "-", restarts["glaze"], ["recv", "mint"]),
     }
+    for slot, name in ((4, "upper"), (5, "rev"), (6, "grep"), (7, "wc")):
+        want[slot] = ("client", "'glaze'", "pipe", "idle", restarts[name], ["call", "grant", "trace", "WIRE"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -296,11 +298,11 @@ def test_protocols(m, st):
         ("call 2 BEGIN", "ok", "session"),
         ("call 2 END", "ok", "idle"),
         ("call 3 1", "E_BADHANDLE", "-"),  # an owner handle can't call
-        ("call 9 1", None, None),
+        ("call 31 1", None, None),
     ]
     for cmd, want_res, want_state in steps:
         if want_res is None:
-            check("no handle in slot 9" in m.run(cmd), f"{cmd!r} found a handle")
+            check("no handle in slot 31" in m.run(cmd), f"{cmd!r} found a handle")
             continue
         res, state = raw(m, cmd)
         check((res, state) == (want_res, want_state), f"{cmd!r}: {res}, state {state}; expected {want_res}, state {want_state}")
@@ -346,7 +348,7 @@ def test_handle_passing(m, st):
     out = m.run(f"call 2 PRINT +{nogrant} should not appear")
     check(": E_PERM" in out and "ping: should" not in out, "a handle without GRANT was passed", out)
     check(raw(m, "call 2 PRINT +3 owner")[0] == "E_BADHANDLE", "an owner handle was passed")
-    check(raw(m, "call 2 PRINT +9 empty")[0] == "E_BADHANDLE", "an empty slot was passed")
+    check(raw(m, "call 2 PRINT +31 empty")[0] == "E_BADHANDLE", "an empty slot was passed")
 
     # Fill ping's table, two passed handles at a time. Each call also needs a
     # slot for its reply handle, so with 30 free slots 14 calls fit and the
@@ -666,6 +668,77 @@ def test_trace(m, st):
     test_handles(m, st)
 
 
+def test_pipelines(m, st):
+    """glaze chains filter servers like Unix pipes: a command's output goes
+    through each stage by IPC and ends at the console. The pipe protocol and
+    the WIRE right are enforced by the kernel, and errors come back up."""
+    free = free_kib(m)
+    out = m.run("echo hello kiln world | upper")
+    check(out == "HELLO KILN WORLD\n", "echo | upper", out)
+    out = m.run("echo hello kiln world | rev | upper | console")
+    check(out == "DLROW NLIK OLLEH\n", "echo | rev | upper | console", out)
+
+    # Any command is a source; grep takes an argument; wc counts at the end.
+    plain = [l for l in m.run("ps").splitlines() if "recv-blocked" in l]
+    out = m.run("ps | grep recv-blocked | wc")
+    f = re.fullmatch(r"\s*(\d+)\s+(\d+)\s+(\d+)\n", out)
+    check(f, "ps | grep | wc printed no counts", out)
+    words = sum(len(l.split()) for l in plain)
+    check((int(f[1]), int(f[2])) == (len(plain), words) and int(f[3]) > 0,
+          f"wc counted {f.groups()}, expected {len(plain)} lines and {words} words", out)
+    out = m.run("help | grep pipe")
+    check(out and all("pipe" in l for l in out.splitlines()), "help | grep pipe", out)
+
+    # The keyboard as a source.
+    m.type("cat | rev | upper\r")
+    m.expect(r"\^C to end\)\n")
+    m.type("hello there\r")
+    m.expect(r"EREHT OLLEH\n")
+    m.type("\x03")
+    m.expect(re.escape(PROMPT))
+
+    for cmd, msg in (("echo a | ping", "'ping' is not a filter"), ("echo a | upper | upper", "each filter can appear once"),
+                     ("| upper", "usage")):
+        out = m.run(cmd)
+        check(msg in out, f"{cmd!r} should say {msg!r}", out)
+
+    # The kernel enforces the stream's order, and only WIRE may connect.
+    check(raw(m, "call 4 DATA") == ("E_PROTOCOL", "idle"), "DATA before OPEN")
+    # END let go of the downstream, so OPEN finds the filter unconnected.
+    check(raw(m, "call 4 OPEN") == ("E_INVAL", "idle"), "OPEN after the pipelines ended")
+    nowire = new_handle(m, "dup 5 call grant")
+    check(raw(m, f"call {nowire} CONNECT +1") == ("E_PERM", "idle"), "CONNECT without WIRE")
+    m.run(f"close {nowire}")
+
+    # An error downstream comes back up: upper writes to an endpoint whose
+    # protocol takes nothing, so its DATA call fails with that error.
+    sink = new_handle(m, "mint 3 sink call grant")
+    check(raw(m, f"call 4 CONNECT +{sink}") == ("ok", "idle"), "CONNECT to a sink")
+    check(raw(m, "call 4 OPEN") == ("ok", "streaming"), "OPEN")
+    check(raw(m, "call 4 DATA hi") == ("E_PROTOCOL", "streaming"), "the downstream error did not come back")
+    check(raw(m, "call 4 END") == ("ok", "idle"), "END")
+    m.run(f"close {sink}")
+
+    # The trace shows the chain: wiring from the end, OPEN and END passed on,
+    # DATA nested call within call down to the console.
+    out = m.run("trace echo hi | upper | rev")
+    check(out.startswith("IH\n"), "trace echo hi | upper | rev", out)
+    evs = [(a, v, r.split("  ")[0]) for _, a, v, r in trace_events(out)]
+    order = [("glaze", "call", "rev CONNECT"), ("glaze", "call", "upper CONNECT"), ("glaze", "call", "upper OPEN"),
+             ("upper", "call", "rev OPEN"), ("upper", "call", "rev DATA"), ("rev", "call", "console WRITE"),
+             ("glaze", "call", "upper END"), ("upper", "call", "rev END")]
+    pos = [evs.index(e) if e in evs else -1 for e in order]
+    check(-1 not in pos and pos == sorted(pos), f"pipeline trace order: {list(zip(order, pos))}", out)
+
+    # Stages let go of their handles: many pipelines in a row still work.
+    for i in range(40):
+        out = m.run("echo x | rev | upper")
+        check(out == "X\n", f"pipeline {i}", out)
+    test_handles(m, st)
+    after = free_kib(m)
+    check(after == free, f"free memory {after} KiB after the pipelines, {free} KiB before")
+
+
 def test_poweroff(m, st):
     m.type("poweroff\r")
     status = m.wait_exit(15)
@@ -700,6 +773,7 @@ TESTS = [
     test_ping_restart,
     test_replay,
     test_trace,
+    test_pipelines,
     test_poweroff,
 ]
 

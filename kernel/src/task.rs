@@ -16,6 +16,8 @@ pub const MAX_TASKS: usize = 16;
 pub const TID_CONSOLE: usize = 1;
 pub const TID_PING: usize = 2;
 pub const TID_GLAZE: usize = 3;
+/// The filter servers, all running the `filter` program: (task, name).
+pub const TID_FILTERS: [(usize, &str); 4] = [(4, "upper"), (5, "rev"), (6, "grep"), (7, "wc")];
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -23,6 +25,7 @@ const KSTACK_SIZE: usize = 16 * 1024;
 static CONSOLE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/console"));
 static PING_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/ping"));
 static GLAZE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/glaze"));
+static FILTER_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/filter"));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -408,6 +411,9 @@ pub fn init(fb: Framebuffer) {
     spawn(TID_CONSOLE, "console", CONSOLE_ELF, true, true);
     spawn(TID_PING, "ping", PING_ELF, false, true);
     spawn(TID_GLAZE, "glaze", GLAZE_ELF, false, true);
+    for (tid, name) in TID_FILTERS {
+        spawn(tid, name, FILTER_ELF, false, true);
+    }
 }
 
 /// Enter the first task (idle); interrupts take it from there.

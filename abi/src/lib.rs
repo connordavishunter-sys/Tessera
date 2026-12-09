@@ -415,6 +415,13 @@ pub const H_CONSOLE: u64 = 1;
 pub const H_PING: u64 = 2;
 /// glaze's own endpoint (nobody holds a client handle to it yet).
 pub const H_SELF: u64 = 3;
+/// glaze's handles to the filter servers, which speak `PROTO_PIPE`.
+pub const H_UPPER: u64 = 4;
+pub const H_REV: u64 = 5;
+pub const H_GREP: u64 = 6;
+pub const H_WC: u64 = 7;
+/// The filters by name, with glaze's handle to each.
+pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
 /// glaze's badge on the handles the manifest gives it ("glaze").
 pub const BADGE_GLAZE: u64 = u64::from_le_bytes(*b"glaze\0\0\0");
@@ -573,7 +580,48 @@ pub const PROTO_PING: Protocol = Protocol {
 /// glaze's own endpoint. Nothing may be sent to it yet.
 pub const PROTO_GLAZE: Protocol = Protocol { name: "glaze", states: &["ready"], labels: &[], rules: &[] };
 
-pub const PROTOCOLS: [&Protocol; 3] = [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE];
+// Pipe protocol, spoken by the filter servers (upper, rev, grep, wc), which
+// glaze chains into pipelines. Text flows downstream as calls, so each stage
+// answers only once everything after it has taken the text, and an error
+// anywhere comes back up the chain.
+/// Text in `data`. The same label as the console's WRITE, so a filter's
+/// last stage can write straight to a console handle.
+pub const PIPE_DATA: u64 = 1;
+/// Start a stream. The filter opens its own downstream (if that is a pipe)
+/// before answering, so opening the first stage opens the whole chain.
+pub const PIPE_OPEN: u64 = 2;
+/// End the stream: the filter flushes what it holds (`wc` sends its counts),
+/// ends its downstream and lets go of it. Allowed in any state, so it also
+/// recovers a handle left uncertain by a filter that died.
+pub const PIPE_END: u64 = 3;
+/// Set the filter's downstream: a client handle in `handles[0]` (a pipe or
+/// a console), and the stage's arguments in `data` (`grep`'s pattern).
+/// Needs `R_PIPE_WIRE`, so only whoever builds pipelines can rewire one.
+pub const PIPE_CONNECT: u64 = 4;
+/// Pipe protocol right: may connect a filter (`PIPE_CONNECT`).
+pub const R_PIPE_WIRE: u64 = 1 << 8;
+
+pub const PIPE_IDLE: u8 = 0;
+pub const PIPE_STREAMING: u8 = 1;
+
+const _: () = assert!(PIPE_DATA == CON_WRITE);
+
+/// idle -OPEN-> streaming -END-> idle; DATA only while streaming, CONNECT
+/// only while idle. None of them is replayed: a restarted filter has lost
+/// its downstream, so the stream has to be built again.
+pub const PROTO_PIPE: Protocol = Protocol {
+    name: "pipe",
+    states: &["idle", "streaming"],
+    labels: &[("DATA", PIPE_DATA), ("OPEN", PIPE_OPEN), ("END", PIPE_END), ("CONNECT", PIPE_CONNECT)],
+    rules: &[
+        rule(PIPE_IDLE, PIPE_CONNECT, OP_CALL, R_PIPE_WIRE, ST_SAME),
+        rule(PIPE_IDLE, PIPE_OPEN, OP_CALL, 0, PIPE_STREAMING),
+        rule(PIPE_STREAMING, PIPE_DATA, OP_CALL, 0, ST_SAME),
+        rule(ST_ANY, PIPE_END, OP_CALL, 0, PIPE_IDLE),
+    ],
+};
+
+pub const PROTOCOLS: [&Protocol; 4] = [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE];
 
 pub fn protocol(name: &str) -> Option<&'static Protocol> {
     PROTOCOLS.iter().copied().find(|p| p.name == name)

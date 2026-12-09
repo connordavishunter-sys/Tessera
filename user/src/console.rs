@@ -1,7 +1,27 @@
 //! Client side of the console server protocol, plus `print!`/`println!`.
+//!
+//! `print!` writes to the task's output: the console, unless `set_output`
+//! points it at another handle that takes WRITE (`PIPE_DATA`), such as the
+//! first stage of a pipeline.
 
 use crate::*;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static OUTPUT: AtomicU64 = AtomicU64::new(H_CONSOLE);
+static OUTPUT_ERR: AtomicU64 = AtomicU64::new(0);
+
+/// Send `print!` output through handle `h` from now on. Returns the
+/// handle it went to before.
+pub fn set_output(h: u64) -> u64 {
+    OUTPUT_ERR.store(0, Ordering::Relaxed);
+    OUTPUT.swap(h, Ordering::Relaxed)
+}
+
+/// The first error a `print!` got since `set_output` (0 if none).
+pub fn output_error() -> u64 {
+    OUTPUT_ERR.load(Ordering::Relaxed)
+}
 
 fn simple(label: u64) -> u64 {
     let mut m = Message::new(label);
@@ -51,16 +71,26 @@ pub fn poweroff() {
 
 /// Buffers formatted output into one message, flushing when full.
 pub struct Writer {
+    h: u64,
     m: Message,
 }
 
 impl Writer {
+    /// Writes to the task's output (see `set_output`).
     pub fn new() -> Self {
-        Writer { m: Message::new(CON_WRITE) }
+        Writer { h: OUTPUT.load(Ordering::Relaxed), m: Message::new(CON_WRITE) }
+    }
+    /// Writes to the console whatever the output is (for echoing input).
+    pub fn console() -> Self {
+        Writer { h: H_CONSOLE, m: Message::new(CON_WRITE) }
     }
     pub fn flush(&mut self) {
         if self.m.len > 0 {
-            call(H_CONSOLE, &mut self.m);
+            let r = call(self.h, &mut self.m);
+            let r = if is_err(r) { r } else { self.m.label };
+            if is_err(r) && self.h != H_CONSOLE {
+                let _ = OUTPUT_ERR.compare_exchange(0, r, Ordering::Relaxed, Ordering::Relaxed);
+            }
             self.m = Message::new(CON_WRITE);
         }
     }

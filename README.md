@@ -1,17 +1,24 @@
 # kiln: a tiny x86_64 microkernel, with the glaze shell, written in Rust
 
 kiln boots through UEFI from its own Rust loader. The kernel only does address
-spaces, scheduling, IPC and interrupt delivery. The console driver and the
-glaze shell are ordinary user-mode tasks that talk over message passing.
+spaces, scheduling, IPC and interrupt delivery. The console driver, the
+glaze shell and the filter servers that glaze chains into pipelines are
+ordinary user-mode tasks that talk over message passing.
 
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
 kiln> ps
  TID  NAME        STATE           CPU%  PAGES  RESTARTS
-   0  idle        ready           96.3      0         0
-   1  console     recv-blocked     0.0     20         0
-   2  ping        recv-blocked     2.9     17         0
-   3  glaze       running          0.0     21         0
+   0  idle        ready           89.1      0         0
+   1  console     recv-blocked     6.6     22         0
+   2  ping        recv-blocked     0.2     21         0
+   3  glaze       running          4.7     34         0
+   4  upper       recv-blocked     0.3     22         0
+   5  rev         recv-blocked     0.2     22         0
+   6  grep        recv-blocked     0.2     22         0
+   7  wc          recv-blocked     0.2     22         0
+kiln> ps | grep ping | upper
+   2  PING        RECV-BLOCKED     0.2     21         0
 kiln> crash
 reading kernel memory at 0xffffffff80000000 from user mode...
 [glaze restarted by the kernel, restart #1]
@@ -65,8 +72,11 @@ eight restarts, a ping server crash in the middle of a session (glaze's
 handle keeps working, the endpoint's epoch goes up, nothing leaks), replay
 of a call whose server crashed (once, and only for replayable labels), the
 IPC trace (each kind of event in order, `R_TRACE` enforced, nothing recorded
-while tracing is off, and lost events reported when the ring wraps), and
-`poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
+while tracing is off, and lost events reported when the ring wraps),
+pipelines (filters chained, any command or the keyboard as the source, the
+pipe protocol and `WIRE` enforced, an error downstream reaching the caller,
+the trace of a chain, and 40 pipelines in a row without leaking a handle or
+a page), and `poweroff`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
 timeout. The full serial output goes to `build/test-serial.log`.
 
@@ -75,6 +85,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | command | what it shows |
 |---|---|
 | `help`, `echo`, `clear` (also ^L) | the basics |
+| `<command> \| <filter> [args] [\| …]` | runs a glaze command with its output going through filter servers by IPC, ending at the console: `upper`, `rev` (reverses each line), `grep <text>`, `wc`. `ps \| grep recv \| wc`, `help \| grep trace \| upper` |
+| `cat` | prints the lines you type until ^C, so `cat \| rev` makes the keyboard a source |
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
 | `stats` | uptime, timer interrupts, free memory, context switches, IPC and syscall counts |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
@@ -84,7 +96,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console and ping endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping and filter endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
@@ -109,6 +121,7 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   ping.rs     IPC echo server (task 2)
   glaze.rs    the glaze shell (task 3)
+  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name (tasks 4-7)
 tools/genfont.py  renders the 8x16 console font from DejaVu Sans Mono
 ```
 
@@ -266,6 +279,9 @@ when delivered, and a call moves it when answered with a non-error label.
   right on `REBOOT` and `POWEROFF`.
 - `ping` is a two-state test protocol: idle `BEGIN`→ session `END`→ idle,
   with `ECHO`, `DROP` (never answered) and `RESET` allowed in any state.
+- `pipe`, spoken by the filter servers: `CONNECT` (needs the `WIRE` right)
+  while idle, idle `OPEN`→ streaming, `DATA` only while streaming, and `END`
+  back to idle from any state (see *Pipelines*).
 
 If a call is delivered but never answered (it timed out, or the server
 died) in a protocol with more than one state, the kernel can't know
@@ -287,6 +303,36 @@ The console's `READ` and `CLEAR` replay; `WRITE` doesn't, since it could
 print twice. In ping, `ECHO`, `RESET` and `FLAKY` replay, but not `BEGIN`,
 `END` or `CRASH`. `call 2 FLAKY =1` makes ping crash once on the call and
 answer the replay; `=2` crashes the replay too, and the call fails.
+
+**Pipelines.** glaze composes servers like Unix pipes, but the stages are
+servers wired together with handles, and text moves between them as IPC
+calls rather than through byte-stream buffers. Four boot tasks, `upper`,
+`rev`, `grep` and `wc`, run one `filter` program that picks its job by task
+name, each with an endpoint that speaks `pipe`. For `ps | grep recv | wc`,
+glaze:
+
+1. wires the chain from the end. It `CONNECT`s `wc` to a copy of its console
+   handle without `POWER`, then `grep` to a copy of its `wc` handle without
+   `WIRE`, with `recv` as `grep`'s arguments. Each filter keeps the handle
+   it was passed as its downstream. Since connecting needs `WIRE`, which
+   the copies lack, no filter can rewire another.
+2. `OPEN`s `grep`, which opens `wc` before answering, so the whole chain is
+   streaming.
+3. points its own `print!` output at `grep` and runs `ps`. Each write
+   becomes a `DATA` call. `grep` passes matching lines to `wc` as `DATA`
+   calls of its own, and the last stage writes to the console: `DATA` is
+   the same label as the console's `WRITE`, so a console handle is a valid
+   downstream.
+4. `END`s the stream: each stage flushes what it holds (a partial line,
+   `wc`'s counts), ends its downstream and lets go of it.
+
+Because every hop is a call, a stage answers only after everything
+downstream has taken the text, so a slow console holds the whole chain
+back, and an error anywhere (a stage that died, a protocol refusal) comes
+back up as the result of glaze's write. The kernel enforces the order
+(no `DATA` before `OPEN`) through the pipe protocol, so the filters never
+check it. Since each filter is one server, a filter appears at most once in
+a pipeline. `trace` shows a pipeline's calls nested stage by stage.
 
 **IPC tracing.** The kernel can record what happens to every message sent
 to an endpoint: a client sends a call or a one-way send (with its handle's
@@ -336,7 +382,9 @@ endpoints (see above).
   PIC. The clock assumes a constant-rate TSC, as on any recent x86 CPU.
   Real laptops would also need a USB keyboard driver.
 - There is no dynamic task creation, filesystem or name server. The boot
-  tasks, their endpoints and their handles are fixed in the boot manifest.
+  tasks, their endpoints and their handles are fixed in the boot manifest,
+  so there is one server per filter, and a filter serves one stream at a
+  time.
 - RAM and the framebuffer must lie below 4 GiB, the size of the direct map.
 - User programs can't use SSE: the targets are soft-float, so the kernel never
   saves FPU state.

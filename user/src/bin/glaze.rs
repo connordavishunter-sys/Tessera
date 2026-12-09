@@ -42,7 +42,7 @@ fn read_line(line: &mut [u8]) -> Option<usize> {
     let mut chunk = [0u8; 32];
     loop {
         let n = console::read(&mut chunk);
-        let mut echo = console::Writer::new();
+        let mut echo = console::Writer::console();
         use core::fmt::Write;
         for &c in &chunk[..n] {
             match c {
@@ -66,7 +66,7 @@ fn read_line(line: &mut [u8]) -> Option<usize> {
                     // ^L: clear screen, redraw the prompt and line
                     echo.flush();
                     console::clear();
-                    print!("{}", PROMPT);
+                    console::write(PROMPT.as_bytes());
                     console::write(&line[..len]);
                 }
                 0x20..=0x7E if len < line.len() => {
@@ -84,6 +84,10 @@ fn read_line(line: &mut [u8]) -> Option<usize> {
 fn run(cmdline: &str) {
     let mut parts = cmdline.split_whitespace();
     let Some(cmd) = parts.next() else { return };
+    if cmd != "trace" && cmdline.contains('|') {
+        pipeline(cmdline);
+        return;
+    }
     match cmd {
         "help" => help(),
         "echo" => {
@@ -98,6 +102,7 @@ fn run(cmdline: &str) {
             println!();
         }
         "clear" => console::clear(),
+        "cat" => cat(),
         "ps" => ps(),
         "stats" | "uptime" | "mem" => stats(),
         "ping" => ping(parts.next().and_then(|s| s.parse().ok()).unwrap_or(10_000)),
@@ -139,11 +144,110 @@ fn run(cmdline: &str) {
     }
 }
 
+/// `cat`: copy typed lines to my output until ^C.
+fn cat() {
+    console::write(b"(type lines, ^C to end)\n");
+    let mut line = [0u8; 128];
+    while let Some(n) = read_line(&mut line) {
+        let Ok(text) = core::str::from_utf8(&line[..n]) else { continue };
+        println!("{}", text);
+    }
+}
+
+/// `<command> | <filter> [args] | ...`: run a glaze command with its
+/// output going through a chain of filter servers, the last of which writes
+/// to the console.
+///
+/// glaze wires the chain from the end: it CONNECTs the last filter to a copy
+/// of its console handle without POWER, each earlier filter to a copy of the
+/// next filter's handle without WIRE (so no filter can rewire another), and
+/// passes each stage its arguments. Then it OPENs the first stage, which
+/// opens the rest, points its own output at the first stage, runs the
+/// command, and ENDs the stream, which flushes every stage in turn.
+fn pipeline(line: &str) {
+    let mut segs = line.split('|').map(str::trim);
+    let source = segs.next().unwrap_or("");
+    let mut stages: [(u64, &str, &str); FILTERS.len()] = [(0, "", ""); FILTERS.len()];
+    let mut n = 0;
+    let mut segs = segs.peekable();
+    while let Some(seg) = segs.next() {
+        let (name, args) = seg.split_once(' ').map_or((seg, ""), |(a, b)| (a, b.trim()));
+        if name == "console" && segs.peek().is_none() {
+            break; // the console is where a pipeline ends anyway
+        }
+        let Some(&(_, h)) = FILTERS.iter().find(|f| f.0 == name) else {
+            println!("pipeline: '{}' is not a filter (there are upper, rev, grep and wc)", name);
+            return;
+        };
+        if stages[..n].iter().any(|s| s.0 == h) {
+            println!("pipeline: each filter can appear once (there is one '{}' server)", name);
+            return;
+        }
+        stages[n] = (h, name, args);
+        n += 1;
+    }
+    if source.is_empty() || n == 0 {
+        println!("usage: <command> | <filter> [args] [| <filter> ...]");
+        return;
+    }
+
+    // Wire from the last stage back to the first.
+    let mut down = handle_dup(H_CONSOLE, R_CALL | R_GRANT);
+    for i in (0..n).rev() {
+        let (h, name, args) = stages[i];
+        let mut m = Message::new(PIPE_CONNECT);
+        m.handles[0] = down as u32;
+        m.set_bytes(args.as_bytes());
+        let r = call(h, &mut m);
+        handle_close(down); // the filter has its own copy now
+        let r = if is_err(r) { r } else { m.label };
+        if is_err(r) {
+            println!("pipeline: connecting {}: {}", name, err_name(r));
+            return;
+        }
+        down = if i > 0 { handle_dup(h, R_CALL | R_GRANT) } else { 0 };
+        if is_err(down) {
+            println!("pipeline: {}", err_name(down));
+            return;
+        }
+    }
+
+    let first = stages[0];
+    let mut m = Message::new(PIPE_OPEN);
+    let r = call(first.0, &mut m);
+    let r = if is_err(r) { r } else { m.label };
+    if is_err(r) {
+        println!("pipeline: opening {}: {}", first.1, err_name(r));
+        end_stream(first.0);
+        return;
+    }
+    let prev = console::set_output(first.0);
+    run(source);
+    let err = console::output_error();
+    console::set_output(prev);
+    let end = end_stream(first.0);
+    let err = if err != 0 { err } else { end };
+    if err != 0 {
+        println!("pipeline: {} (state of my {} handle now {})", err_name(err), first.1, handle_state(first.0));
+    }
+}
+
+/// END the stream through `h`; returns the first error.
+fn end_stream(h: u64) -> u64 {
+    let mut m = Message::new(PIPE_END);
+    let r = call(h, &mut m);
+    let r = if is_err(r) { r } else { m.label };
+    if is_err(r) { r } else { 0 }
+}
+
 fn help() {
     println!("Commands:");
     println!("  help            this text");
     println!("  echo <text>     print text");
     println!("  clear           clear the screen (also ^L)");
+    println!("  cat             print the lines I type, until ^C (a keyboard source for pipelines)");
+    println!("  <cmd> | <filter> [| <filter>...]  pipe a command's output through filter servers:");
+    println!("                    upper, rev (each line), grep <text>, wc; ends at the console");
     println!("  ps              list tasks");
     println!("  stats           uptime, memory and IPC counters");
     println!("  ping [n]        time n IPC round trips to the ping server");
@@ -157,8 +261,8 @@ fn help() {
     println!("  dup <h> <rights>       copy a client handle with fewer rights");
     println!("  mint <h> <badge> <rights>  make a client handle for the endpoint I own in h");
     println!("  close <h>              free a handle slot");
-    println!("  trace <command>        run a command and show the IPC it caused (console and ping)");
-    println!("  trace on|off [console|ping|<h>]  trace in the background; trace show prints what came in");
+    println!("  trace <command>        run a command and show the IPC it caused (console, ping, filters)");
+    println!("  trace on|off [<server>|<h>]  trace in the background; trace show prints what came in");
     println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
@@ -385,15 +489,11 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     }
 }
 
-const RIGHT_NAMES: [(u64, &str); 7] = [
-    (R_SEND, "send"),
-    (R_CALL, "call"),
-    (R_RECV, "recv"),
-    (R_MINT, "mint"),
-    (R_GRANT, "grant"),
-    (R_TRACE, "trace"),
-    (R_CON_POWER, "POWER"),
-];
+/// Generic rights, then protocol rights by protocol (bit 8 is the console's
+/// POWER and the pipe's WIRE).
+const RIGHT_NAMES: [(u64, &str); 6] =
+    [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
+const PROTOCOL_RIGHTS: [(&str, u64, &str); 2] = [("console", R_CON_POWER, "POWER"), ("pipe", R_PIPE_WIRE, "WIRE")];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.
 fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
@@ -402,7 +502,11 @@ fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
         if n == "none" {
             continue;
         }
-        rights |= RIGHT_NAMES.iter().find(|(_, s)| s.eq_ignore_ascii_case(n))?.0;
+        rights |= RIGHT_NAMES
+            .iter()
+            .find(|(_, s)| s.eq_ignore_ascii_case(n))
+            .map(|r| r.0)
+            .or_else(|| PROTOCOL_RIGHTS.iter().find(|(_, _, s)| s.eq_ignore_ascii_case(n)).map(|r| r.1))?;
     }
     Some(rights)
 }
@@ -422,7 +526,7 @@ fn dup(mut args: core::str::SplitWhitespace) {
         return;
     };
     let Some(rights) = parse_rights(args) else {
-        println!("dup: rights are send, call, grant, trace, POWER or none");
+        println!("dup: rights are send, call, grant, trace, POWER, WIRE or none");
         return;
     };
     show_new("dup", handle_dup(h, rights));
@@ -442,7 +546,7 @@ fn mint(mut args: core::str::SplitWhitespace) {
         u64::from_le_bytes(bytes)
     });
     let Some(rights) = parse_rights(args) else {
-        println!("mint: rights are send, call, grant, trace, POWER or none");
+        println!("mint: rights are send, call, grant, trace, POWER, WIRE or none");
         return;
     };
     show_new("mint", handle_mint(h, rights, badge));
@@ -473,7 +577,8 @@ fn handles() {
         print!("{:>4}  {:<6}  ", h, handle_kind_name(hi.kind));
         show_badge(hi.badge);
         let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
-        print!("  {:<8}  {:<9}  ", core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?"), handle_state(h));
+        let proto = core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?");
+        print!("  {:<8}  {:<9}  ", proto, handle_state(h));
         if hi.kind == HANDLE_REPLY {
             print!("{:<5} ", "-");
         } else {
@@ -481,6 +586,11 @@ fn handles() {
         }
         for (bit, name) in RIGHT_NAMES {
             if hi.rights & bit != 0 {
+                print!(" {}", name);
+            }
+        }
+        for (p, bit, name) in PROTOCOL_RIGHTS {
+            if p == proto && hi.rights & bit != 0 {
                 print!(" {}", name);
             }
         }
@@ -565,9 +675,16 @@ fn crash(what: &str) {
 // ---------------------------------------------------------------------------
 
 /// The handles glaze traces through, and each one's read cursor.
-const TRACED: [(u64, &str); 2] = [(H_CONSOLE, "console"), (H_PING, "ping")];
-static CURSORS: [core::sync::atomic::AtomicU64; 2] =
-    [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
+const NT: usize = 6;
+const TRACED: [(u64, &str); NT] = [
+    (H_CONSOLE, "console"),
+    (H_PING, "ping"),
+    (H_UPPER, "upper"),
+    (H_REV, "rev"),
+    (H_GREP, "grep"),
+    (H_WC, "wc"),
+];
+static CURSORS: [core::sync::atomic::AtomicU64; NT] = [const { core::sync::atomic::AtomicU64::new(0) }; NT];
 
 fn cursor(i: usize) -> &'static core::sync::atomic::AtomicU64 {
     &CURSORS[i]
@@ -575,8 +692,8 @@ fn cursor(i: usize) -> &'static core::sync::atomic::AtomicU64 {
 
 /// Turn tracing on or off for the endpoints picked by `which` (all of them
 /// for ""). Returns which ones were on before.
-fn set_tracing(which: &str, on: bool) -> [bool; 2] {
-    let mut was = [false; 2];
+fn set_tracing(which: &str, on: bool) -> [bool; NT] {
+    let mut was = [false; NT];
     for (i, &(h, name)) in TRACED.iter().enumerate() {
         if which.is_empty() || which == name {
             let r = trace(h, on);
@@ -592,7 +709,7 @@ fn set_tracing(which: &str, on: bool) -> [bool; 2] {
 fn trace_cmd(rest: &str) {
     let (word, arg) = rest.split_once(' ').map_or((rest, ""), |(w, a)| (w, a.trim()));
     match word {
-        "" => println!("usage: trace <command> | trace on|off [console|ping|<slot>] | trace show"),
+        "" => println!("usage: trace <command> | trace on|off [<server>|<slot>] | trace show"),
         "on" | "off" => {
             if let Ok(slot) = arg.parse::<u64>() {
                 // Any handle of mine: the kernel decides (R_TRACE).
@@ -601,7 +718,7 @@ fn trace_cmd(rest: &str) {
                 return;
             }
             if !arg.is_empty() && !TRACED.iter().any(|&(_, n)| n == arg) {
-                println!("trace: I can trace console and ping (or give a handle slot)");
+                println!("trace: I can trace console, ping, upper, rev, grep and wc (or give a handle slot)");
                 return;
             }
             if word == "on" {
@@ -679,7 +796,7 @@ fn name_str(n: &[u8; 16]) -> &str {
 /// printing doesn't trace itself.
 fn show_trace() {
     let was = set_tracing("", false);
-    let mut src: [Source; 2] = core::array::from_fn(|i| {
+    let mut src: [Source; NT] = core::array::from_fn(|i| {
         let mut hi = HandleInfo::default();
         handle_info(TRACED[i].0, &mut hi);
         Source { h: TRACED[i].0, i, proto: handle_protocol(&hi), batch: TraceRead::new(), pos: 0, lost: 0 }
@@ -691,13 +808,16 @@ fn show_trace() {
     let mut t0 = None;
     let mut n = 0;
     loop {
-        let (a, b) = (src[0].peek(), src[1].peek());
-        let i = match (a, b) {
-            (None, None) => break,
-            (Some(_), None) => 0,
-            (None, Some(_)) => 1,
-            (Some(x), Some(y)) => (y.seq < x.seq) as usize,
-        };
+        // The source whose next event is the oldest.
+        let mut next: Option<(usize, u64)> = None;
+        for (i, s) in src.iter_mut().enumerate() {
+            if let Some(ev) = s.peek()
+                && next.is_none_or(|(_, seq)| ev.seq < seq)
+            {
+                next = Some((i, ev.seq));
+            }
+        }
+        let Some((i, _)) = next else { break };
         let ev = src[i].batch.events[src[i].pos];
         src[i].pos += 1;
         let start = *t0.get_or_insert(ev.time_ns);
@@ -709,7 +829,8 @@ fn show_trace() {
         print_event(&ev, src[i].proto, TRACED[i].1, ev.time_ns - start, call.map(|c| (c.2, c.3)));
         n += 1;
     }
-    let lost = src[0].lost + src[1].lost;
+    // Each source counts the same overwritten events; report them once.
+    let lost = src.iter().map(|s| s.lost).max().unwrap_or(0);
     if n == 0 {
         println!("(no IPC traced)");
     }

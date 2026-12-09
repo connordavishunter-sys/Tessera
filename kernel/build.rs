@@ -5,7 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed={dir}/linker.ld");
     let user = format!("{dir}/../user/target/x86_64-unknown-none/release");
     println!("cargo:rustc-env=USER_BIN_DIR={user}");
-    for bin in ["console", "ping", "glaze"] {
+    for bin in ["console", "ping", "glaze", "filter"] {
         println!("cargo:rerun-if-changed={user}/{bin}");
     }
 }

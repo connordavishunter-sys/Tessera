@@ -18,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_GLAZE, TID_PING};
+use crate::task::{self, State, TID_CONSOLE, TID_FILTERS, TID_GLAZE, TID_PING};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,11 +69,17 @@ const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
 pub const EP_CONSOLE: usize = 0;
 pub const EP_PING: usize = 1;
 pub const EP_GLAZE: usize = 2;
+/// The filters' endpoints, in `TID_FILTERS` order.
+pub const EP_FILTERS: usize = 3;
 
-static ENDPOINTS: KCell<[Endpoint; 3]> = KCell::new([
+static ENDPOINTS: KCell<[Endpoint; 7]> = KCell::new([
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
+    ep(TID_FILTERS[0].0, &PROTO_PIPE),
+    ep(TID_FILTERS[1].0, &PROTO_PIPE),
+    ep(TID_FILTERS[2].0, &PROTO_PIPE),
+    ep(TID_FILTERS[3].0, &PROTO_PIPE),
 ]);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
@@ -119,7 +125,27 @@ const MANIFEST: &[Grant] = &[
         badge: BADGE_GLAZE,
     },
     Grant { tid: TID_GLAZE, slot: H_SELF, kind: Kind::Owner, ep: EP_GLAZE, rights: R_RECV | R_MINT, badge: 0 },
+    // The filters: each owns its endpoint, and glaze, which builds the
+    // pipelines, may wire them. They get nothing else: a filter reaches its
+    // downstream only through the handle glaze passes it.
+    filter_owner(0),
+    filter_owner(1),
+    filter_owner(2),
+    filter_owner(3),
+    filter_client(0, H_UPPER),
+    filter_client(1, H_REV),
+    filter_client(2, H_GREP),
+    filter_client(3, H_WC),
 ];
+
+const fn filter_owner(i: usize) -> Grant {
+    Grant { tid: TID_FILTERS[i].0, slot: H_SERVICE, kind: Kind::Owner, ep: EP_FILTERS + i, rights: R_RECV | R_MINT, badge: 0 }
+}
+
+const fn filter_client(i: usize, slot: u64) -> Grant {
+    let rights = R_CALL | R_GRANT | R_TRACE | R_PIPE_WIRE;
+    Grant { tid: TID_GLAZE, slot, kind: Kind::Client, ep: EP_FILTERS + i, rights, badge: BADGE_GLAZE }
+}
 
 /// Reset `tid`'s handle table to what the boot manifest gives it.
 pub fn install_boot_handles(tid: usize) {
