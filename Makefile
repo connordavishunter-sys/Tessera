@@ -14,10 +14,11 @@ QEMU   ?= qemu-system-x86_64
 MEMORY ?= 256M
 KVM    ?= 0
 # Under KVM, the PIC and IOAPIC are emulated in QEMU (kernel-irqchip=split)
-# rather than in the host kernel: with the in-kernel irqchip, QEMU 11 on a
-# 7.x host often stops passing serial output on during OVMF's start-up (the
-# guest keeps running, the output just sits in QEMU), so about half the boots
-# showed nothing. The LAPIC stays in the kernel, so timing is unchanged.
+# rather than in the host kernel. With the in-kernel irqchip, a QEMU built
+# with io_uring support (as distribution packages often are) misses main-loop
+# wake-ups when OVMF uses the AHCI disk: about half the boots showed no
+# serial output (the guest keeps running, the output just sits in QEMU).
+# The LAPIC stays in the kernel, so timing is unchanged.
 ifeq ($(KVM),1)
 QEMU_CPU   ?= host
 QEMU_ACCEL ?= kvm,kernel-irqchip=split

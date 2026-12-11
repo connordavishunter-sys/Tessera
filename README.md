@@ -59,10 +59,12 @@ boots in about half a second instead of about 1.2, and the test suite runs
 about twice as fast. Without it QEMU emulates the CPU (TCG), which works
 everywhere.
 
-Under KVM, the Makefile passes `-accel kvm,kernel-irqchip=split`. With KVM's
-default in-kernel interrupt controllers, QEMU 11.1 on a Linux 7.3 host often
-holds back all serial output from early in OVMF's start-up (8 of 12 boots on
-the test machine). The guest keeps running, but nothing appears. Split mode
+Under KVM, the Makefile passes `-accel kvm,kernel-irqchip=split`. A QEMU
+built with io_uring support, as Arch's package is, has a bug that shows with
+KVM's default in-kernel interrupt controllers. When OVMF uses the AHCI disk,
+QEMU's main loop misses wake-ups and holds back all serial output (8 of 12
+boots on the test machine; QEMU 11.0 and 11.1, host kernels 6.18 to 7.4). The
+guest keeps running, but nothing appears. Split mode
 emulates the PIC and IOAPIC in QEMU instead; the LAPIC, and with it kiln's
 timer and IPC timing, stays in the kernel. There were no stalls in 28 boots.
 
