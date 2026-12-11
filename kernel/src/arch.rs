@@ -524,6 +524,21 @@ fn init_protection() {
     );
 }
 
+/// IA32_PAT: the memory type each PWT/PCD/PAT combination in a page-table
+/// entry selects. kiln uses entry 1 (PWT set, PCD and PAT clear) for
+/// write-combining instead of the power-on write-through, for the
+/// framebuffer: on a real GPU, write-through VRAM is uncached and slow.
+const IA32_PAT: u32 = 0x277;
+const PAT_WC: u64 = 0x01;
+
+fn init_pat() {
+    let pat = (rdmsr(IA32_PAT) & !(0xFF << 8)) | (PAT_WC << 8);
+    // Nothing is mapped with PWT yet, but the SDM asks for a cache flush
+    // whenever the PAT changes.
+    unsafe { asm!("wbinvd", options(nostack)) };
+    wrmsr(IA32_PAT, pat);
+}
+
 /// `syscall` / `sysret`. STAR picks the segments: kernel CS = 0x08 (SS =
 /// 0x10); sysret uses base 0x10, so SS = 0x18|3 and CS = 0x20|3, which is
 /// why the GDT has user data before user code.
@@ -580,6 +595,7 @@ pub fn random() -> u64 {
 
 pub fn init() {
     init_protection();
+    init_pat();
     init_random();
     init_gdt();
     init_idt();

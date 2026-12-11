@@ -124,7 +124,17 @@ def extra_files(esp):
     return check
 
 
-SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files]
+def no_ps2_controller(esp):
+    """A machine without a PS/2 controller (common on new hardware): port
+    0x64 reads 0xFF, and the console must not wait on it forever."""
+    def check(m, t):
+        expect_prompt(m, t)
+        m.type("echo still-alive\r")
+        m.expect(r"\nstill-alive\n", 10)
+    return check, ["-machine", "i8042=off"]
+
+
+SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller]
 
 
 def main():
@@ -153,7 +163,10 @@ def main():
         vars_copy = os.path.join(d, "OVMF_VARS.fd")
         shutil.copy(args.ovmf_vars, vars_copy)
         check = scenario(esp)
-        cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, vars_copy, esp)
+        extra = []
+        if isinstance(check, tuple):  # (check, extra QEMU arguments)
+            check, extra = check
+        cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, vars_copy, esp) + extra
         m = Machine(cmd, os.path.join(d, "serial.log"))
         start = time.monotonic()
         try:

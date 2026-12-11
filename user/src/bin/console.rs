@@ -23,6 +23,10 @@ const IRQ_COM1: u64 = 4;
 const POWER_GRACE_MS: u64 = 500;
 const CW: usize = 8;
 const CH: usize = 16;
+/// Largest text grid: a 3840x2160 screen in 8x16 cells. A bigger screen
+/// uses its top-left corner.
+const MAX_COLS: usize = 480;
+const MAX_ROWS: usize = 135;
 
 const PALETTE: [u32; 16] = [
     0x000000, 0xCD3131, 0x0DBC79, 0xE5E510, 0x2472C8, 0xBC3FBC, 0x11A8CD, 0xC8C8C8,
@@ -42,8 +46,16 @@ enum Esc {
     Csi,
 }
 
+/// What each cell of the screen shows: colour index << 8 | character. The
+/// terminal redraws from this and never reads the framebuffer back: on real
+/// hardware it is video memory across PCIe, and reading it is very slow.
+static mut CELLS: [u16; MAX_COLS * MAX_ROWS] = [0; MAX_COLS * MAX_ROWS];
+
 struct Term {
     base: *mut u32,
+    cells: &'static mut [u16],
+    /// Where the cursor is drawn, if it is.
+    cursor: Option<(usize, usize)>,
     stride: usize,
     bgr: bool,
     cols: usize,
@@ -59,12 +71,15 @@ struct Term {
 
 impl Term {
     fn new(fb: &FbMapping) -> Term {
+        let (cols, rows) = ((fb.width as usize / CW).min(MAX_COLS), (fb.height as usize / CH).min(MAX_ROWS));
         Term {
             base: fb.vaddr as *mut u32,
+            cells: unsafe { &mut (&mut *core::ptr::addr_of_mut!(CELLS))[..cols * rows] },
+            cursor: None,
             stride: fb.stride as usize,
             bgr: fb.format == 1,
-            cols: fb.width as usize / CW,
-            rows: fb.height as usize / CH,
+            cols,
+            rows,
             cx: 0,
             cy: 0,
             fg: DEFAULT_FG,
@@ -95,41 +110,65 @@ impl Term {
     }
 
     fn clear(&mut self) {
+        self.cells.fill(Self::BLANK);
         self.fill_rows(0, self.rows * CH);
         self.cx = 0;
         self.cy = 0;
     }
 
-    fn draw_glyph(&mut self, c: u8) {
+    const BLANK: u16 = (DEFAULT_FG as u16) << 8 | b' ' as u16;
+
+    /// Draw cell (x, y) from `cells`, with the cursor's underline if asked.
+    fn draw_cell(&mut self, x: usize, y: usize, cursor: bool) {
+        let cell = self.cells[y * self.cols + x];
+        let c = cell as u8;
         let glyph = if (FIRST..=LAST).contains(&c) { GLYPHS[(c - FIRST) as usize] } else { [0; 16] };
+        let (fg, bg) = (self.pixel(PALETTE[(cell >> 8) as usize & 15]), self.pixel(BG));
+        let under = self.pixel(PALETTE[DEFAULT_FG]);
+        for (row, bits) in glyph.iter().enumerate() {
+            let p = unsafe { self.base.add((y * CH + row) * self.stride + x * CW) };
+            let line = cursor && row >= CH - 2;
+            for i in 0..CW {
+                let v = if line { under } else if bits & (0x80 >> i) != 0 { fg } else { bg };
+                unsafe { p.add(i).write_volatile(v) };
+            }
+        }
+    }
+
+    fn draw_glyph(&mut self, c: u8) {
         let color = if self.bold && self.fg < 8 { self.fg + 8 } else { self.fg };
-        let (fg, bg) = (self.pixel(PALETTE[color]), self.pixel(BG));
-        for (y, bits) in glyph.iter().enumerate() {
-            let row = unsafe { self.base.add((self.cy * CH + y) * self.stride + self.cx * CW) };
-            for x in 0..CW {
-                let p = if bits & (0x80 >> x) != 0 { fg } else { bg };
-                unsafe { row.add(x).write_volatile(p) };
-            }
+        self.cells[self.cy * self.cols + self.cx] = (color as u16) << 8 | c as u16;
+        self.draw_cell(self.cx, self.cy, false);
+    }
+
+    fn show_cursor(&mut self) {
+        let (x, y) = (self.cx.min(self.cols - 1), self.cy);
+        self.draw_cell(x, y, true);
+        self.cursor = Some((x, y));
+    }
+
+    fn hide_cursor(&mut self) {
+        if let Some((x, y)) = self.cursor.take() {
+            self.draw_cell(x, y, false);
         }
     }
 
-    /// The cursor is an XOR'ed underline, so toggling twice restores the cell.
-    fn toggle_cursor(&mut self) {
-        let mask = self.pixel(PALETTE[DEFAULT_FG]) ^ self.pixel(BG);
-        for y in CH - 2..CH {
-            let row = unsafe { self.base.add((self.cy * CH + y) * self.stride + self.cx * CW) };
-            for x in 0..CW {
-                unsafe { row.add(x).write_volatile(row.add(x).read_volatile() ^ mask) };
-            }
-        }
-    }
-
+    /// Scroll up a line: redraw, from `cells`, only the cells that change.
     fn newline(&mut self) {
         self.cx = 0;
         self.cy += 1;
         if self.cy == self.rows {
-            let line = CH * self.stride;
-            unsafe { core::ptr::copy(self.base.add(line), self.base, (self.rows - 1) * line) };
+            let cols = self.cols;
+            for y in 0..self.rows - 1 {
+                for x in 0..cols {
+                    let below = self.cells[(y + 1) * cols + x];
+                    if self.cells[y * cols + x] != below {
+                        self.cells[y * cols + x] = below;
+                        self.draw_cell(x, y, false);
+                    }
+                }
+            }
+            self.cells[(self.rows - 1) * cols..].fill(Self::BLANK);
             self.fill_rows((self.rows - 1) * CH, self.rows * CH);
             self.cy = self.rows - 1;
         }
@@ -213,11 +252,11 @@ impl Term {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        self.toggle_cursor();
+        self.hide_cursor();
         for &b in bytes {
             self.put(b);
         }
-        self.toggle_cursor();
+        self.show_cursor();
     }
 }
 
@@ -268,8 +307,18 @@ fn ps2_wait_read() -> bool {
     false
 }
 
+/// At most this many bytes are read in one go. Without a PS/2 controller
+/// (many new machines), port 0x64 reads back 0xFF, "output full" forever.
+const PS2_DRAIN_MAX: usize = 64;
+
 fn kbd_init() {
-    while inb(0x64) & 1 != 0 {
+    if inb(0x64) == 0xFF {
+        return; // no controller
+    }
+    for _ in 0..PS2_DRAIN_MAX {
+        if inb(0x64) & 1 == 0 {
+            break;
+        }
         inb(0x60);
     }
     ps2_wait_write();
@@ -404,7 +453,7 @@ fn main() {
     let mut term = if map_framebuffer(&mut fbm) == 0 { Some(Term::new(&fbm)) } else { None };
     if let Some(t) = term.as_mut() {
         t.clear();
-        t.toggle_cursor();
+        t.show_cursor();
     }
     serial_init();
     kbd_init();
@@ -425,7 +474,10 @@ fn main() {
         if m.badge & IRQ_BADGE != 0 {
             match m.badge & !IRQ_BADGE {
                 IRQ_KBD => {
-                    while inb(0x64) & 1 != 0 {
+                    for _ in 0..PS2_DRAIN_MAX {
+                        if inb(0x64) & 1 == 0 {
+                            break;
+                        }
                         if let Some(c) = kbd.scancode(inb(0x60)) {
                             input.push(c);
                         }
@@ -458,9 +510,9 @@ fn main() {
                 CON_CLEAR => {
                     serial_write(b"\x1b[2J\x1b[H");
                     if let Some(t) = term.as_mut() {
-                        t.toggle_cursor();
+                        t.hide_cursor();
                         t.clear();
-                        t.toggle_cursor();
+                        t.show_cursor();
                     }
                     reply(r, &m);
                 }

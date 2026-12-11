@@ -63,20 +63,27 @@ fn framebuffer() -> Framebuffer {
         let format = match info.pixel_format {
             0 => PixelFormat::Rgb,
             1 => PixelFormat::Bgr,
+            3 => fail(format_args!("the GOP has no linear framebuffer (blit only)")),
             f => fail(format_args!("unsupported GOP pixel format {f}")),
         };
+        // The visible part only: some GOP drivers report the whole PCI BAR
+        // (gigabytes on a discrete GPU) as the framebuffer's size.
+        let used = info.pixels_per_scan_line as u64 * info.vertical_resolution as u64 * 4;
+        if used == 0 || info.horizontal_resolution > info.pixels_per_scan_line {
+            fail(format_args!("GOP mode {}x{} with stride {} is not usable",
+                info.horizontal_resolution, info.vertical_resolution, info.pixels_per_scan_line));
+        }
         Framebuffer {
             phys: mode.frame_buffer_base,
-            size: mode.frame_buffer_size as u64,
+            size: used,
             width: info.horizontal_resolution,
             height: info.vertical_resolution,
             stride: info.pixels_per_scan_line,
             format,
         }
     };
-    if fb.phys + fb.size > PHYS_MAP_SIZE {
-        fail(format_args!("framebuffer above 4 GiB is not supported"));
-    }
+    // It may be anywhere, even far above 4 GiB (a discrete GPU's BAR): the
+    // kernel maps it by physical address, not through its direct map.
     fb
 }
 
@@ -125,7 +132,10 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     (bs().set_watchdog_timer)(0, 0, 0, null());
 
     let fb = framebuffer();
-    println!("kiln-boot: framebuffer {}x{} at {:#x}", fb.width, fb.height, fb.phys);
+    println!(
+        "kiln-boot: framebuffer {}x{} at {:#x} (stride {}, {} KiB)",
+        fb.width, fb.height, fb.phys, fb.stride, fb.size / 1024
+    );
 
     let bi_pages = core::mem::size_of::<BootInfo>().div_ceil(PAGE as usize);
     let bi_phys = alloc_pages(bi_pages);

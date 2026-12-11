@@ -21,11 +21,15 @@ pub const USER_BASE: u64 = 0x40_0000;
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
 pub const USER_STACK_TOP: u64 = 0x8000_0000;
 pub const FB_VADDR: u64 = 0x1_0000_0000;
+/// Largest framebuffer a driver may map: 256 MiB (an 8K display needs 128).
+pub const FB_MAX_PAGES: u64 = (256 << 20) / PAGE;
 
 pub const PTE_P: u64 = 1;
 pub const PTE_W: u64 = 2;
 pub const PTE_U: u64 = 4;
-pub const PTE_PWT: u64 = 8;
+const PTE_PWT: u64 = 8;
+/// Write-combining memory: PAT entry 1, which `arch::init_pat` sets to WC.
+pub const PTE_WC: u64 = PTE_PWT;
 const PTE_PS: u64 = 0x80;
 pub const PTE_NX: u64 = 1 << 63;
 /// Software bit: the frame is device memory, never free it.

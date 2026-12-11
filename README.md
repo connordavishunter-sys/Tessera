@@ -89,7 +89,13 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - a boot program corrupted: its SHA-256 check fails and the panic names the
   task;
 - extra files: they are ignored, except an extra `.kx`, which becomes a
-  module.
+  module;
+- a machine without a PS/2 controller (`-machine i8042=off`), like most new
+  laptops: the console still starts and answers.
+
+The main suite's `screen` test takes a screenshot through QEMU's monitor and
+checks every text cell against a model of the console's terminal, after a
+clear and after the screen has scrolled.
 
 Each copy's serial log is in `build/boot-test/<scenario>/`.
 
@@ -207,7 +213,10 @@ kernel needs rebuilding.
 `boot` is a UEFI application. It uses no crates, only about 250 lines of UEFI
 struct definitions. It does the following:
 
-1. Gets the GOP framebuffer.
+1. Gets the GOP framebuffer. It may be anywhere in physical memory: on a
+   laptop with a discrete GPU it is in the GPU's 64-bit BAR, far above 4 GiB.
+   Its size is computed from the mode (stride × height × 4), because some
+   GOP drivers report the whole BAR.
 2. Reads `\kiln\kernel.elf` from the volume it was started from (the ESP).
    It checks the ELF (machine, segment bounds, entry point inside the code)
    and copies the segments into pages it allocates below 4 GiB. A bad or
@@ -500,7 +509,11 @@ than glaze reads it (such as a module for `wasm load`) arrives whole.
   restart too.
 - I/O-port access through the TSS I/O permission bitmap. The kernel switches
   the bitmap on and off per task, so glaze gets #GP if it tries `out`.
-- the framebuffer mapped into its address space
+- the framebuffer mapped into its address space, page by page and
+  write-combining (the kernel sets PAT entry 1 to WC). The console keeps a
+  copy of every character cell and redraws from it, scrolling included: it
+  never reads the framebuffer back, which on a real GPU means slow reads
+  across PCIe.
 
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
@@ -543,7 +556,8 @@ file gives with its relocations applied.
   so there is one server per filter, and a filter serves one stream at a
   time. New programs run as WebAssembly in the one `wasm` server, one module
   at a time, without floats or tables.
-- RAM and the framebuffer must lie below 4 GiB, the size of the direct map.
+- RAM must lie below 4 GiB, the size of the direct map. (The framebuffer
+  may be anywhere.)
 - User programs can't use SSE: the targets are soft-float, so the kernel never
   saves FPU state.
 

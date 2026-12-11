@@ -13,7 +13,7 @@
 
 use crate::arch;
 use crate::cap::{self, Handle, Kind};
-use crate::mm::{self, PAGE, PTE_DEVICE, PTE_PWT, PTE_U, PTE_W};
+use crate::mm::{self, PAGE, PTE_DEVICE, PTE_U, PTE_W, PTE_WC};
 use crate::task::{self, MAX_TASKS, State};
 use crate::trace;
 use crate::trap::TrapFrame;
@@ -573,17 +573,25 @@ fn map_framebuffer(uptr: u64) -> u64 {
     }
     let Some(fb) = k.fb else { return E_INVAL };
     let pml4 = k.tasks[cur].pml4;
-    let pages = fb.size.div_ceil(PAGE);
+    // The framebuffer may start part-way into a page and may be anywhere in
+    // physical memory (a GPU's BAR is often far above 4 GiB): it is mapped
+    // page by page, write-combining, never through the direct map.
+    let offset = fb.phys % PAGE;
+    let base = fb.phys - offset;
+    let pages = (offset + fb.size).div_ceil(PAGE);
+    if pages > mm::FB_MAX_PAGES {
+        return E_INVAL;
+    }
     for i in 0..pages {
         let va = mm::FB_VADDR + i * PAGE;
         if mm::lookup(pml4, va).is_none()
-            && !mm::map(pml4, va, fb.phys + i * PAGE, PTE_U | PTE_W | PTE_PWT | PTE_DEVICE | mm::nx())
+            && !mm::map(pml4, va, base + i * PAGE, PTE_U | PTE_W | PTE_WC | PTE_DEVICE | mm::nx())
         {
             return E_INVAL;
         }
     }
     let m = FbMapping {
-        vaddr: mm::FB_VADDR,
+        vaddr: mm::FB_VADDR + offset,
         width: fb.width as u64,
         height: fb.height as u64,
         stride: fb.stride as u64,

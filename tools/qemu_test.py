@@ -17,6 +17,7 @@ import argparse
 import base64
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -164,10 +165,15 @@ BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm")
 
 
 def test_boot(m, st):
+    # The framebuffer's size comes from the mode (stride x height), not from
+    # what the GOP reports: on a discrete GPU that can be the whole BAR.
+    f = m.expect(r"kiln-boot: framebuffer (\d+)x(\d+) at 0x[0-9a-f]+ \(stride (\d+), (\d+) KiB\)", timeout=st.boot_timeout)
+    w, h, stride, kib = map(int, f.groups())
+    check(stride >= w and kib == stride * h * 4 // 1024, f"framebuffer size {kib} KiB, expected {stride * h * 4 // 1024}")
     # The loader reads each boot program from \\kiln on the ESP...
     sizes = {}
     while len(sizes) < len(BOOT_PROGRAMS):
-        f = m.expect(r"kiln-boot: module (\w+) \((\d+) bytes\)\n", timeout=st.boot_timeout)
+        f = m.expect(r"kiln-boot: module (\w+) \((\d+) bytes\)\n")
         sizes[f[1]] = int(f[2])
     for p in BOOT_PROGRAMS:
         want = os.path.getsize(os.path.join(st.esp, "kiln", p + ".kx"))
@@ -951,12 +957,155 @@ def test_poweroff(m, st):
     check(status == 0, f"QEMU exited with status {status}, expected 0\n" + m.tail())
 
 
+# ---------------------------------------------------------------------------
+# The framebuffer: a model of the console's terminal, and screenshots
+# ---------------------------------------------------------------------------
+
+FONT_RS = os.path.join(os.path.dirname(__file__), "..", "user", "src", "font.rs")
+CW, CH = 8, 16
+SCREEN_BG = (0x10, 0x18, 0x20)
+
+
+def load_font():
+    """The console's glyphs, parsed from user/src/font.rs: {char code: 16 rows}."""
+    rows = re.findall(r"\[((?:0x[0-9a-f]{2}, ){15}0x[0-9a-f]{2})\]", open(FONT_RS).read())
+    return {0x20 + i: [int(b, 16) for b in r.split(", ")] for i, r in enumerate(rows)}
+
+
+def model_terminal(stream, cols, rows):
+    """What the console's terminal shows after `stream`: (cells, cursor).
+    Mirrors Term::put in user/src/bin/console.rs, minus colours."""
+    cells = [[" "] * cols for _ in range(rows)]
+    cx = cy = 0
+    esc = None
+
+    def newline():
+        nonlocal cx, cy
+        cx, cy = 0, cy + 1
+        if cy == rows:
+            cells.pop(0)
+            cells.append([" "] * cols)
+            cy = rows - 1
+
+    def put(c):
+        nonlocal cx, cy, esc
+        if esc == "esc":
+            esc = "csi" if c == "[" else None
+            return
+        if esc == "csi":
+            if c.isdigit() or c == ";":
+                return
+            if c == "J":
+                for row in cells:
+                    row[:] = [" "] * cols
+                cx = cy = 0
+            elif c == "H":
+                cx = cy = 0
+            esc = None
+            return
+        if c == "\x1b":
+            esc = "esc"
+        elif c == "\n":
+            newline()
+        elif c == "\r":
+            cx = 0
+        elif c == "\x08":
+            cx = max(cx - 1, 0)
+        elif c == "\t":
+            for _ in range(4 - cx % 4):
+                put(" ")
+        else:
+            cells[cy][cx] = c
+            cx += 1
+            if cx == cols:
+                newline()
+
+    for c in stream:
+        put(c)
+    return cells, (min(cx, cols - 1), cy)
+
+
+def hmp(path, cmd):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    s.settimeout(5)
+    out = b""
+    try:
+        while not out.endswith(b"(qemu) "):
+            out += s.recv(65536)
+        s.sendall(cmd.encode() + b"\n")
+        out = b""
+        while not out.endswith(b"(qemu) "):
+            out += s.recv(65536)
+    finally:
+        s.close()
+    return out.decode(errors="replace")
+
+
+def screendump(st, path):
+    """The screen as (width, height, rgb bytes), from QEMU's monitor."""
+    if os.path.exists(path):
+        os.remove(path)
+    hmp(st.monitor, f"screendump {os.path.abspath(path)}")
+    data = open(path, "rb").read()
+    m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    check(m, f"{path} is not a binary PPM")
+    w, h = int(m[1]), int(m[2])
+    return w, h, data[m.end():]
+
+
+def check_screen(m, st, what):
+    """Compare every pixel of the text area with the model of the terminal:
+    ink (anything but the background) where a glyph or the cursor has a set
+    bit, background elsewhere."""
+    time.sleep(0.5)  # the console writes to serial before it draws
+    w, h, rgb = screendump(st, "build/test-screen.ppm")
+    cols, rows = w // CW, h // CH
+    stream = m.raw[m.raw.rindex("\x1b[2J\x1b[H"):]
+    cells, (curx, cury) = model_terminal(stream, cols, rows)
+    font = load_font()
+    bg = bytes(SCREEN_BG)
+    bad = []
+    for y in range(rows):
+        for x in range(cols):
+            glyph = font.get(ord(cells[y][x]), [0] * 16)
+            for r in range(CH):
+                bits = 0xFF if (x, y) == (curx, cury) and r >= CH - 2 else glyph[r]
+                off = ((y * CH + r) * w + x * CW) * 3
+                for i in range(CW):
+                    ink = rgb[off + 3 * i : off + 3 * i + 3] != bg
+                    if ink != bool(bits & (0x80 >> i)):
+                        bad.append((x, y, cells[y][x]))
+                        break
+                else:
+                    continue
+                break
+    check(not bad, f"{what}: {len(bad)} cells differ from the model, e.g. "
+          + ", ".join(f"({x},{y}) {c!r}" for x, y, c in bad[:8]))
+    return cells
+
+
+def test_screen(m, st):
+    """The framebuffer shows what the terminal model says, after a clear,
+    after scrolling (only changed cells are redrawn), and with the cursor."""
+    m.run("clear")
+    cells = check_screen(m, st, "after clear")
+    check("".join(cells[0]).startswith("kiln> "), "the prompt is not on the first row after clear")
+    for i in range(60):  # 3 lines each: more than a 50-row screen
+        m.run(f"echo screen-line-{i:02} the quick brown fox jumps over the lazy dog")
+    cells = check_screen(m, st, "after scrolling")
+    text = ["".join(r).rstrip() for r in cells]
+    check(any("screen-line-59" in t for t in text), "the last line is not on screen")
+    check(not any("screen-line-00 " in t for t in text), "the screen did not scroll")
+
+
 TESTS = [
     test_boot,
     test_echo,
     test_unknown_command,
     test_ctrl_c_cancels_line,
     test_help,
+    test_screen,
     test_ps,
     test_load_bases,
     test_handles,
@@ -993,14 +1142,16 @@ class State:
         self.info = []
 
 
-def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp):
+def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None):
+    """`monitor`: a Unix socket path for the HMP monitor (screendump), or None."""
+    mon = f"unix:{monitor},server,nowait" if monitor else "none"
     return [
         qemu,
         "-machine", "q35", "-accel", accel, "-cpu", cpu, "-m", memory, "-net", "none",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
         "-drive", f"format=raw,file=fat:rw:{esp}",
-        "-display", "none", "-monitor", "none", "-serial", "stdio",
+        "-display", "none", "-monitor", mon, "-serial", "stdio",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-no-reboot",  # a triple fault ends the run instead of rebooting forever
     ]
@@ -1027,8 +1178,12 @@ def main():
             sys.exit(f"no test matches {args.k!r}")
         tests = TESTS[: last + 1]  # tests depend on the ones before them
 
-    cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp)
+    monitor = os.path.abspath("build/test-monitor.sock")
+    if os.path.exists(monitor):
+        os.remove(monitor)
+    cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp, monitor)
     st = State(args.boot_timeout, args.esp)
+    st.monitor = monitor
     m = Machine(cmd, args.log)
     passed = 0
     t0 = time.monotonic()
