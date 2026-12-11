@@ -993,10 +993,10 @@ class State:
         self.info = []
 
 
-def qemu_command(qemu, cpu, memory, ovmf_code, ovmf_vars, esp):
+def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp):
     return [
         qemu,
-        "-machine", "q35", "-cpu", cpu, "-m", memory, "-net", "none",
+        "-machine", "q35", "-accel", accel, "-cpu", cpu, "-m", memory, "-net", "none",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
         "-drive", f"format=raw,file=fat:rw:{esp}",
@@ -1012,6 +1012,7 @@ def main():
     ap.add_argument("--ovmf-code", required=True)
     ap.add_argument("--ovmf-vars", required=True, help="writable copy of the OVMF variable store")
     ap.add_argument("--esp", default="build/esp")
+    ap.add_argument("--accel", default="tcg", help="e.g. kvm,kernel-irqchip=split")
     ap.add_argument("--cpu", default="qemu64,+smep,+smap")
     ap.add_argument("--memory", default="256M")
     ap.add_argument("--log", default="build/test-serial.log")
@@ -1026,7 +1027,7 @@ def main():
             sys.exit(f"no test matches {args.k!r}")
         tests = TESTS[: last + 1]  # tests depend on the ones before them
 
-    cmd = qemu_command(args.qemu, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp)
+    cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp)
     st = State(args.boot_timeout, args.esp)
     m = Machine(cmd, args.log)
     passed = 0

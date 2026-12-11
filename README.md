@@ -53,6 +53,19 @@ make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
 and the terminal shows the serial port, which also carries the kernel log.
 You can type into either one.
 
+Add `KVM=1` to any of these, or to `make test`, to use hardware
+virtualization (`/dev/kvm`) with the host's CPU model: `make run KVM=1`. It
+boots in about half a second instead of about 1.2, and the test suite runs
+about twice as fast. Without it QEMU emulates the CPU (TCG), which works
+everywhere.
+
+Under KVM, the Makefile passes `-accel kvm,kernel-irqchip=split`. With KVM's
+default in-kernel interrupt controllers, QEMU 11.1 on a Linux 7.3 host often
+holds back all serial output from early in OVMF's start-up (8 of 12 boots on
+the test machine). The guest keeps running, but nothing appears. Split mode
+emulates the PIC and IOAPIC in QEMU instead; the LAPIC, and with it kiln's
+timer and IPC timing, stays in the kernel. There were no stalls in 28 boots.
+
 The Makefile looks for OVMF in the usual distro paths. To point it somewhere
 else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
 
@@ -61,6 +74,7 @@ else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
 ```bash
 make test                       # boot headless, drive glaze over serial, check the output
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
+make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
 make kx-test                    # only the host tests of the KX format (see below)
 ```

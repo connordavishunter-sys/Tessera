@@ -6,11 +6,26 @@
 #   make test       boot headless and drive glaze through tools/qemu_test.py
 #   make boot-test  boot from broken ESPs (missing/corrupt files): tools/boot_test.py
 #   make kx-test    host tests of the KX format, validator and converter
+#
+# Add KVM=1 to run, run-serial, test or boot-test to use hardware
+# virtualization (needs /dev/kvm) with the host's CPU model.
 
 QEMU   ?= qemu-system-x86_64
 MEMORY ?= 256M
+KVM    ?= 0
+# Under KVM, the PIC and IOAPIC are emulated in QEMU (kernel-irqchip=split)
+# rather than in the host kernel: with the in-kernel irqchip, QEMU 11 on a
+# 7.x host often stops passing serial output on during OVMF's start-up (the
+# guest keeps running, the output just sits in QEMU), so about half the boots
+# showed nothing. The LAPIC stays in the kernel, so timing is unchanged.
+ifeq ($(KVM),1)
+QEMU_CPU   ?= host
+QEMU_ACCEL ?= kvm,kernel-irqchip=split
+else
 # QEMU's default qemu64 CPU has NX but not SMEP or SMAP; ask for them.
-QEMU_CPU ?= qemu64,+smep,+smap
+QEMU_CPU   ?= qemu64,+smep,+smap
+QEMU_ACCEL ?= tcg
+endif
 
 # OVMF (UEFI firmware for QEMU), CODE:VARS pairs for common distributions.
 OVMF_PAIRS := \
@@ -32,7 +47,7 @@ BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp
 EFI        := $(ESP)/EFI/BOOT/BOOTX64.EFI
 
-QEMU_ARGS = -machine q35 -cpu $(QEMU_CPU) -m $(MEMORY) -net none \
+QEMU_ARGS = -machine q35 -accel $(QEMU_ACCEL) -cpu $(QEMU_CPU) -m $(MEMORY) -net none \
   -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:$(ESP)
@@ -87,14 +102,14 @@ kx-test: user
 
 # Boots from altered copies of the ESP (missing or corrupt files).
 boot-test: all | check-ovmf
-	python3 tools/boot_test.py --qemu $(QEMU) --cpu $(QEMU_CPU) --memory $(MEMORY) \
+	python3 tools/boot_test.py --qemu $(QEMU) --accel $(QEMU_ACCEL) --cpu $(QEMU_CPU) --memory $(MEMORY) \
 	  --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) --esp $(ESP)
 
 test: all kx-test boot-test | check-ovmf
 	python3 tools/wat2wasm.py --check
 	mkdir -p build
 	cp $(OVMF_VARS) build/test-OVMF_VARS.fd
-	python3 tools/qemu_test.py --qemu $(QEMU) --cpu $(QEMU_CPU) --memory $(MEMORY) \
+	python3 tools/qemu_test.py --qemu $(QEMU) --accel $(QEMU_ACCEL) --cpu $(QEMU_CPU) --memory $(MEMORY) \
 	  --ovmf-code $(OVMF_CODE) --ovmf-vars build/test-OVMF_VARS.fd --esp $(ESP) $(TEST_ARGS)
 
 clean:

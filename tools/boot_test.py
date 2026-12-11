@@ -133,6 +133,7 @@ def main():
     ap.add_argument("--ovmf-code", required=True)
     ap.add_argument("--ovmf-vars", required=True, help="pristine OVMF variable store (copied per boot)")
     ap.add_argument("--esp", default="build/esp")
+    ap.add_argument("--accel", default="tcg", help="e.g. kvm,kernel-irqchip=split")
     ap.add_argument("--cpu", default="qemu64,+smep,+smap")
     ap.add_argument("--memory", default="256M")
     ap.add_argument("--work", default="build/boot-test")
@@ -152,7 +153,7 @@ def main():
         vars_copy = os.path.join(d, "OVMF_VARS.fd")
         shutil.copy(args.ovmf_vars, vars_copy)
         check = scenario(esp)
-        cmd = qemu_command(args.qemu, args.cpu, args.memory, args.ovmf_code, vars_copy, esp)
+        cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, vars_copy, esp)
         m = Machine(cmd, os.path.join(d, "serial.log"))
         start = time.monotonic()
         try:
