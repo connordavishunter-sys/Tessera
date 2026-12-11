@@ -15,6 +15,7 @@ Exit status: 0 if every test passed, 1 otherwise.
 
 import argparse
 import base64
+import os
 import re
 import subprocess
 import sys
@@ -159,8 +160,22 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
+BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm")
+
+
 def test_boot(m, st):
-    m.expect(r"kiln: microkernel booting", timeout=st.boot_timeout)
+    # The loader reads each boot program from \\kiln on the ESP...
+    sizes = {}
+    while len(sizes) < len(BOOT_PROGRAMS):
+        f = m.expect(r"kiln-boot: module (\w+) \((\d+) bytes\)\n", timeout=st.boot_timeout)
+        sizes[f[1]] = int(f[2])
+    for p in BOOT_PROGRAMS:
+        want = os.path.getsize(os.path.join(st.esp, "kiln", p + ".kx"))
+        check(sizes.get(p) == want, f"loader read {p}.kx as {sizes.get(p)} bytes, the file has {want}")
+    m.expect(r"kiln-boot: exiting boot services")
+    # ...and the kernel sees them as modules.
+    m.expect(r"kiln: microkernel booting")
+    m.expect(rf"kiln: kernel image at 0xffffffff80000000 \(phys 0x[0-9a-f]+, \d+ KiB\), {len(BOOT_PROGRAMS)} boot modules")
     m.expect(r"kiln: NX on, SMEP on, SMAP on, kernel write protection on")
     m.expect(r"kiln: task load addresses are random, from (RDRAND|the TSC)")
     m.expect(r"kiln: GDT/TSS/IDT loaded, syscall/sysret on")
@@ -972,9 +987,23 @@ TESTS = [
 
 
 class State:
-    def __init__(self, boot_timeout):
+    def __init__(self, boot_timeout, esp):
         self.boot_timeout = boot_timeout
+        self.esp = esp
         self.info = []
+
+
+def qemu_command(qemu, cpu, memory, ovmf_code, ovmf_vars, esp):
+    return [
+        qemu,
+        "-machine", "q35", "-cpu", cpu, "-m", memory, "-net", "none",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
+        "-drive", f"format=raw,file=fat:rw:{esp}",
+        "-display", "none", "-monitor", "none", "-serial", "stdio",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-no-reboot",  # a triple fault ends the run instead of rebooting forever
+    ]
 
 
 def main():
@@ -997,17 +1026,8 @@ def main():
             sys.exit(f"no test matches {args.k!r}")
         tests = TESTS[: last + 1]  # tests depend on the ones before them
 
-    cmd = [
-        args.qemu,
-        "-machine", "q35", "-cpu", args.cpu, "-m", args.memory, "-net", "none",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf_code}",
-        "-drive", f"if=pflash,format=raw,file={args.ovmf_vars}",
-        "-drive", f"format=raw,file=fat:rw:{args.esp}",
-        "-display", "none", "-monitor", "none", "-serial", "stdio",
-        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        "-no-reboot",  # a triple fault ends the run instead of rebooting forever
-    ]
-    st = State(args.boot_timeout)
+    cmd = qemu_command(args.qemu, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp)
+    st = State(args.boot_timeout, args.esp)
     m = Machine(cmd, args.log)
     passed = 0
     t0 = time.monotonic()

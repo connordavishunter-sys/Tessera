@@ -44,7 +44,7 @@ You need:
   - Arch: `sudo pacman -S qemu-full edk2-ovmf`
 
 ```bash
-make            # builds build/esp/EFI/BOOT/BOOTX64.EFI
+make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer + PS/2 keyboard), serial log in this terminal
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
 ```
@@ -61,11 +61,25 @@ else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
 ```bash
 make test                       # boot headless, drive glaze over serial, check the output
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
+make boot-test                  # only the broken-ESP boot scenarios (see below)
 make kx-test                    # only the host tests of the KX format (see below)
 ```
 
+`make test` runs the KX host tests, then `tools/boot_test.py`, then the
+main suite. `boot_test.py` boots copies of the ESP that have been changed:
+- the kernel missing, cut short, or replaced by a non-ELF file: the loader
+  names the problem and halts;
+- a boot program missing: the kernel's panic names the file;
+- a boot program corrupted: its SHA-256 check fails and the panic names the
+  task;
+- extra files: they are ignored, except an extra `.kx`, which becomes a
+  module.
+
+Each copy's serial log is in `build/boot-test/<scenario>/`.
+
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
-order: boot, shell basics, `ps`, load addresses (every task at its own
+order: boot (each boot program read from the ESP, at its file size, and
+seen by the kernel as a module), shell basics, `ps`, load addresses (every task at its own
 random page-aligned base, matching the kernel's log, and glaze finding
 itself where `ps` says), glaze's boot handles, `stats`, a 5000-call IPC benchmark, register
 preservation across 20000 system calls, IPC timeouts (to within 5 ms), protocol enforcement
@@ -128,7 +142,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 ```
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
-boot/    BOOTX64.EFI: hand-written UEFI bindings, ELF loader, page tables
+boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
+         kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
   src/arch.rs     GDT, TSS + I/O bitmap, IDT, 8259 PIC, LAPIC timer + TSC clock
   src/trap.s      interrupt stubs, trap_return, switch_context
@@ -147,30 +162,51 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
 user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
+tools/boot_test.py boots altered ESPs (missing or corrupt files)
 tools/kx/          host tools for KX: elf2kx (ELF to KX), kxinfo, and the format's tests
 user/pie.ld        linker script: static position-independent programs, a page per segment
 ```
 
-The build runs in three stages: user programs (static position-independent
-executables, which `elf2kx` converts to KX images in `build/kx`), then the
-kernel (which embeds those images with `include_bytes!`), then the loader
-(which embeds the kernel ELF). The result is a single `BOOTX64.EFI`.
+The build has three independent parts:
+- the user programs, which are static position-independent executables that
+  `elf2kx` converts to KX images in `build/kx`;
+- the kernel;
+- the loader.
+
+They are then copied onto the ESP:
+
+```
+build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
+build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
+build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm
+```
+
+To change a program, replace its `.kx` file; neither the loader nor the
+kernel needs rebuilding.
 
 ## Design
 
 ### Boot (UEFI)
 
-`boot` is a UEFI application. It uses no crates, only about 150 lines of UEFI
+`boot` is a UEFI application. It uses no crates, only about 250 lines of UEFI
 struct definitions. It does the following:
 
 1. Gets the GOP framebuffer.
-2. Loads the higher-half kernel ELF into pages it allocates below 4 GiB.
-3. Builds page tables:
+2. Reads `\kiln\kernel.elf` from the volume it was started from (the ESP).
+   It checks the ELF (machine, segment bounds, entry point inside the code)
+   and copies the segments into pages it allocates below 4 GiB. A bad or
+   missing kernel gives a message and a halt, not a crash.
+3. Reads every `\kiln\*.kx` into pages below 4 GiB. The kernel gets these as
+   *modules* in `BootInfo`, each named by its file stem. The kernel looks the
+   boot programs up by name, validates each one on every load as before, and
+   never reuses those pages, so a restart reloads from the same copy.
+4. Builds page tables:
    - an identity map of 0–4 GiB, needed only for the moment CR3 switches
    - the same 4 GiB at `0xFFFF_8000_0000_0000` (the kernel's direct map)
    - the kernel image at `0xFFFF_FFFF_8000_0000`
-4. Copies the UEFI memory map into a `BootInfo`.
-5. Calls `ExitBootServices` and jumps to the kernel with `rdi = &BootInfo`.
+5. Copies the UEFI memory map into a `BootInfo`. `BootInfo` carries a
+   version number, and the kernel refuses a loader from a different build.
+6. Calls `ExitBootServices` and jumps to the kernel with `rdi = &BootInfo`.
 
 ### Kernel
 

@@ -59,15 +59,51 @@ pub enum MemKind {
 
 pub const MAX_MEM_REGIONS: usize = 256;
 
+pub const MAX_MODULES: usize = 16;
+pub const MODULE_NAME_LEN: usize = 32;
+
+/// A file the loader read from the ESP for the kernel (a boot program's KX
+/// image). Its pages are `MemKind::Loader`, below 4 GiB, so the kernel reads
+/// them through the direct map and never reuses them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Module {
+    /// File stem (`glaze` for `glaze.kx`), NUL-padded.
+    pub name: [u8; MODULE_NAME_LEN],
+    pub phys: u64,
+    pub size: u64,
+}
+
+impl Module {
+    pub const EMPTY: Module = Module { name: [0; MODULE_NAME_LEN], phys: 0, size: 0 };
+
+    pub fn name(&self) -> &[u8] {
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(MODULE_NAME_LEN);
+        &self.name[..n]
+    }
+}
+
 #[repr(C)]
 pub struct BootInfo {
     pub magic: u64,
+    /// [`BOOTINFO_VERSION`]: the loader and kernel are separate files now,
+    /// so the kernel checks that they agree on this layout.
+    pub version: u32,
+    pub _pad: u32,
     pub fb: Framebuffer,
+    /// Where the loader put the kernel image: physical base, the virtual
+    /// address it is mapped at, and its size in pages.
+    pub kernel_phys: u64,
+    pub kernel_virt: u64,
+    pub kernel_pages: u64,
+    pub module_count: u64,
+    pub modules: [Module; MAX_MODULES],
     pub mem_count: u64,
     pub mem: [MemRegion; MAX_MEM_REGIONS],
 }
 
 pub const BOOTINFO_MAGIC: u64 = 0x4B49_4C4E_424F_4F54; // "KILNBOOT"
+pub const BOOTINFO_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // System calls (`syscall`; rax = number, rdi/rsi/rdx = args, result in rax;

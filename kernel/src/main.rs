@@ -25,7 +25,7 @@ mod task;
 mod trace;
 mod trap;
 
-use abi::{BOOTINFO_MAGIC, BootInfo};
+use abi::{BOOTINFO_MAGIC, BOOTINFO_VERSION, BootInfo};
 use core::cell::UnsafeCell;
 
 /// Global kernel state cell. Sound only under the model described above
@@ -51,9 +51,19 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
     if bi.magic != BOOTINFO_MAGIC {
         panic!("bad boot info magic {:#x}", bi.magic);
     }
+    if bi.version != BOOTINFO_VERSION {
+        panic!(
+            "boot info version {} from the loader, but this kernel needs {}: BOOTX64.EFI and kernel.elf are from different builds",
+            bi.version, BOOTINFO_VERSION
+        );
+    }
+    kprintln!(
+        "kiln: kernel image at {:#x} (phys {:#x}, {} KiB), {} boot modules",
+        bi.kernel_virt, bi.kernel_phys, bi.kernel_pages * 4, bi.module_count
+    );
     arch::init();
     mm::init(bi);
-    task::init(bi.fb);
+    task::init(bi);
     task::start()
 }
 

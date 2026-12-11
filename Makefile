@@ -4,6 +4,7 @@
 #   make run        QEMU window (framebuffer) + serial console in this terminal
 #   make run-serial headless: serial console only (quit with Ctrl-A then X)
 #   make test       boot headless and drive glaze through tools/qemu_test.py
+#   make boot-test  boot from broken ESPs (missing/corrupt files): tools/boot_test.py
 #   make kx-test    host tests of the KX format, validator and converter
 
 QEMU   ?= qemu-system-x86_64
@@ -36,12 +37,12 @@ QEMU_ARGS = -machine q35 -cpu $(QEMU_CPU) -m $(MEMORY) -net none \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:$(ESP)
 
-.PHONY: all user kernel boot run run-serial test check-ovmf clean kx-tools kx-test
+.PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test
 
 all: $(EFI)
 
 # The user programs are static position-independent executables, which
-# elf2kx (tools/kx) converts to the KX images the kernel embeds.
+# elf2kx (tools/kx) converts to the KX images the loader hands the kernel.
 kx-tools:
 	cd tools/kx && cargo build --release
 
@@ -50,15 +51,20 @@ user: kx-tools
 	mkdir -p build/kx
 	for p in $(PROGRAMS); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
 
-kernel: user
+kernel:
 	cd kernel && cargo build --release
 
-boot: kernel
+boot:
 	cd boot && cargo build --release
 
-$(EFI): boot
-	mkdir -p $(dir $(EFI))
+# The ESP: the loader, plus the kernel and the boot programs as files it
+# reads at boot.
+$(EFI): user kernel boot
+	mkdir -p $(dir $(EFI)) $(ESP)/kiln
 	cp $(BOOT_EFI) $(EFI)
+	cp $(KERNEL_ELF) $(ESP)/kiln/kernel.elf
+	rm -f $(ESP)/kiln/*.kx
+	for p in $(PROGRAMS); do cp build/kx/$$p.kx $(ESP)/kiln/ || exit 1; done
 
 build/OVMF_VARS.fd: | check-ovmf
 	mkdir -p build
@@ -79,7 +85,12 @@ kx-test: user
 # A fresh copy of the UEFI variable store each run, so tests start the same way.
 # TEST_ARGS goes to the runner, e.g. make test TEST_ARGS="-k crash".
 
-test: all kx-test | check-ovmf
+# Boots from altered copies of the ESP (missing or corrupt files).
+boot-test: all | check-ovmf
+	python3 tools/boot_test.py --qemu $(QEMU) --cpu $(QEMU_CPU) --memory $(MEMORY) \
+	  --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) --esp $(ESP)
+
+test: all kx-test boot-test | check-ovmf
 	python3 tools/wat2wasm.py --check
 	mkdir -p build
 	cp $(OVMF_VARS) build/test-OVMF_VARS.fd

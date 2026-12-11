@@ -1,6 +1,5 @@
 fn main() {
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let kernel = format!("{dir}/../kernel/target/x86_64-unknown-none/release/kiln");
-    println!("cargo:rustc-env=KERNEL_ELF={kernel}");
-    println!("cargo:rerun-if-changed={kernel}");
+    // The loader embeds nothing: the kernel and the boot programs are files
+    // on the ESP (\kiln\kernel.elf, \kiln\*.kx).
+    println!("cargo:rerun-if-changed=build.rs");
 }

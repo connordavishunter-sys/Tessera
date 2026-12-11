@@ -7,7 +7,7 @@ use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
 use crate::trace;
 use abi::kx;
-use abi::{Framebuffer, Message, TraceEvent, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
+use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, TraceEvent, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
 
 pub const MAX_TASKS: usize = 16;
 
@@ -22,13 +22,6 @@ pub const TID_WASM: usize = 8;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
-
-// The boot programs, as KX images.
-static CONSOLE_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/console.kx"));
-static PING_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/ping.kx"));
-static GLAZE_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/glaze.kx"));
-static FILTER_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/filter.kx"));
-static WASM_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/wasm.kx"));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -406,17 +399,30 @@ fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bo
     kprintln!("kiln: started task {} '{}' ({} pages) at {:#x}", tid, name, t.user_pages, t.base);
 }
 
-pub fn init(fb: Framebuffer) {
-    init_guard_pages();
-    k().fb = Some(fb);
-    spawn_idle();
-    spawn(TID_CONSOLE, "console", CONSOLE_KX, true, true);
-    spawn(TID_PING, "ping", PING_KX, false, true);
-    spawn(TID_GLAZE, "glaze", GLAZE_KX, false, true);
-    for (tid, name) in TID_FILTERS {
-        spawn(tid, name, FILTER_KX, false, true);
+/// A boot program's KX image: the module the loader read from
+/// `\kiln\<name>.kx`, seen through the direct map. The loader's pages are
+/// never reused, so the slice lives as long as the kernel (restarts reload
+/// from it).
+fn module(bi: &BootInfo, name: &str) -> &'static [u8] {
+    let n = (bi.module_count as usize).min(MAX_MODULES);
+    match bi.modules[..n].iter().find(|m| m.name() == name.as_bytes()) {
+        Some(m) => unsafe { core::slice::from_raw_parts(mm::p2v::<u8>(m.phys), m.size as usize) },
+        None => panic!("boot program '{}' is missing: no \\kiln\\{}.kx on the boot volume", name, name),
     }
-    spawn(TID_WASM, "wasm", WASM_KX, false, true);
+}
+
+pub fn init(bi: &BootInfo) {
+    init_guard_pages();
+    k().fb = Some(bi.fb);
+    spawn_idle();
+    spawn(TID_CONSOLE, "console", module(bi, "console"), true, true);
+    spawn(TID_PING, "ping", module(bi, "ping"), false, true);
+    spawn(TID_GLAZE, "glaze", module(bi, "glaze"), false, true);
+    let filter = module(bi, "filter");
+    for (tid, name) in TID_FILTERS {
+        spawn(tid, name, filter, false, true);
+    }
+    spawn(TID_WASM, "wasm", module(bi, "wasm"), false, true);
 }
 
 /// Enter the first task (idle); interrupts take it from there.
