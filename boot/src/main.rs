@@ -44,6 +44,31 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     halt()
 }
 
+const RED: u32 = 0xE04040;
+const YELLOW: u32 = 0xE0D040;
+const BLUE: u32 = 0x4080F0;
+
+/// Boot progress after the console is gone (from ExitBootServices on): a
+/// 24x24 square in slot `n` of the screen's top row. 0-3: red, an attempt
+/// at ExitBootServices failed; 4: yellow, boot services exited; 5: blue,
+/// about to jump to the kernel; 6: green, the kernel is running (drawn by
+/// the kernel, which then clears the screen for its log).
+fn progress(fb: &Framebuffer, n: u32, rgb: u32) {
+    let px = match fb.format {
+        PixelFormat::Bgr => rgb,
+        PixelFormat::Rgb => (rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16 & 0xFF),
+    };
+    let x0 = (8 + n * 32) as u64;
+    if x0 + 24 > fb.width as u64 || fb.height < 32 {
+        return;
+    }
+    for y in 8..32u64 {
+        for x in x0..x0 + 24 {
+            unsafe { ((fb.phys + (y * fb.stride as u64 + x) * 4) as *mut u32).write_volatile(px) };
+        }
+    }
+}
+
 /// Stop with a message: the user sees it on screen and on serial.
 fn fail(what: core::fmt::Arguments) -> ! {
     println!("kiln-boot: error: {}", what);
@@ -136,6 +161,15 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         "kiln-boot: framebuffer {}x{} at {:#x} (stride {}, {} KiB)",
         fb.width, fb.height, fb.phys, fb.stride, fb.size / 1024
     );
+    let (image_base, image_size) = unsafe {
+        let mut li: *mut core::ffi::c_void = null_mut();
+        if (bs().handle_protocol)(image, &LOADED_IMAGE_GUID, &mut li) != SUCCESS {
+            fail(format_args!("no LoadedImage protocol on this program"));
+        }
+        let li = &*(li as *const LoadedImage);
+        (li.image_base as u64, li.image_size)
+    };
+    println!("kiln-boot: loader at {:#x} ({} KiB)", image_base, image_size / 1024);
 
     let bi_pages = core::mem::size_of::<BootInfo>().div_ceil(PAGE as usize);
     let bi_phys = alloc_pages(bi_pages);
@@ -165,6 +199,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     // --- Page tables and stack ------------------------------------------------
     let nx = if paging::cpu_has_nx() { paging::NX } else { 0 };
     let pml4 = paging::build(&k, &bi.fb, nx);
+    paging::identity_map(pml4, image_base, image_size);
     let stack = alloc_pages(STACK_PAGES);
 
     // --- Memory map + ExitBootServices ---------------------------------------
@@ -200,11 +235,15 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         if (bs().exit_boot_services)(image, key) == SUCCESS {
             break;
         }
+        // Can't print any more (the console may be gone): a red square per
+        // failed attempt says what happened.
+        progress(&fb, tries, RED);
         tries += 1;
         if tries > 3 {
             halt();
         }
     }
+    progress(&fb, 4, YELLOW);
     unsafe { ST = null_mut() };
 
     // NX bits in the new tables are reserved (and fault) until EFER.NXE is
@@ -219,6 +258,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     }
 
     // --- Jump ----------------------------------------------------------------
+    progress(&fb, 5, BLUE);
     let stack_top = PHYS_OFFSET + stack + (STACK_PAGES as u64) * PAGE - 8;
     let bi_virt = PHYS_OFFSET + bi_phys;
     unsafe {

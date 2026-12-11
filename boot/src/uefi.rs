@@ -152,6 +152,13 @@ pub struct LoadedImage {
     pub system_table: *mut SystemTable,
     /// The device (here: the ESP's partition) this image was loaded from.
     pub device_handle: Handle,
+    pub file_path: *const c_void,
+    pub reserved: *const c_void,
+    pub load_options_size: u32,
+    pub load_options: *const c_void,
+    /// Where the firmware put this program, and its size in bytes.
+    pub image_base: *const c_void,
+    pub image_size: u64,
     // ... more fields we don't use.
 }
 

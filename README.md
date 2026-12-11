@@ -105,6 +105,10 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - a machine without a serial port (`-serial none`), like most laptops: the
   test waits for the prompt on screen, types on the PS/2 keyboard through
   QEMU's monitor (`sendkey`) and reads the answer off the screen;
+- 4 GiB of RAM, which makes OVMF load the loader above 4 GiB, as real
+  firmware does on a machine with plenty of RAM: the loader's code is still
+  running from there when it switches to the kernel's page tables, so they
+  map its pages too (this is what stopped the first boot on real hardware);
 - a machine without a PIT (`-machine pit=off`) and a CPU that doesn't report
   its TSC frequency: the kernel panics with a message instead of waiting for
   the PIT forever. This one always runs under TCG: OVMF doesn't start under
@@ -255,6 +259,12 @@ struct definitions. It does the following:
 5. Copies the UEFI memory map into a `BootInfo`. `BootInfo` carries a
    version number, and the kernel refuses a loader from a different build.
 6. Calls `ExitBootServices` and jumps to the kernel with `rdi = &BootInfo`.
+   From here on there is no console to print to, so the loader shows its
+   progress as squares in the screen's top-left corner: red for each failed
+   `ExitBootServices` attempt, yellow when boot services are gone, blue just
+   before the jump. The kernel adds a green one as its very first act, then
+   clears the screen for its log. On a machine without a serial port, the
+   squares left on a frozen screen say where the boot stopped.
 
 ### Kernel
 

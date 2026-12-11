@@ -46,6 +46,12 @@ impl<T> KCell<T> {
 
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
+    // Before anything else, tell a machine without serial that the kernel
+    // is running: a green square after the loader's (see kiln-boot's
+    // `progress`). fbcon::init clears the screen a moment later.
+    if bi.magic == BOOTINFO_MAGIC && bi.version == BOOTINFO_VERSION {
+        fbcon::progress_square(&bi.fb, 6, 0x40C060);
+    }
     serial::init();
     kprintln!();
     kprintln!("kiln: microkernel booting");

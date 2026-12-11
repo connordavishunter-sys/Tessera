@@ -71,6 +71,25 @@ pub fn init(fb: &Framebuffer) {
     c.redraw_all();
 }
 
+/// A 24x24 square in slot `n` of the top row (boot progress; see the loader).
+pub fn progress_square(fb: &Framebuffer, n: u64, rgb: u32) {
+    let px = if fb.format == PixelFormat::Bgr {
+        rgb
+    } else {
+        (rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16 & 0xFF)
+    };
+    let x0 = 8 + n * 32;
+    if x0 + 24 > fb.width as u64 || fb.height < 32 {
+        return;
+    }
+    let base = (FB_KERNEL_VIRT + fb.phys % 4096) as *mut u32;
+    for y in 8..32u64 {
+        for x in x0..x0 + 24 {
+            unsafe { base.add((y * fb.stride as u64 + x) as usize).write_volatile(px) };
+        }
+    }
+}
+
 /// The console task has the screen now: keep the log, stop drawing it.
 pub fn release() {
     CON.get().live = false;

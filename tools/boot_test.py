@@ -50,8 +50,9 @@ def expect_panic(m, pattern, timeout):
 class Boot:
     """How a scenario wants to be booted, when the defaults won't do."""
 
-    def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True, accel=None, cpu=None):
-        self.check, self.args, self.accel, self.cpu = check, list(args), accel, cpu
+    def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True, accel=None, cpu=None,
+                 memory=None):
+        self.check, self.args, self.accel, self.cpu, self.memory = check, list(args), accel, cpu, memory
         self.monitor, self.serial, self.debug_exit = monitor, serial, debug_exit
 
 
@@ -221,8 +222,21 @@ def no_pit(esp):
                 args=["-machine", "pit=off"], accel="tcg", cpu="qemu64,+smep,+smap")
 
 
+def loader_above_4gib(esp):
+    """With 4 GiB of RAM, OVMF loads the loader above 4 GiB (q35 puts part
+    of the RAM above the PCI hole), as real firmware on a machine with lots
+    of RAM may. The loader's code is still running from that address when it
+    switches to the kernel's page tables, so they must map it there."""
+    def check(m, t):
+        f = m.expect(r"kiln-boot: loader at (0x[0-9a-f]+) \(", t)
+        if int(f[1], 16) < 4 << 30:
+            raise TestFailure(f"the loader is at {f[1]}, below 4 GiB: this scenario tests nothing")
+        expect_prompt(m, t)
+    return Boot(check, memory="4G")
+
+
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit]
+             panic_on_screen, no_serial_port, no_pit, loader_above_4gib]
 
 
 def main():
@@ -254,7 +268,7 @@ def main():
         if not isinstance(boot, Boot):
             boot = Boot(boot)
         monitor = os.path.abspath(os.path.join(d, "monitor.sock")) if boot.monitor else None
-        cmd = qemu_command(args.qemu, boot.accel or args.accel, boot.cpu or args.cpu, args.memory, args.ovmf_code, vars_copy, esp,
+        cmd = qemu_command(args.qemu, boot.accel or args.accel, boot.cpu or args.cpu, boot.memory or args.memory, args.ovmf_code, vars_copy, esp,
                            monitor, serial=boot.serial, debug_exit=boot.debug_exit) + boot.args
         m = Machine(cmd, os.path.join(d, "serial.log"))
         m.monitor = monitor

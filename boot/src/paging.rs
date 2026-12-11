@@ -54,6 +54,21 @@ fn map4k(pml4: u64, va: u64, pa: u64, flags: u64) {
 /// 4 GiB (2 MiB pages), and the kernel image at its address. With NX the
 /// kernel is mapped W^X: each page gets the permissions of the segments it
 /// holds, and the direct map is never executable.
+/// Identity-map `size` bytes at `base` in 4 KiB pages, if they lie above the
+/// first 4 GiB (which `build` maps already, in 2 MiB pages). For the loader's
+/// own code: it is still running from its identity address for the few
+/// instructions after it switches to these tables, and with lots of RAM the
+/// firmware may well have put it above 4 GiB.
+pub fn identity_map(pml4: u64, base: u64, size: u64) {
+    let start = base & !(PAGE - 1);
+    let end = (base + size).div_ceil(PAGE) * PAGE;
+    let mut pa = start.max(PHYS_MAP_SIZE);
+    while pa < end {
+        map4k(pml4, pa, pa, 0);
+        pa += PAGE;
+    }
+}
+
 pub fn build(k: &Kernel, fb: &Framebuffer, nx: u64) -> u64 {
     let pml4 = alloc_pages(1);
     let pdpt_low = alloc_pages(1);
