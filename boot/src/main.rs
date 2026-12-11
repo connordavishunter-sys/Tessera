@@ -69,7 +69,7 @@ fn framebuffer() -> Framebuffer {
         // The visible part only: some GOP drivers report the whole PCI BAR
         // (gigabytes on a discrete GPU) as the framebuffer's size.
         let used = info.pixels_per_scan_line as u64 * info.vertical_resolution as u64 * 4;
-        if used == 0 || info.horizontal_resolution > info.pixels_per_scan_line {
+        if used == 0 || used > FB_MAX_SIZE || info.horizontal_resolution > info.pixels_per_scan_line {
             fail(format_args!("GOP mode {}x{} with stride {} is not usable",
                 info.horizontal_resolution, info.vertical_resolution, info.pixels_per_scan_line));
         }
@@ -164,7 +164,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
 
     // --- Page tables and stack ------------------------------------------------
     let nx = if paging::cpu_has_nx() { paging::NX } else { 0 };
-    let pml4 = paging::build(&k, nx);
+    let pml4 = paging::build(&k, &bi.fb, nx);
     let stack = alloc_pages(STACK_PAGES);
 
     // --- Memory map + ExitBootServices ---------------------------------------

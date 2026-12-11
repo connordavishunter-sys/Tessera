@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 
-from qemu_test import PROMPT, Machine, TestFailure, qemu_command
+from qemu_test import PROMPT, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
 
 KILN = "kiln"
 
@@ -45,6 +45,44 @@ def expect_panic(m, pattern, timeout):
     panic = text[text.index("*** KERNEL PANIC"):]
     if not re.search(pattern, panic):
         raise TestFailure(f"panic message does not match {pattern!r}\n" + m.tail())
+
+
+class Boot:
+    """How a scenario wants to be booted, when the defaults won't do."""
+
+    def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True):
+        self.check, self.args = check, list(args)
+        self.monitor, self.serial, self.debug_exit = monitor, serial, debug_exit
+
+
+def wait_serial(m, pattern, timeout):
+    """Wait for `pattern` on serial, panics included (Machine.expect treats a
+    panic as a failure)."""
+    deadline = time.monotonic() + timeout
+    while not re.search(pattern, m.text()):
+        if time.monotonic() > deadline:
+            raise TestFailure(f"timed out waiting for {pattern!r}\n" + m.tail())
+        time.sleep(0.1)
+
+
+def screen(m):
+    """The text on the machine's screen: (rows, ink colours per row)."""
+    w, h, rgb = screendump(m.monitor, os.path.join(os.path.dirname(m.monitor), "screen.ppm"))
+    return read_screen(w, h, rgb)
+
+
+def wait_screen(m, pattern, timeout):
+    """Wait until `pattern` (a regex) is on screen; return its row number."""
+    deadline = time.monotonic() + timeout
+    while True:
+        rows, _ = screen(m)
+        for i, row in enumerate(rows):
+            if re.search(pattern, row):
+                return i
+        if time.monotonic() > deadline:
+            text = "\n".join("    | " + r.rstrip() for r in rows if r.strip())
+            raise TestFailure(f"timed out waiting for {pattern!r} on screen; it shows:\n{text}")
+        time.sleep(0.3)
 
 
 def expect_prompt(m, timeout):
@@ -131,10 +169,50 @@ def no_ps2_controller(esp):
         expect_prompt(m, t)
         m.type("echo still-alive\r")
         m.expect(r"\nstill-alive\n", 10)
-    return check, ["-machine", "i8042=off"]
+    return Boot(check, args=["-machine", "i8042=off"])
 
 
-SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller]
+def panic_on_screen(esp):
+    """A panic is on screen, after the kernel's log, in red: a machine
+    without a serial port shows it nowhere else."""
+    os.remove(os.path.join(esp, KILN, "ping.kx"))
+
+    def check(m, t):
+        wait_serial(m, r"\*\*\* KERNEL PANIC: .*\n", t)
+        time.sleep(0.3)
+        rows, colors = screen(m)
+        text = [r.rstrip() for r in rows]
+        log = [i for i, r in enumerate(text) if r.startswith("kiln: kernel image at")]
+        pan = [i for i, r in enumerate(text) if r.startswith("*** KERNEL PANIC: ")]
+        if not log or not pan or log[0] > pan[0]:
+            raise TestFailure("the log and the panic are not on screen, log first:\n"
+                              + "\n".join("    | " + r for r in text if r))
+        whole = "".join(text[pan[0]:])  # the message wraps across rows
+        if "boot program 'ping' is missing" not in whole:
+            raise TestFailure(f"the panic on screen doesn't name the problem: {whole!r}")
+        red, grey = bytes((0xF1, 0x4C, 0x4C)), bytes((0xC8, 0xC8, 0xC8))
+        if {c for c in colors[pan[0]] if c} != {red} or {c for c in colors[log[0]] if c} != {grey}:
+            raise TestFailure("the panic is not red, or the log is not grey")
+
+    return Boot(check, monitor=True, debug_exit=False)
+
+
+def no_serial_port(esp):
+    """No COM1 at all, like most laptops: boot, type on the PS/2 keyboard and
+    read the answer off the screen."""
+    def check(m, t):
+        wait_screen(m, r"^kiln> ", t)
+        for key in "echo spark":
+            hmp(m.monitor, "sendkey " + {" ": "spc"}.get(key, key))
+            time.sleep(0.2)
+        hmp(m.monitor, "sendkey ret")
+        wait_screen(m, r"^spark\s*$", 10)
+
+    return Boot(check, monitor=True, serial=False)
+
+
+SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
+             panic_on_screen, no_serial_port]
 
 
 def main():
@@ -162,12 +240,19 @@ def main():
         shutil.copytree(args.esp, esp)
         vars_copy = os.path.join(d, "OVMF_VARS.fd")
         shutil.copy(args.ovmf_vars, vars_copy)
-        check = scenario(esp)
-        extra = []
-        if isinstance(check, tuple):  # (check, extra QEMU arguments)
-            check, extra = check
-        cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, vars_copy, esp) + extra
+        boot = scenario(esp)
+        if not isinstance(boot, Boot):
+            boot = Boot(boot)
+        monitor = os.path.abspath(os.path.join(d, "monitor.sock")) if boot.monitor else None
+        cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, vars_copy, esp,
+                           monitor, serial=boot.serial, debug_exit=boot.debug_exit) + boot.args
         m = Machine(cmd, os.path.join(d, "serial.log"))
+        m.monitor = monitor
+        check = boot.check
+        if monitor:
+            deadline = time.monotonic() + 5
+            while not os.path.exists(monitor) and time.monotonic() < deadline:
+                time.sleep(0.05)
         start = time.monotonic()
         try:
             check(m, args.boot_timeout)

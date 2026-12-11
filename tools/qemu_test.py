@@ -513,6 +513,21 @@ def test_crash_restarts_glaze(m, st):
     check(rows["glaze"][2] == st.glaze_pages, f"glaze has {rows['glaze'][2]} pages after restart, {st.glaze_pages} before")
 
 
+def test_kernel_log_off_screen(m, st):
+    """Once the console has the screen, the kernel's log goes to serial only.
+    After a clear, the console's text fills the top rows; the kernel's own
+    log is far longer, so a line it drew would land below, uncovered."""
+    m.run("clear")
+    m.type("crash\r")
+    m.expect(r"kiln: task \d+ 'glaze' killed")
+    m.expect(r"\[glaze restarted by the kernel, restart #\d+\]")
+    m.expect(re.escape(PROMPT))
+    time.sleep(0.3)
+    rows, _ = read_screen(*screendump(st.monitor, "build/test-screen.ppm"))
+    on_screen = [r.rstrip() for r in rows if "killed" in r or r.startswith("kiln: ")]
+    check(not on_screen, f"kernel log lines on the console's screen: {on_screen}")
+
+
 def test_exit_restarts_glaze(m, st):
     m.type("exit\r")
     m.expect(r"bye \(the kernel will restart me\)")
@@ -1042,11 +1057,12 @@ def hmp(path, cmd):
     return out.decode(errors="replace")
 
 
-def screendump(st, path):
-    """The screen as (width, height, rgb bytes), from QEMU's monitor."""
+def screendump(monitor, path):
+    """The screen as (width, height, rgb bytes), from QEMU's monitor at the
+    socket path `monitor`."""
     if os.path.exists(path):
         os.remove(path)
-    hmp(st.monitor, f"screendump {os.path.abspath(path)}")
+    hmp(monitor, f"screendump {os.path.abspath(path)}")
     data = open(path, "rb").read()
     m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
     check(m, f"{path} is not a binary PPM")
@@ -1054,12 +1070,40 @@ def screendump(st, path):
     return w, h, data[m.end():]
 
 
+def read_screen(w, h, rgb):
+    """Read the text off a screenshot: each 8x16 cell is matched against the
+    console font (ink is any pixel that isn't the background). Returns the
+    rows as strings ('?' for a cell that matches no glyph, such as the
+    cursor) and, per row, each cell's ink colour (None for a blank cell)."""
+    font = {tuple(rows): chr(c) for c, rows in load_font().items()}
+    bg = bytes(SCREEN_BG)
+    lines, colors = [], []
+    for y in range(h // CH):
+        line, cols = [], []
+        for x in range(w // CW):
+            bits, ink = [], None
+            for r in range(CH):
+                off = ((y * CH + r) * w + x * CW) * 3
+                b = 0
+                for i in range(CW):
+                    px = rgb[off + 3 * i : off + 3 * i + 3]
+                    if px != bg:
+                        b |= 0x80 >> i
+                        ink = ink or px
+                bits.append(b)
+            line.append(font.get(tuple(bits), "?"))
+            cols.append(ink)
+        lines.append("".join(line))
+        colors.append(cols)
+    return lines, colors
+
+
 def check_screen(m, st, what):
     """Compare every pixel of the text area with the model of the terminal:
     ink (anything but the background) where a glyph or the cursor has a set
     bit, background elsewhere."""
     time.sleep(0.5)  # the console writes to serial before it draws
-    w, h, rgb = screendump(st, "build/test-screen.ppm")
+    w, h, rgb = screendump(st.monitor, "build/test-screen.ppm")
     cols, rows = w // CW, h // CH
     stream = m.raw[m.raw.rindex("\x1b[2J\x1b[H"):]
     cells, (curx, cury) = model_terminal(stream, cols, rows)
@@ -1131,6 +1175,7 @@ TESTS = [
     test_trace,
     test_pipelines,
     test_wasm,
+    test_kernel_log_off_screen,  # restarts glaze: after the restart-counting tests
     test_poweroff,
 ]
 
@@ -1142,8 +1187,12 @@ class State:
         self.info = []
 
 
-def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None):
-    """`monitor`: a Unix socket path for the HMP monitor (screendump), or None."""
+def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,
+                 serial=True, debug_exit=True):
+    """`monitor`: a Unix socket path for the HMP monitor (screendump), or None.
+    `serial=False` gives the machine no COM1 at all, like most laptops.
+    `debug_exit=False` leaves out the exit device, so a kernel panic halts
+    instead of ending QEMU (to look at the screen afterwards)."""
     mon = f"unix:{monitor},server,nowait" if monitor else "none"
     return [
         qemu,
@@ -1151,8 +1200,8 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
         "-drive", f"format=raw,file=fat:rw:{esp}",
-        "-display", "none", "-monitor", mon, "-serial", "stdio",
-        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-display", "none", "-monitor", mon, "-serial", "stdio" if serial else "none",
+        *(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"] if debug_exit else []),
         "-no-reboot",  # a triple fault ends the run instead of rebooting forever
     ]
 

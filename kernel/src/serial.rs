@@ -1,14 +1,29 @@
-//! Polled COM1 output for kernel log messages.
+//! Kernel log output: polled COM1, and the framebuffer log (`fbcon`).
 //!
 //! The console *driver* is a user task; the kernel only writes its own log
-//! lines here (boot messages, task faults, panics).
+//! lines here (boot messages, task faults, panics). On a machine without
+//! COM1 the port reads back 0xFF ("transmitter empty"), so `putc` never waits.
 
 use crate::arch::{inb, outb};
 use core::fmt::{self, Write};
 
 const COM1: u16 = 0x3F8;
 
+/// Is there a UART at COM1 (see `init`)? Without one, every byte of the log
+/// would still cost a few port accesses, each slow on real hardware.
+static PRESENT: crate::KCell<bool> = crate::KCell::new(false);
+
 pub fn init() {
+    // The scratch register holds what is written to it only if a UART is
+    // there; without one every port reads back 0xFF.
+    let present = [0x5A, 0xA5].iter().all(|&v| {
+        outb(COM1 + 7, v);
+        inb(COM1 + 7) == v
+    });
+    *PRESENT.get() = present;
+    if !present {
+        return;
+    }
     outb(COM1 + 1, 0x00); // no interrupts (the console driver enables them)
     outb(COM1 + 3, 0x80); // DLAB
     outb(COM1, 0x01); // 115200 baud
@@ -27,12 +42,15 @@ pub struct Serial;
 
 impl Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            if b == b'\n' {
-                putc(b'\r');
+        if *PRESENT.get() {
+            for b in s.bytes() {
+                if b == b'\n' {
+                    putc(b'\r');
+                }
+                putc(b);
             }
-            putc(b);
         }
+        crate::fbcon::write(s);
         Ok(())
     }
 }

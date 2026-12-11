@@ -264,7 +264,25 @@ impl Term {
 // Serial port
 // ---------------------------------------------------------------------------
 
+/// Is there a UART at COM1? Most laptops have none, and then every port
+/// reads 0xFF: "data ready" forever, which would fill the input with 0xFF
+/// bytes. The scratch register holds what is written to it only if a UART
+/// is there.
+static mut HAVE_COM1: bool = false;
+
+fn have_com1() -> bool {
+    unsafe { HAVE_COM1 }
+}
+
 fn serial_init() {
+    let present = [0x5A, 0xA5].iter().all(|&v| {
+        outb(COM1 + 7, v);
+        inb(COM1 + 7) == v
+    });
+    unsafe { HAVE_COM1 = present };
+    if !present {
+        return;
+    }
     outb(COM1 + 1, 0x01); // interrupt on received data
     outb(COM1 + 4, 0x0B); // DTR | RTS | OUT2 (OUT2 gates the IRQ line)
 }
@@ -275,6 +293,9 @@ fn serial_putc(b: u8) {
 }
 
 fn serial_write(bytes: &[u8]) {
+    if !have_com1() {
+        return;
+    }
     for &b in bytes {
         if b == b'\n' {
             serial_putc(b'\r');
@@ -413,6 +434,9 @@ impl Input {
 /// rather than being dropped, so pasted text arrives whole however slowly
 /// it is read; it is picked up once a reader has made room.
 fn drain_com1(input: &mut Input) {
+    if !have_com1() {
+        return;
+    }
     while !input.is_full() && inb(COM1 + 5) & 1 != 0 {
         let c = match inb(COM1) {
             b'\r' => b'\n',
@@ -459,7 +483,9 @@ fn main() {
     kbd_init();
     // Interrupts arrive on the service endpoint, with badge IRQ_BADGE | n.
     irq_register(IRQ_KBD, H_SERVICE);
-    irq_register(IRQ_COM1, H_SERVICE);
+    if have_com1() {
+        irq_register(IRQ_COM1, H_SERVICE);
+    }
 
     let mut input = Input { buf: [0; 256], head: 0, tail: 0 };
     let mut kbd = Kbd { shift: false, ctrl: false, extended: false };

@@ -14,6 +14,12 @@ pub mod kx;
 pub const PHYS_OFFSET: u64 = 0xFFFF_8000_0000_0000;
 /// Amount of physical address space covered by the direct map.
 pub const PHYS_MAP_SIZE: u64 = 4 << 30;
+/// Where the loader maps the framebuffer for the kernel (its log console),
+/// wherever it is in physical memory. The mapping starts at the page that
+/// holds `fb.phys`, so the first pixel is at this + `fb.phys % 4096`.
+pub const FB_KERNEL_VIRT: u64 = 0xFFFF_C000_0000_0000;
+/// Largest framebuffer the loader maps: 256 MiB (an 8K display needs 128).
+pub const FB_MAX_SIZE: u64 = 256 << 20;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +109,7 @@ pub struct BootInfo {
 }
 
 pub const BOOTINFO_MAGIC: u64 = 0x4B49_4C4E_424F_4F54; // "KILNBOOT"
-pub const BOOTINFO_VERSION: u32 = 2;
+pub const BOOTINFO_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // System calls (`syscall`; rax = number, rdi/rsi/rdx = args, result in rax;

@@ -2,12 +2,15 @@
 
 use crate::elf::Kernel;
 use crate::uefi::*;
-use abi::PHYS_MAP_SIZE;
+use abi::{FB_KERNEL_VIRT, Framebuffer, PHYS_MAP_SIZE};
 
 pub const PAGE: u64 = 4096;
 const P: u64 = 1;
 const W: u64 = 2;
 const PS: u64 = 0x80;
+/// PAT entry 1: write-through at power-on, write-combining once the kernel
+/// has set up the PAT.
+const PWT: u64 = 8;
 pub const NX: u64 = 1 << 63;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -51,7 +54,7 @@ fn map4k(pml4: u64, va: u64, pa: u64, flags: u64) {
 /// 4 GiB (2 MiB pages), and the kernel image at its address. With NX the
 /// kernel is mapped W^X: each page gets the permissions of the segments it
 /// holds, and the direct map is never executable.
-pub fn build(k: &Kernel, nx: u64) -> u64 {
+pub fn build(k: &Kernel, fb: &Framebuffer, nx: u64) -> u64 {
     let pml4 = alloc_pages(1);
     let pdpt_low = alloc_pages(1);
     for gib in 0..(PHYS_MAP_SIZE >> 30) {
@@ -82,6 +85,13 @@ pub fn build(k: &Kernel, nx: u64) -> u64 {
         }
         let flags = if write { W } else { 0 } | if exec { 0 } else { nx };
         map4k(pml4, va, k.phys + i * PAGE, flags);
+    }
+    // The framebuffer, for the kernel's log console. It may be anywhere in
+    // physical memory, so it gets its own mapping instead of the direct map.
+    let base = fb.phys & !(PAGE - 1);
+    let pages = (fb.phys - base + fb.size).div_ceil(PAGE);
+    for i in 0..pages {
+        map4k(pml4, FB_KERNEL_VIRT + i * PAGE, base + i * PAGE, W | PWT | nx);
     }
     pml4
 }

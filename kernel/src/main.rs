@@ -19,6 +19,7 @@
 mod serial;
 mod arch;
 mod cap;
+mod fbcon;
 mod mm;
 mod syscall;
 mod task;
@@ -57,6 +58,13 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
             bi.version, BOOTINFO_VERSION
         );
     }
+    // From here on the log is on the screen too (the loader of this version
+    // has mapped the framebuffer for us).
+    fbcon::init(&bi.fb);
+    kprintln!(
+        "kiln: framebuffer {}x{}, kernel log on screen until the console starts",
+        bi.fb.width, bi.fb.height
+    );
     kprintln!(
         "kiln: kernel image at {:#x} (phys {:#x}, {} KiB), {} boot modules",
         bi.kernel_virt, bi.kernel_phys, bi.kernel_pages * 4, bi.module_count
@@ -69,7 +77,16 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    kprintln!("\n*** KERNEL PANIC: {}", info);
+    static PANICKING: KCell<bool> = KCell::new(false);
+    if !core::mem::replace(PANICKING.get(), true) {
+        // A machine without a serial port shows the panic only on screen.
+        fbcon::take_over();
+        kprintln!("\n*** KERNEL PANIC: {}", info);
+    } else {
+        // A panic while panicking (in the framebuffer code, say): serial only.
+        fbcon::release();
+        kprintln!("\n*** KERNEL PANIC (nested): {}", info);
+    }
     // Under `make test`, end the run now (QEMU exit status 33) instead of
     // leaving the harness to wait for its timeout.
     arch::qemu_exit(0x10);

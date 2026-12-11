@@ -53,6 +53,14 @@ make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
 and the terminal shows the serial port, which also carries the kernel log.
 You can type into either one.
 
+The kernel's log is also drawn on the screen, from its first line until the
+console task takes the screen over, so a machine without a serial port
+(most laptops) still shows how far the boot got. After that the kernel keeps
+logging lines into its own buffer, off screen. If the kernel panics, it takes
+the screen back and shows the whole log, then the panic in red. Serial is
+optional: the kernel and the console check for a UART at COM1 (through its
+scratch register) and leave the port alone if there is none.
+
 Add `KVM=1` to any of these, or to `make test`, to use hardware
 virtualization (`/dev/kvm`) with the host's CPU model: `make run KVM=1`. It
 boots in about half a second instead of about 1.2, and the test suite runs
@@ -91,11 +99,19 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - extra files: they are ignored, except an extra `.kx`, which becomes a
   module;
 - a machine without a PS/2 controller (`-machine i8042=off`), like most new
-  laptops: the console still starts and answers.
+  laptops: the console still starts and answers;
+- a panic, looked at on screen: the kernel's log is there, then the panic in
+  red;
+- a machine without a serial port (`-serial none`), like most laptops: the
+  test waits for the prompt on screen, types on the PS/2 keyboard through
+  QEMU's monitor (`sendkey`) and reads the answer off the screen.
 
-The main suite's `screen` test takes a screenshot through QEMU's monitor and
-checks every text cell against a model of the console's terminal, after a
-clear and after the screen has scrolled.
+The scenarios that look at the screen read it from screenshots taken
+through QEMU's monitor, matching each 8x16 cell against the console font.
+The main suite's `screen` test checks every text cell against a model of the
+console's terminal, after a clear and after the screen has scrolled;
+`kernel_log_off_screen` checks that the kernel's log stays off the screen
+once the console has it.
 
 Each copy's serial log is in `build/boot-test/<scenario>/`.
 
@@ -175,6 +191,8 @@ kernel/  the microkernel
   src/syscall.rs  system calls and synchronous IPC
   src/cap.rs      handles, endpoints and the boot manifest
   src/trace.rs    the IPC trace ring
+  src/serial.rs   kernel log output: COM1 (if there is one) and the screen
+  src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
 user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   ping.rs     IPC echo server (task 2)

@@ -590,6 +590,9 @@ fn map_framebuffer(uptr: u64) -> u64 {
             return E_INVAL;
         }
     }
+    // The screen is the console's now; the kernel log goes back on it only
+    // if the kernel panics.
+    crate::fbcon::release();
     let m = FbMapping {
         vaddr: mm::FB_VADDR + offset,
         width: fb.width as u64,
