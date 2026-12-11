@@ -4,6 +4,7 @@
 //! compiled programs agree on layout.
 #![no_std]
 
+pub mod clock;
 pub mod kx;
 
 // ---------------------------------------------------------------------------

@@ -349,6 +349,8 @@ fn init_apic() {
 // ---------------------------------------------------------------------------
 
 static LAPIC_BASE: KCell<u64> = KCell::new(0);
+use abi::clock::TscSource;
+
 const LAPIC_EOI: u64 = 0xB0;
 const LAPIC_LVT_TIMER: u64 = 0x320;
 const LAPIC_TIMER_INIT: u64 = 0x380;
@@ -378,9 +380,11 @@ struct Clock {
     lapic_hz: u64,
     /// LAPIC timer counts per nanosecond, 32.32 fixed point.
     lapic_per_ns: u64,
+    source: TscSource,
 }
 
-static CLOCK: KCell<Clock> = KCell::new(Clock { tsc0: 0, tsc_hz: 0, ns_per_tsc: 0, lapic_hz: 0, lapic_per_ns: 0 });
+static CLOCK: KCell<Clock> =
+    KCell::new(Clock { tsc0: 0, tsc_hz: 0, ns_per_tsc: 0, lapic_hz: 0, lapic_per_ns: 0, source: TscSource::Pit });
 
 const NS: u64 = 1_000_000_000;
 
@@ -403,11 +407,28 @@ fn timer_stop() {
     lapic_write(LAPIC_TIMER_INIT, 0);
 }
 
-/// Measure the TSC and the LAPIC timer (divided by 16) against 50 ms of PIT
-/// channel 2, whose 1.193182 MHz input is the same on every PC. Channel 2
-/// is the one whose output can be read back (port 0x61, bit 5), and its gate
-/// starts it (bit 0); the speaker stays off (bit 1).
-fn init_timer() {
+/// The TSC frequency the CPU reports, if it does (see `abi::clock`).
+fn tsc_hz_from_cpuid() -> Option<(u64, TscSource)> {
+    use core::arch::x86_64::__cpuid;
+    #[allow(unused_unsafe)]
+    unsafe {
+        let max = __cpuid(0).eax;
+        let l15 = (max >= 0x15).then(|| __cpuid(0x15)).map(|r| [r.eax, r.ebx, r.ecx]);
+        let l16 = (max >= 0x16).then(|| __cpuid(0x16).eax);
+        abi::clock::tsc_hz_from_cpuid(l15, l16)
+    }
+}
+
+/// Give up on the PIT after this many TSC cycles: 5 s at 1 GHz, 0.5 s at
+/// 10 GHz, against the 50 ms the measurement needs. Some new machines have
+/// no PIT (or a gated one), and its output bit then never rises.
+const PIT_TIMEOUT_TSC: u64 = 5_000_000_000;
+
+/// Measure the TSC against 50 ms of PIT channel 2, whose 1.193182 MHz input
+/// is the same on every PC. Channel 2 is the one whose output can be read
+/// back (port 0x61, bit 5), and its gate starts it (bit 0); the speaker
+/// stays off (bit 1). None if the PIT doesn't count.
+fn tsc_hz_from_pit() -> Option<u64> {
     const PIT_HZ: u64 = 1_193_182;
     const MS: u64 = 50;
     let count = PIT_HZ * MS / 1000;
@@ -415,19 +436,59 @@ fn init_timer() {
     outb(0x43, 0xB0); // channel 2, lo/hi byte, mode 0 (out goes high at 0)
     outb(0x42, count as u8);
     outb(0x42, (count >> 8) as u8);
+    let t0 = rdtsc();
+    outb(0x61, (inb(0x61) & !0x02) | 0x01); // gate high: count
+    // In mode 0 the output is low until the count runs out. High at once
+    // means no PIT is there (the port reads back 0xFF, or garbage).
+    if inb(0x61) & 0x20 != 0 {
+        outb(0x61, inb(0x61) & !0x03);
+        return None;
+    }
+    let mut t1 = t0;
+    let mut done = false;
+    while t1 - t0 < PIT_TIMEOUT_TSC {
+        if inb(0x61) & 0x20 != 0 {
+            done = true;
+            break;
+        }
+        t1 = rdtsc();
+    }
+    let t1 = rdtsc();
+    outb(0x61, inb(0x61) & !0x03);
+    let hz = (t1 - t0) * 1000 / MS;
+    // Anything outside 100 MHz..20 GHz is not a TSC measured by a real PIT.
+    (done && (100_000_000..=20_000_000_000).contains(&hz)).then_some(hz)
+}
+
+/// Find the TSC's frequency (see `TscSource`), then measure the LAPIC timer
+/// (divided by 16) against 10 ms of TSC.
+fn init_timer() {
+    let (tsc_hz, source) = match tsc_hz_from_cpuid() {
+        Some(v) => v,
+        None => match tsc_hz_from_pit() {
+            Some(hz) => (hz, TscSource::Pit),
+            None => panic!(
+                "cannot find the TSC frequency: the CPU doesn't report it (CPUID 0x15/0x16) and the PIT doesn't count"
+            ),
+        },
+    };
+
     lapic_write(LAPIC_TIMER_DIV, 0x3); // divide by 16
     lapic_write(LAPIC_TIMER_INIT, u32::MAX);
     let t0 = rdtsc();
-    outb(0x61, (inb(0x61) & !0x02) | 0x01); // gate high: count
-    while inb(0x61) & 0x20 == 0 {}
-    let t1 = rdtsc();
+    let window = tsc_hz / 100;
+    while rdtsc() - t0 < window {}
     let lapic = u32::MAX - lapic_read(LAPIC_TIMER_CUR);
-    outb(0x61, inb(0x61) & !0x03);
+    let t1 = rdtsc();
     timer_stop();
 
     let c = CLOCK.get();
-    c.tsc_hz = (t1 - t0) * 1000 / MS;
-    c.lapic_hz = lapic as u64 * 1000 / MS;
+    c.tsc_hz = tsc_hz;
+    c.source = source;
+    c.lapic_hz = (lapic as u128 * tsc_hz as u128 / (t1 - t0) as u128) as u64;
+    if c.lapic_hz == 0 {
+        panic!("the LAPIC timer doesn't count");
+    }
     c.ns_per_tsc = ((NS as u128) << 32).div_ceil(c.tsc_hz as u128) as u64;
     c.lapic_per_ns = (((c.lapic_hz as u128) << 32) / NS as u128) as u64;
     c.tsc0 = rdtsc();
@@ -605,9 +666,15 @@ pub fn init() {
     init_timer();
     let c = CLOCK.get();
     kprintln!("kiln: GDT/TSS/IDT loaded, syscall/sysret on, PIC remapped");
+    let source = match c.source {
+        TscSource::Cpuid15 => "from CPUID 0x15",
+        TscSource::Cpuid16 => "from CPUID 0x15/0x16 (base frequency)",
+        TscSource::Pit => "measured against the PIT",
+    };
     kprintln!(
-        "kiln: tickless: TSC {} MHz, LAPIC timer {} kHz (one-shot)",
+        "kiln: tickless: TSC {} MHz ({}), LAPIC timer {} kHz (one-shot)",
         c.tsc_hz / 1_000_000,
+        source,
         c.lapic_hz / 1000
     );
 }

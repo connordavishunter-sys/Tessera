@@ -50,8 +50,8 @@ def expect_panic(m, pattern, timeout):
 class Boot:
     """How a scenario wants to be booted, when the defaults won't do."""
 
-    def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True):
-        self.check, self.args = check, list(args)
+    def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True, accel=None, cpu=None):
+        self.check, self.args, self.accel, self.cpu = check, list(args), accel, cpu
         self.monitor, self.serial, self.debug_exit = monitor, serial, debug_exit
 
 
@@ -211,8 +211,18 @@ def no_serial_port(esp):
     return Boot(check, monitor=True, serial=False)
 
 
+def no_pit(esp):
+    """No PIT, and a CPU that doesn't report its TSC frequency (QEMU's
+    qemu64): the kernel can't calibrate its clock and says so, instead of
+    waiting forever for the PIT. Under TCG, whatever the run uses: OVMF
+    itself doesn't start under KVM without a PIT."""
+    return Boot(lambda m, t: expect_panic(m, r"cannot find the TSC frequency: the CPU doesn't report it "
+                                             r"\(CPUID 0x15/0x16\) and the PIT doesn't count", t),
+                args=["-machine", "pit=off"], accel="tcg", cpu="qemu64,+smep,+smap")
+
+
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
-             panic_on_screen, no_serial_port]
+             panic_on_screen, no_serial_port, no_pit]
 
 
 def main():
@@ -244,7 +254,7 @@ def main():
         if not isinstance(boot, Boot):
             boot = Boot(boot)
         monitor = os.path.abspath(os.path.join(d, "monitor.sock")) if boot.monitor else None
-        cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, vars_copy, esp,
+        cmd = qemu_command(args.qemu, boot.accel or args.accel, boot.cpu or args.cpu, args.memory, args.ovmf_code, vars_copy, esp,
                            monitor, serial=boot.serial, debug_exit=boot.debug_exit) + boot.args
         m = Machine(cmd, os.path.join(d, "serial.log"))
         m.monitor = monitor

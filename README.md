@@ -86,10 +86,10 @@ make test                       # boot headless, drive glaze over serial, check 
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
 make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
-make kx-test                    # only the host tests of the KX format (see below)
+make kx-test                    # only the host tests (KX format, CPUID clock math; see below)
 ```
 
-`make test` runs the KX host tests, then `tools/boot_test.py`, then the
+`make test` runs the host tests, then `tools/boot_test.py`, then the
 main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - the kernel missing, cut short, or replaced by a non-ELF file: the loader
   names the problem and halts;
@@ -104,7 +104,11 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   red;
 - a machine without a serial port (`-serial none`), like most laptops: the
   test waits for the prompt on screen, types on the PS/2 keyboard through
-  QEMU's monitor (`sendkey`) and reads the answer off the screen.
+  QEMU's monitor (`sendkey`) and reads the answer off the screen;
+- a machine without a PIT (`-machine pit=off`) and a CPU that doesn't report
+  its TSC frequency: the kernel panics with a message instead of waiting for
+  the PIT forever. This one always runs under TCG: OVMF doesn't start under
+  KVM without a PIT.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -180,6 +184,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 ```
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
+  src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
@@ -283,8 +288,16 @@ struct definitions. It does the following:
   earlier: one that is no longer needed goes off once and finds nothing to
   do, because cancelling it would cost a LAPIC write, and under KVM every
   LAPIC write is a VM exit (an IPC round trip would arm and cancel the slice
-  timer once each, tripling its cost). Both are calibrated against the PIT
-  once at boot; the PIT and its IRQ 0 are unused after that. `stats` counts
+  timer once each, tripling its cost). The TSC's frequency comes from the
+  CPU when it reports one: CPUID leaf 0x15 (crystal frequency × ratio), or
+  that ratio with leaf 0x16's base frequency, the same rules as Linux. That
+  is the case on recent Intel CPUs (this repository's development laptop, an
+  i9-13900H, reports 38.4 MHz × 156/2 = 2995.2 MHz) but not under QEMU,
+  which zeroes those leaves. Otherwise the kernel measures the TSC against
+  50 ms of PIT channel 2, giving up after about a second if the PIT doesn't
+  count; with neither, it panics and says so. The LAPIC timer is then
+  measured against 10 ms of TSC. The PIT and its IRQ 0 are unused after
+  boot, and the boot log names the clock's source. `stats` counts
   timer interrupts, and `spin` shows a busy task left alone until something
   else wants the CPU. Each task has its own kernel stack, and
   `switch_context` swaps callee-saved registers xv6-style. The idle task
@@ -562,7 +575,8 @@ empty one.
 vectors, refuses a crafted image for each validation rule, fuzzes the
 validator with 200,000 mutated images, and checks that each converted
 program, loaded at two different bases, gives exactly the memory its ELF
-file gives with its relocations applied.
+file gives with its relocations applied. It also checks `abi::clock`'s TSC frequency from CPUID
+leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 
 ## Limits (by design, to stay small)
 
