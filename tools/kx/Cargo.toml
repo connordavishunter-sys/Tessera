@@ -1,0 +1,8 @@
+[package]
+name = "kx"
+version = "0.1.0"
+edition = "2024"
+description = "Host tools for KX, the kiln executable format: elf2kx and kxinfo"
+
+[dependencies]
+abi = { path = "../../abi" }

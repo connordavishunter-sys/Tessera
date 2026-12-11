@@ -61,6 +61,7 @@ else, run `make run OVMF_CODE=/path/OVMF_CODE.fd OVMF_VARS=/path/OVMF_VARS.fd`.
 ```bash
 make test                       # boot headless, drive glaze over serial, check the output
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
+make kx-test                    # only the host tests of the KX format (see below)
 ```
 
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
@@ -123,6 +124,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 
 ```
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
+  src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
 boot/    BOOTX64.EFI: hand-written UEFI bindings, ELF loader, page tables
 kernel/  the microkernel
   src/arch.rs     GDT, TSS + I/O bitmap, IDT, 8259 PIC, LAPIC timer + TSC clock
@@ -142,6 +144,8 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
 user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
+tools/kx/          host tools for KX: elf2kx (ELF to KX), kxinfo, and the format's tests
+user/pie.ld        linker script for the position-independent builds KX starts from
 ```
 
 The build runs in three stages: user programs, then the kernel (which embeds
@@ -444,6 +448,26 @@ kernel logs it, marks the task a zombie and fails calls waiting for its
 reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
 space and reloads the task from its ELF, with its boot handles and its
 endpoints (see above).
+
+**KX, the kiln executable format.** kiln is moving from ELF to its own
+format for user programs. A KX image carries a capability manifest: the
+handles a program asks for (by slot, service, protocol and rights), the
+endpoints it serves with their protocols' rule tables, and the devices it
+needs. The format is also deliberately small: one header, at most eight
+segments that never share a page and are read-only, read-execute or
+read-write (never writable and executable), one relocation kind so each
+task can load at its own address, and a SHA-256 of the whole file.
+
+The first step is in: `abi::kx` defines the format and validates images
+(the same code the kernel's loader will use; it never panics and never
+allocates), and `tools/kx` converts static position-independent builds of
+the user programs with `elf2kx` and describes images with `kxinfo`.
+`make kx` builds `build/kx/*.kx`; the kernel still loads ELF. `make
+kx-test` (part of `make test`) checks SHA-256 against the standard
+vectors, refuses a crafted image for each validation rule, fuzzes the
+validator with 200,000 mutated images, and checks that each converted
+program, loaded at two different bases, gives exactly the memory its ELF
+file gives with its relocations applied.
 
 ## Limits (by design, to stay small)
 

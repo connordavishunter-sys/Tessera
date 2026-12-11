@@ -4,6 +4,9 @@
 #   make run        QEMU window (framebuffer) + serial console in this terminal
 #   make run-serial headless: serial console only (quit with Ctrl-A then X)
 #   make test       boot headless and drive glaze through tools/qemu_test.py
+#   make kx         build the user programs as KX images in build/kx (not yet
+#                   what the kernel loads; see tools/kx)
+#   make kx-test    host tests of the KX format, validator and converter
 
 QEMU   ?= qemu-system-x86_64
 MEMORY ?= 256M
@@ -33,7 +36,7 @@ QEMU_ARGS = -machine q35 -cpu $(QEMU_CPU) -m $(MEMORY) -net none \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:$(ESP)
 
-.PHONY: all user kernel boot run run-serial test check-ovmf clean
+.PHONY: all user kernel boot run run-serial test check-ovmf clean kx kx-tools kx-test
 
 all: $(EFI)
 
@@ -65,7 +68,25 @@ run-serial: all build/OVMF_VARS.fd
 
 # A fresh copy of the UEFI variable store each run, so tests start the same way.
 # TEST_ARGS goes to the runner, e.g. make test TEST_ARGS="-k crash".
-test: all | check-ovmf
+# KX: the user programs as static position-independent executables (in
+# user/target-pie), converted by tools/kx.
+PIE_DIR  := user/target-pie/x86_64-unknown-none/release
+KX_TOOLS := tools/kx/target/release
+PROGRAMS := console ping glaze filter wasm
+
+kx-tools:
+	cd tools/kx && cargo build --release
+
+kx: kx-tools
+	cd user && KILN_PIE=1 CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="-C relocation-model=pie -C code-model=small" \
+	  cargo build --release --target-dir target-pie
+	mkdir -p build/kx
+	for p in $(PROGRAMS); do $(KX_TOOLS)/elf2kx $(PIE_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
+
+kx-test: kx
+	cd tools/kx && cargo test --release
+
+test: all kx-test | check-ovmf
 	python3 tools/wat2wasm.py --check
 	mkdir -p build
 	cp $(OVMF_VARS) build/test-OVMF_VARS.fd
@@ -76,4 +97,5 @@ clean:
 	cd user && cargo clean
 	cd kernel && cargo clean
 	cd boot && cargo clean
-	rm -rf build
+	cd tools/kx && cargo clean
+	rm -rf build user/target-pie
