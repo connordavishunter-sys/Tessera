@@ -1,6 +1,6 @@
 /* Static position-independent executables, for conversion to KX
-   (tools/kx: elf2kx). Linked at 0x400000, but the KX loader may put the
-   image anywhere: elf2kx records every pointer that must move with it.
+   (tools/kx: elf2kx). Linked at 0x400000, but the kernel loads each task at
+   a random base: elf2kx records every pointer that must move with it.
 
    Each segment starts on its own page, since a KX segment has exactly one
    permission. Data that holds pointers (.got, .data.rel.ro) goes with the
@@ -19,6 +19,7 @@ PHDRS
 SECTIONS
 {
     . = 0x400000;
+    __image_base = .;   /* where the image starts, as the program sees it */
 
     .text   : ALIGN(4K) { *(.text._start) *(.text .text.*) } :text
 

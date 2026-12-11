@@ -9,18 +9,18 @@ passing.
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
 kiln> ps
- TID  NAME        STATE           CPU%  PAGES  RESTARTS
-   0  idle        ready           89.1      0         0
-   1  console     recv-blocked     6.6     22         0
-   2  ping        recv-blocked     0.2     21         0
-   3  glaze       running          4.7     34         0
-   4  upper       recv-blocked     0.3     22         0
-   5  rev         recv-blocked     0.2     22         0
-   6  grep        recv-blocked     0.2     22         0
-   7  wc          recv-blocked     0.2     22         0
-   8  wasm        recv-blocked     0.0    178         0
+ TID  NAME        STATE           CPU%  PAGES  RESTARTS  BASE
+   0  idle        ready           86.0      0         0  0x0
+   1  console     recv-blocked     8.8     21         0  0x638e7000
+   2  ping        recv-blocked     0.1     20         0  0x7ce00000
+   3  glaze       running          5.3     38         0  0x725e3000
+   4  upper       recv-blocked     0.2     21         0  0x6cfe3000
+   5  rev         recv-blocked     0.2     21         0  0x342e4000
+   6  grep        recv-blocked     0.1     21         0  0x41560000
+   7  wc          recv-blocked     0.1     21         0  0x70cd6000
+   8  wasm        recv-blocked     0.1    178         0  0x4708b000
 kiln> ps | grep ping | upper
-   2  PING        RECV-BLOCKED     0.2     21         0
+   2  PING        RECV-BLOCKED     0.1     20         0  0X7CE00000
 kiln> wasm run fib 25
 wasm: main returned 75025 (2792027 instructions)
 kiln> wasm run traps.oob
@@ -65,7 +65,9 @@ make kx-test                    # only the host tests of the KX format (see belo
 ```
 
 `tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
-order: boot, shell basics, `ps`, glaze's boot handles, `stats`, a 5000-call IPC benchmark, register
+order: boot, shell basics, `ps`, load addresses (every task at its own
+random page-aligned base, matching the kernel's log, and glaze finding
+itself where `ps` says), glaze's boot handles, `stats`, a 5000-call IPC benchmark, register
 preservation across 20000 system calls, IPC timeouts (to within 5 ms), protocol enforcement
 (unknown labels, out-of-order labels, the wrong operation, and recovery from
 the uncertain state), handle minting, narrowing and passing (a console handle
@@ -73,9 +75,10 @@ without `POWER` can't power off, ping writes through a passed handle, passing
 needs `GRANT`, and a full table fails the whole message), `sleep`, the
 tickless timer (one timer interrupt for a 300 ms sleep, none during an
 uncontested busy loop, and a preemption when a key arrives), crash and
-exit restarts, NX on the user stack, read-only user text, the removed
-`int 0x80` gate, a check that free memory is back to its boot value after
-eight restarts, a ping server crash in the middle of a session (glaze's
+exit restarts (each at a new base), NX on the user stack, read-only user
+text, NX on read-only and writable data, the removed `int 0x80` gate, a
+check that no memory leaks over eight restarts (free memory plus page
+tables, since how many page tables a task needs depends on its base), a ping server crash in the middle of a session (glaze's
 handle keeps working, the endpoint's epoch goes up, nothing leaks), replay
 of a call whose server crashed (once, and only for replayable labels), the
 IPC trace (each kind of event in order, `R_TRACE` enforced, nothing recorded
@@ -103,7 +106,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `cat` | prints the lines you type until ^C, so `cat \| rev` makes the keyboard a source |
 | `wasm [list]` | the WebAssembly modules glaze carries: `hello`, `fib`, `primes`, `traps` (ways to fail) and `ops` (374 integer operations checked against V8's answers) |
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
-| `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new ELF in the kernel |
+| `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
 | `stats` | uptime, timer interrupts, free memory, context switches, IPC and syscall counts |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
@@ -116,7 +119,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `trace <command>` | runs a command with the console, ping, filter and wasm endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
-| `crash [kernel\|nx\|wx\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
+| `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
 | `reboot`, `poweroff` | sent to the console driver, which owns those I/O ports |
 
@@ -131,7 +134,7 @@ kernel/  the microkernel
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
-  src/task.rs     tasks, round-robin scheduler, ELF loading, death and restart
+  src/task.rs     tasks, round-robin scheduler, KX loading, death and restart
   src/syscall.rs  system calls and synchronous IPC
   src/cap.rs      handles, endpoints and the boot manifest
   src/trace.rs    the IPC trace ring
@@ -145,12 +148,13 @@ user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 tools/kx/          host tools for KX: elf2kx (ELF to KX), kxinfo, and the format's tests
-user/pie.ld        linker script for the position-independent builds KX starts from
+user/pie.ld        linker script: static position-independent programs, a page per segment
 ```
 
-The build runs in three stages: user programs, then the kernel (which embeds
-the user ELFs with `include_bytes!`), then the loader (which embeds the kernel
-ELF). The result is a single `BOOTX64.EFI`.
+The build runs in three stages: user programs (static position-independent
+executables, which `elf2kx` converts to KX images in `build/kx`), then the
+kernel (which embeds those images with `include_bytes!`), then the loader
+(which embeds the kernel ELF). The result is a single `BOOTX64.EFI`.
 
 ## Design
 
@@ -173,10 +177,13 @@ struct definitions. It does the following:
 - **Memory.** Usable UEFI regions go onto an intrusive free list of 4 KiB
   frames. Each task has its own PML4. The lower half is private to the task,
   and the upper-half entries point at the kernel's shared, supervisor-only
-  tables. User programs are static ELFs linked at `0x400000`, with a 64 KiB
-  stack below `0x8000_0000`.
+  tables. User programs are KX images. Each time the kernel loads a task it
+  picks a new random page-aligned base for the image between `0x400000` and
+  1 MiB below `0x8000_0000` (RDRAND when the CPU has it, else the TSC) and
+  applies the image's relocations; the stack (64 KiB unless the image asks
+  for another size) sits below `0x8000_0000`.
 - **Protection.** Kernel and user pages are W^X, with permissions taken from
-  each ELF segment: text is read-only and executable, rodata is read-only,
+  each segment: text is read-only and executable, rodata is read-only,
   and data, bss, stacks and the direct map are no-execute. CR0.WP makes
   read-only pages apply to the kernel too. SMEP stops the kernel from ever
   executing a user page, and SMAP from touching one outside the two checked
@@ -446,11 +453,11 @@ than glaze reads it (such as a module for `wasm load`) arrives whole.
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
 reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
-space and reloads the task from its ELF, with its boot handles and its
+space and reloads the task from its KX image, at a new base, with its boot handles and its
 endpoints (see above).
 
-**KX, the kiln executable format.** kiln is moving from ELF to its own
-format for user programs. A KX image carries a capability manifest: the
+**KX, the kiln executable format.** User programs are in kiln's own format
+rather than ELF. A KX image carries a capability manifest: the
 handles a program asks for (by slot, service, protocol and rights), the
 endpoints it serves with their protocols' rule tables, and the devices it
 needs. The format is also deliberately small: one header, at most eight
@@ -458,12 +465,17 @@ segments that never share a page and are read-only, read-execute or
 read-write (never writable and executable), one relocation kind so each
 task can load at its own address, and a SHA-256 of the whole file.
 
-The first step is in: `abi::kx` defines the format and validates images
-(the same code the kernel's loader will use; it never panics and never
-allocates), and `tools/kx` converts static position-independent builds of
-the user programs with `elf2kx` and describes images with `kxinfo`.
-`make kx` builds `build/kx/*.kx`; the kernel still loads ELF. `make
-kx-test` (part of `make test`) checks SHA-256 against the standard
+`abi::kx` defines the format and validates images; the kernel's loader
+uses the same code, which never panics and never allocates. `tools/kx`
+converts the position-independent builds of the user programs with
+`elf2kx` and describes images with `kxinfo`. The kernel validates an image
+(hash included) each time it loads it, so a restart can't run a corrupted
+one, maps each segment with exactly its permission, and relocates it to a
+random base. The manifest is not used yet: the boot programs still get
+their handles from the kernel's boot manifest, and their images carry an
+empty one.
+
+`make kx-test` (part of `make test`) checks SHA-256 against the standard
 vectors, refuses a crafted image for each validation rule, fuzzes the
 validator with 200,000 mutated images, and checks that each converted
 program, loaded at two different bases, gives exactly the memory its ELF

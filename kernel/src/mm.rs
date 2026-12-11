@@ -1,8 +1,9 @@
 //! Physical frame allocator and per-task address spaces.
 //!
 //! Virtual memory layout (same in every address space):
-//!   0x0000_0000_0040_0000 ..          user program (see user/user.ld), W^X
-//!                                     by ELF segment: text RX, rodata R, data RW
+//!   0x0000_0000_0040_0000 ..          user program: a KX image at a random
+//!                                     page-aligned base, W^X by segment:
+//!                                     text RX, rodata R, data RW
 //!   0x0000_0000_8000_0000             top of user stack
 //!   0x0000_0001_0000_0000             framebuffer (console driver only)
 //!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
@@ -19,7 +20,6 @@ pub const PAGE: u64 = 4096;
 pub const USER_BASE: u64 = 0x40_0000;
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
 pub const USER_STACK_TOP: u64 = 0x8000_0000;
-pub const USER_STACK_PAGES: u64 = 16;
 pub const FB_VADDR: u64 = 0x1_0000_0000;
 
 pub const PTE_P: u64 = 1;
@@ -89,7 +89,7 @@ pub fn kernel_pml4() -> u64 {
 
 pub fn init(bi: &BootInfo) {
     if arch::nx_enabled() {
-        *NX.get() = 1 << 63;
+        *NX.get() = PTE_NX;
     }
     let mut regions = 0;
     for r in &bi.mem[..bi.mem_count as usize] {
@@ -195,6 +195,19 @@ pub fn user_range_ok(pml4: u64, ptr: u64, len: u64, write: bool) -> bool {
 }
 
 /// Free every page of the lower half (except device memory) and the tables.
+/// How many frames `pml4`'s user half uses for page tables, itself included.
+pub fn table_frames(pml4: u64) -> u64 {
+    let present = |e: &u64| e & PTE_P != 0;
+    let mut n = 1;
+    for &l4 in table(pml4)[..256].iter().filter(|e| present(e)) {
+        n += 1;
+        for &l3 in table(l4 & ADDR).iter().filter(|e| present(e)) {
+            n += 1 + table(l3 & ADDR).iter().filter(|e| present(e)).count() as u64;
+        }
+    }
+    n
+}
+
 pub fn free_address_space(pml4: u64) {
     for &l4 in &table(pml4)[..256] {
         if l4 & PTE_P == 0 {

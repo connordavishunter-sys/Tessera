@@ -535,8 +535,52 @@ fn init_syscall() {
     wrmsr(EFER, rdmsr(EFER) | EFER_SCE);
 }
 
+// ---------------------------------------------------------------------------
+// Randomness, for load addresses
+// ---------------------------------------------------------------------------
+
+static RNG: KCell<u64> = KCell::new(0);
+static HAS_RDRAND: KCell<bool> = KCell::new(false);
+
+fn rdrand() -> Option<u64> {
+    let (v, ok): (u64, u8);
+    unsafe { asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+    (ok != 0).then_some(v)
+}
+
+/// Use RDRAND if the CPU has it. Without it the numbers come from the TSC
+/// alone: they differ from boot to boot and load to load, but someone who
+/// can time the boot closely could narrow them down.
+fn init_random() {
+    #[allow(unused_unsafe)]
+    let ecx = unsafe { core::arch::x86_64::__cpuid(1).ecx };
+    *HAS_RDRAND.get() = ecx & (1 << 30) != 0 && rdrand().is_some();
+    *RNG.get() = rdtsc();
+    let source = if *HAS_RDRAND.get() { "RDRAND" } else { "the TSC (no RDRAND on this CPU)" };
+    kprintln!("kiln: task load addresses are random, from {}", source);
+}
+
+/// A random 64-bit number.
+pub fn random() -> u64 {
+    if *HAS_RDRAND.get() {
+        for _ in 0..10 {
+            if let Some(v) = rdrand() {
+                return v;
+            }
+        }
+    }
+    // splitmix64, with the TSC stirred in on every call.
+    let s = RNG.get();
+    *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_add(rdtsc().rotate_left(29));
+    let mut z = *s;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 pub fn init() {
     init_protection();
+    init_random();
     init_gdt();
     init_idt();
     init_syscall();

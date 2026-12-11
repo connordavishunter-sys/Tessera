@@ -541,6 +541,7 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
         cpu_ns: t.cpu_ns,
         restarts: t.restarts,
         user_pages: t.user_pages,
+        base: t.base,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
@@ -558,6 +559,7 @@ fn sysinfo(uptr: u64) -> u64 {
         ipc_messages: k.ipc_messages,
         syscalls: k.syscalls,
         max_tasks: MAX_TASKS as u64,
+        table_frames: k.tasks[1..].iter().filter(|t| t.pml4 != 0).map(|t| mm::table_frames(t.pml4)).sum(),
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }

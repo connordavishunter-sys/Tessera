@@ -133,22 +133,25 @@ def check(cond, msg, output=None):
 
 
 def ps(m):
-    """Run `ps` and return {name: (tid, state, pages, restarts)}."""
+    """Run `ps` and return {name: (tid, state, pages, restarts, base)}."""
     out = m.run("ps")
     rows = {}
     for line in out.split("\n"):
-        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+[\d.]+\s+(\d+)\s+(\d+)\s*$", line)
+        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+[\d.]+\s+(\d+)\s+(\d+)\s+0x([0-9a-f]+)\s*$", line)
         if f:
-            rows[f[2]] = (int(f[1]), f[3], int(f[4]), int(f[5]))
+            rows[f[2]] = (int(f[1]), f[3], int(f[4]), int(f[5]), int(f[6], 16))
     check(rows, "ps printed no task rows", out)
     return rows
 
 
 def free_kib(m):
+    """Free memory plus what tasks' page tables use: how many table frames
+    a task needs depends on where its image landed, so reloading a task
+    changes free memory alone, but not this."""
     out = m.run("stats")
-    f = re.search(r"memory\s+(\d+) KiB free of (\d+) KiB", out)
+    f = re.search(r"memory\s+(\d+) KiB free of (\d+) KiB .*, (\d+) KiB in task page tables", out)
     check(f, "stats printed no memory line", out)
-    return int(f[1])
+    return int(f[1]) + int(f[3])
 
 
 # ---------------------------------------------------------------------------
@@ -159,10 +162,13 @@ def free_kib(m):
 def test_boot(m, st):
     m.expect(r"kiln: microkernel booting", timeout=st.boot_timeout)
     m.expect(r"kiln: NX on, SMEP on, SMAP on, kernel write protection on")
+    m.expect(r"kiln: task load addresses are random, from (RDRAND|the TSC)")
     m.expect(r"kiln: GDT/TSS/IDT loaded, syscall/sysret on")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
+    st.boot_bases = {}
     for task in ("console", "ping", "glaze"):
-        m.expect(rf"kiln: started task \d+ '{task}'")
+        f = m.expect(rf"kiln: started task \d+ '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
+        st.boot_bases[task] = int(f[1], 16)
     m.expect(r"kiln: starting scheduler")
     m.expect(r"Type 'help' for a list of commands\.")
     m.expect(re.escape(PROMPT))
@@ -205,6 +211,53 @@ def test_ps(m, st):
         check(rows[name][:2] == (tid, state), f"ps '{name}' is {rows[name][:2]}, expected {(tid, state)}")
         check(rows[name][3] == 0, f"'{name}' already restarted {rows[name][3]} times")
     st.glaze_pages = rows["glaze"][2]
+
+
+# Where a KX image may start: from USER_BASE to 1 MiB below the stack top,
+# minus the image itself.
+USER_BASE = 0x40_0000
+IMAGE_LIMIT = 0x8000_0000 - 0x10_0000
+
+
+def glaze_base(m):
+    """glaze's own idea of where its image starts (`stats`)."""
+    out = m.run("stats")
+    f = re.search(r"glaze image\s+at 0x([0-9a-f]+)", out)
+    check(f, "stats printed no image line", out)
+    return int(f[1], 16)
+
+
+def test_load_bases(m, st):
+    """Every task's image is at its own random page-aligned base, and the
+    program really runs there."""
+    rows = ps(m)
+    bases = {name: row[4] for name, row in rows.items() if name != "idle"}
+    for name, base in bases.items():
+        check(base % 4096 == 0, f"'{name}' base {base:#x} is not page-aligned")
+        check(USER_BASE <= base and base + rows[name][2] * 4096 <= IMAGE_LIMIT + 256 * 4096,
+              f"'{name}' base {base:#x} is outside the image area")
+    for name, base in st.boot_bases.items():
+        check(bases[name] == base, f"ps shows '{name}' at {bases[name]:#x}, the kernel log {base:#x}")
+    # Eight tasks (four running the same program) in ~500,000 slots: a
+    # repeat would mean the bases aren't random.
+    check(len(set(bases.values())) == len(bases), f"two tasks share a base: {bases}")
+    check(USER_BASE not in bases.values(), f"a task is at the link address: {bases}")
+    check(glaze_base(m) == bases["glaze"], f"glaze sees itself at {glaze_base(m):#x}, ps at {bases['glaze']:#x}")
+    st.glaze_base = bases["glaze"]
+
+
+def in_glaze(st, addr):
+    return st.glaze_base <= addr < st.glaze_base + st.glaze_pages * 4096
+
+
+def expect_new_glaze_base(m, st, why, restart):
+    f = m.expect(r"kiln: restarted task 3 'glaze' at 0x([0-9a-f]+)\s")
+    m.expect(rf"\[glaze restarted by the kernel, restart #{restart}\]")
+    m.expect(re.escape(PROMPT))
+    base = int(f[1], 16)
+    check(base != st.glaze_base, f"glaze restarted ({why}) at the same base {base:#x}")
+    check(glaze_base(m) == base, f"glaze sees itself at {glaze_base(m):#x}, the kernel loaded it at {base:#x}")
+    st.glaze_base = base
 
 
 def test_handles(m, st):
@@ -432,9 +485,7 @@ def test_crash_restarts_glaze(m, st):
     m.type("crash kernel\r")
     m.expect(r"reading kernel memory at 0xffffffff80000000")
     m.expect(r"kiln: task 3 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
-    m.expect(r"kiln: restarted task 3 'glaze'")
-    m.expect(r"\[glaze restarted by the kernel, restart #1\]")
-    m.expect(re.escape(PROMPT))
+    expect_new_glaze_base(m, st, "after a crash", 1)
     check("isolation is broken" not in m.text(), "user mode read kernel memory")
     rows = ps(m)
     check(rows["glaze"][3] == 1, f"glaze restarts = {rows['glaze'][3]}, expected 1")
@@ -444,36 +495,52 @@ def test_crash_restarts_glaze(m, st):
 def test_exit_restarts_glaze(m, st):
     m.type("exit\r")
     m.expect(r"bye \(the kernel will restart me\)")
-    m.expect(r"kiln: restarted task 3 'glaze'")
-    m.expect(r"\[glaze restarted by the kernel, restart #2\]")
-    m.expect(re.escape(PROMPT))
+    expect_new_glaze_base(m, st, "after exit", 2)
 
 
 def test_nx_stack(m, st):
     m.type("crash nx\r")
     m.expect(r"jumping to code on the stack at 0x7fff")
     m.expect(r"kiln: task 3 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
-    m.expect(r"\[glaze restarted by the kernel, restart #3\]")
-    m.expect(re.escape(PROMPT))
+    expect_new_glaze_base(m, st, "after an NX fault", 3)
     check("NX is not enforced" not in m.text(), "user code ran from the stack")
 
 
 def test_wx_text(m, st):
     m.type("crash wx\r")
-    m.expect(r"writing to my own code at (0x4[0-9a-f]+)")
-    m.expect(r"kiln: task 3 'glaze' killed: page fault .*\(protection violation on write at 0x4[0-9a-f]+\)")
-    m.expect(r"\[glaze restarted by the kernel, restart #4\]")
-    m.expect(re.escape(PROMPT))
+    f = m.expect(r"writing to my own code at 0x([0-9a-f]+)\.\.\.")
+    check(in_glaze(st, int(f[1], 16)), f"glaze's code at {f[1]} is outside its image at {st.glaze_base:#x}")
+    m.expect(rf"kiln: task 3 'glaze' killed: page fault .*\(protection violation on write at 0x{f[1]}\)")
+    expect_new_glaze_base(m, st, "after a W^X fault", 4)
     check("text is writable" not in m.text(), "user code wrote to its own text")
+
+
+def nx_image_data(m, st, kind, what, restart):
+    """Data in the image (read-only or writable) is mapped without execute
+    permission."""
+    m.type(f"crash {kind}\r")
+    f = m.expect(rf"jumping to {what} data at 0x([0-9a-f]+)\.\.\.")
+    check(in_glaze(st, int(f[1], 16)), f"glaze's {what} data at {f[1]} is outside its image at {st.glaze_base:#x}")
+    m.expect(rf"kiln: task 3 'glaze' killed: page fault at rip=0x{f[1]} \(instruction fetch from non-executable page")
+    expect_new_glaze_base(m, st, f"after an NX fault in {what} data", restart)
+    check("it is executable" not in m.text(), f"user code ran from {what} data")
+
+
+def test_nx_rodata(m, st):
+    nx_image_data(m, st, "rodata", "read-only", 5)
+
+
+def test_nx_data(m, st):
+    nx_image_data(m, st, "data", "writable", 6)
 
 
 def test_int80_is_gone(m, st):
     # Every system call so far went through `syscall`; the old `int 0x80`
     # gate must no longer be reachable from user mode (#GP, error = vector*8+2).
     m.type("crash int80\r")
-    m.expect(r"kiln: task 3 'glaze' killed: general protection fault at rip=0x4[0-9a-f]+ \(error code 0x402\)")
-    m.expect(r"\[glaze restarted by the kernel, restart #5\]")
-    m.expect(re.escape(PROMPT))
+    f = m.expect(r"kiln: task 3 'glaze' killed: general protection fault at rip=0x([0-9a-f]+) \(error code 0x402\)")
+    check(in_glaze(st, int(f[1], 16)), f"the fault at rip={f[1]} is outside glaze's image at {st.glaze_base:#x}")
+    expect_new_glaze_base(m, st, "after int 0x80", 7)
     check("int 0x80 still works" not in m.text(), "int 0x80 still enters the kernel")
 
 
@@ -876,6 +943,7 @@ TESTS = [
     test_ctrl_c_cancels_line,
     test_help,
     test_ps,
+    test_load_bases,
     test_handles,
     test_stats,
     test_ping_ipc,
@@ -889,6 +957,8 @@ TESTS = [
     test_exit_restarts_glaze,
     test_nx_stack,
     test_wx_text,
+    test_nx_rodata,
+    test_nx_data,
     test_int80_is_gone,
     test_ipc_after_restarts,
     test_no_leak_across_restarts,

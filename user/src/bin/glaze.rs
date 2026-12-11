@@ -273,6 +273,8 @@ fn help() {
     println!("                    kernel  read kernel memory (default)");
     println!("                    nx      run code on the stack (NX)");
     println!("                    wx      write to my own code (read-only text)");
+    println!("                    rodata  run read-only data (NX)");
+    println!("                    data    run writable data (NX)");
     println!("                    int80   use the removed int 0x80 syscall gate");
     println!("  exit            exit glaze (it gets restarted)");
     println!("  reboot          reset the machine");
@@ -282,7 +284,7 @@ fn help() {
 fn ps() {
     let mut si = SysInfo::default();
     sysinfo(&mut si);
-    println!("\x1b[1m TID  NAME        STATE           CPU%  PAGES  RESTARTS\x1b[0m");
+    println!("\x1b[1m TID  NAME        STATE           CPU%  PAGES  RESTARTS  BASE\x1b[0m");
     for tid in 0..si.max_tasks {
         let mut t = TaskInfo::default();
         if task_info(tid, &mut t) != 0 || t.state == TASK_FREE {
@@ -292,14 +294,15 @@ fn ps() {
         let name = core::str::from_utf8(&t.name[..len]).unwrap_or("?");
         let pct = t.cpu_ns * 1000 / si.uptime_ns.max(1);
         println!(
-            " {:>3}  {:<10}  {:<14} {:>3}.{}  {:>5}  {:>8}",
+            " {:>3}  {:<10}  {:<14} {:>3}.{}  {:>5}  {:>8}  {:#x}",
             tid,
             name,
             task_state_name(t.state),
             pct / 10,
             pct % 10,
             t.user_pages,
-            t.restarts
+            t.restarts,
+            t.base
         );
     }
 }
@@ -311,14 +314,16 @@ fn stats() {
     println!("uptime        {}.{:03} s (TSC {} MHz)", ms / 1000, ms % 1000, si.tsc_hz / 1_000_000);
     println!("timer irqs    {} (tickless: only when a timeout or time slice is due)", si.timer_irqs);
     println!(
-        "memory        {} KiB free of {} KiB ({} MiB)",
+        "memory        {} KiB free of {} KiB ({} MiB), {} KiB in task page tables",
         si.free_frames * 4,
         si.total_frames * 4,
-        si.total_frames / 256
+        si.total_frames / 256,
+        si.table_frames * 4
     );
     println!("ctx switches  {}", si.ctx_switches);
     println!("ipc messages  {}", si.ipc_messages);
     println!("syscalls      {}", si.syscalls);
+    println!("glaze image   at {:#x} (as glaze sees it)", image_base());
 }
 
 fn ping(n: u64) {
@@ -666,12 +671,30 @@ fn crash(what: &str) {
             unsafe { core::ptr::write_volatile(addr, 0xC3) };
             println!("wrote to code?! text is writable");
         }
+        "rodata" => {
+            // A `ret` instruction in read-only data: harmless if it runs.
+            static RET: [u8; 1] = [0xC3];
+            let code = core::hint::black_box(&RET);
+            println!("jumping to read-only data at {:#x}...", code.as_ptr() as u64);
+            let f: extern "C" fn() = unsafe { core::mem::transmute(code.as_ptr()) };
+            f();
+            println!("ran read-only data?! it is executable");
+        }
+        "data" => {
+            // A `ret` instruction in writable data: harmless if it runs.
+            static RET: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xC3);
+            let code = core::hint::black_box(RET.as_ptr());
+            println!("jumping to writable data at {:#x}...", code as u64);
+            let f: extern "C" fn() = unsafe { core::mem::transmute(code) };
+            f();
+            println!("ran writable data?! it is executable");
+        }
         "int80" => {
             println!("trying the old int 0x80 system call gate...");
             unsafe { core::arch::asm!("int 0x80", in("rax") SYS_YIELD) };
             println!("int 0x80 still works?! the gate should be gone");
         }
-        _ => println!("crash: unknown kind '{}' (kernel, nx, wx or int80)", what),
+        _ => println!("crash: unknown kind '{}' (kernel, nx, wx, rodata, data or int80)", what),
     }
 }
 

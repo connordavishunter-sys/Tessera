@@ -122,6 +122,16 @@ pub fn irq_register(irq: u64, h: u64) -> u64 {
     syscall(SYS_IRQ_REGISTER, irq, h)
 }
 
+/// Where this program's image starts in memory. The kernel picks a new
+/// random base each time it loads a task, and relocates the image's
+/// pointers to match; this reads the address of the image's first byte.
+pub fn image_base() -> u64 {
+    unsafe extern "C" {
+        static __image_base: u8; // defined by user/pie.ld
+    }
+    &raw const __image_base as u64
+}
+
 pub fn task_info(tid: u64, info: &mut TaskInfo) -> u64 {
     syscall(SYS_TASK_INFO, tid, info as *mut _ as u64)
 }

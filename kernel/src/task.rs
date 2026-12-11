@@ -1,13 +1,13 @@
-//! Tasks, the round-robin scheduler, ELF loading and task death/restart.
+//! Tasks, the round-robin scheduler, KX loading and task death/restart.
 
 use crate::KCell;
 use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
-use crate::mm::{self, PAGE, PTE_NX, PTE_U, PTE_W};
+use crate::mm::{self, PAGE, PTE_U, PTE_W};
 use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
 use crate::trace;
+use abi::kx;
 use abi::{Framebuffer, Message, TraceEvent, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
-use core::mem::size_of;
 
 pub const MAX_TASKS: usize = 16;
 
@@ -23,11 +23,12 @@ pub const TID_WASM: usize = 8;
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
 
-static CONSOLE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/console"));
-static PING_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/ping"));
-static GLAZE_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/glaze"));
-static FILTER_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/filter"));
-static WASM_ELF: &[u8] = include_bytes!(concat!(env!("USER_BIN_DIR"), "/wasm"));
+// The boot programs, as KX images.
+static CONSOLE_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/console.kx"));
+static PING_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/ping.kx"));
+static GLAZE_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/glaze.kx"));
+static FILTER_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/filter.kx"));
+static WASM_KX: &[u8] = include_bytes!(concat!(env!("USER_KX_DIR"), "/wasm.kx"));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -58,6 +59,8 @@ pub struct Task {
     /// Respawn automatically when it dies.
     pub restart: bool,
     pub image: &'static [u8],
+    /// Where this load of the image went.
+    pub base: u64,
 
     // IPC state
     pub handles: [Handle; MAX_HANDLES],
@@ -105,6 +108,7 @@ impl Task {
         driver: false,
         restart: false,
         image: &[],
+        base: 0,
         handles: [Handle::FREE; MAX_HANDLES],
         msg: Message::new(0),
         target: NOBODY,
@@ -232,81 +236,70 @@ fn init_kstack(tid: usize, tf: TrapFrame) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// ELF loading
+// KX loading
 // ---------------------------------------------------------------------------
 
-fn rd<T: Copy>(b: &[u8], off: usize) -> Option<T> {
-    if off + size_of::<T>() > b.len() {
-        return None;
-    }
-    Some(unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const T) })
+/// Images go between `USER_BASE` and the lowest a stack can reach (256
+/// pages below its top), so the largest image KX allows fits.
+const IMAGE_LIMIT: u64 = mm::USER_STACK_TOP - 0x10_0000;
+const _: () = assert!(IMAGE_LIMIT - mm::USER_BASE == kx::MAX_IMAGE as u64);
+
+/// What loading an image produced.
+struct Loaded {
+    base: u64,
+    entry: u64,
+    stack_pages: u64,
 }
 
-/// Load a static ELF executable into `pml4`. Returns the entry point.
-fn load_elf(pml4: u64, img: &[u8], pages: &mut u64) -> Option<u64> {
-    if img.get(0..4)? != b"\x7fELF" || img[4] != 2 || rd::<u16>(img, 18)? != 0x3E {
-        return None;
-    }
-    let entry: u64 = rd(img, 24)?;
-    let phoff: u64 = rd(img, 32)?;
-    let phentsize: u16 = rd(img, 54)?;
-    let phnum: u16 = rd(img, 56)?;
-    for i in 0..phnum as usize {
-        let ph = phoff as usize + i * phentsize as usize;
-        if rd::<u32>(img, ph)? != 1 {
-            continue; // not PT_LOAD
-        }
-        let flags: u32 = rd(img, ph + 4)?;
-        let off: u64 = rd(img, ph + 8)?;
-        let va: u64 = rd(img, ph + 16)?;
-        let filesz: u64 = rd(img, ph + 32)?;
-        let memsz: u64 = rd(img, ph + 40)?;
-        if va < mm::USER_BASE || va.checked_add(memsz)? > mm::USER_STACK_TOP - 0x10_0000 {
-            return None;
-        }
-        let (writable, exec) = (flags & 2 != 0, flags & 1 != 0);
-        let data = img.get(off as usize..(off + filesz) as usize)?;
-
-        let mut page = va & !(PAGE - 1);
-        while page < va + memsz {
-            let pa = match mm::lookup(pml4, page) {
-                // A page shared with an earlier segment gets both segments'
-                // permissions.
-                Some(pte) => {
-                    let pa = mm::pte_addr(pte);
-                    let mut f = pte & (0xFFF | PTE_NX);
-                    if writable {
-                        f |= PTE_W;
-                    }
-                    if exec {
-                        f &= !PTE_NX;
-                    }
-                    mm::map(pml4, page, pa, f);
-                    pa
-                }
-                None => {
-                    let pa = mm::alloc_frame()?;
-                    let f = PTE_U | if writable { PTE_W } else { 0 } | if exec { 0 } else { mm::nx() };
-                    if !mm::map(pml4, page, pa, f) {
-                        mm::free_frame(pa);
-                        return None;
-                    }
-                    *pages += 1;
-                    pa
-                }
+/// Validate a KX image and load it into `pml4` at a random page-aligned
+/// base. Everything allocated is mapped into `pml4`, so on failure the
+/// caller frees it all at once.
+fn load_kx(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'static str> {
+    let k = kx::validate(img).map_err(|e| e.message())?;
+    let slots = (IMAGE_LIMIT - mm::USER_BASE - k.image_size as u64) / PAGE + 1;
+    let base = mm::USER_BASE + arch::random() % slots * PAGE;
+    for s in k.segments() {
+        let data = k.segment_data(&s);
+        let flags = PTE_U
+            | match s.perm {
+                kx::PERM_RX => 0,
+                kx::PERM_RW => PTE_W | mm::nx(),
+                _ => mm::nx(),
             };
-            // Copy the part of the file data that falls into this page.
-            let start = page.max(va);
-            let end = (page + PAGE).min(va + filesz);
-            if start < end {
-                let src = &data[(start - va) as usize..(end - va) as usize];
-                let dst = mm::p2v::<u8>(pa + (start - page));
-                unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+        // Validation guarantees page-aligned segments that don't overlap.
+        for off in (0..s.mem_size as usize).step_by(PAGE as usize) {
+            let pa = mm::alloc_frame().ok_or("out of memory")?;
+            if !mm::map(pml4, base + s.addr as u64 + off as u64, pa, flags) {
+                mm::free_frame(pa);
+                return Err("out of memory");
             }
-            page += PAGE;
+            *pages += 1;
+            if off < data.len() {
+                let src = &data[off..data.len().min(off + PAGE as usize)];
+                unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), mm::p2v::<u8>(pa), src.len()) };
+            }
         }
     }
-    Some(entry)
+    // Each relocation adds the base to the 8 bytes at an image offset.
+    // Validation put each inside a segment's file bytes, so their pages are
+    // mapped; they're written through the direct map, read-only or not.
+    for off in k.relocs() {
+        let va = base + off as u64;
+        let byte = |i: u64| -> *mut u8 {
+            let at = va + i;
+            let pte = mm::lookup(pml4, at & !(PAGE - 1)).expect("relocation outside the image");
+            mm::p2v::<u8>(mm::pte_addr(pte) + (at & (PAGE - 1)))
+        };
+        let mut v = [0u8; 8];
+        for i in 0..8 {
+            v[i] = unsafe { *byte(i as u64) };
+        }
+        let v = u64::from_le_bytes(v).wrapping_add(base).to_le_bytes();
+        for i in 0..8 {
+            unsafe { *byte(i as u64) = v[i] };
+        }
+    }
+    Ok(Loaded { base, entry: base + k.entry as u64, stack_pages: k.stack_pages as u64 })
 }
 
 // ---------------------------------------------------------------------------
@@ -347,8 +340,8 @@ extern "C" fn idle_loop() -> ! {
     }
 }
 
-/// (Re)create user task `tid` from its ELF image. On failure nothing is
-/// left allocated and `pml4` is 0.
+/// (Re)create user task `tid` from its KX image, at a new random base. On
+/// failure nothing is left allocated and `pml4` is 0.
 fn load_user(tid: usize) -> bool {
     let t = &mut k().tasks[tid];
     t.msg = Message::new(0);
@@ -356,12 +349,19 @@ fn load_user(tid: usize) -> bool {
     t.cpu_ns = 0;
     t.user_pages = 0;
     t.pml4 = 0;
+    t.base = 0;
     let Some(pml4) = mm::new_address_space() else { return false };
-    let Some(entry) = build_user_image(pml4, t.image, &mut t.user_pages) else {
-        kprintln!("kiln: could not load '{}' (bad ELF image or out of memory)", name(tid));
-        mm::free_address_space(pml4);
-        t.user_pages = 0;
-        return false;
+    let entry = match build_user_image(pml4, t.image, &mut t.user_pages) {
+        Ok(l) => {
+            t.base = l.base;
+            l.entry
+        }
+        Err(why) => {
+            kprintln!("kiln: could not load '{}': {}", name(tid), why);
+            mm::free_address_space(pml4);
+            t.user_pages = 0;
+            return false;
+        }
     };
     t.pml4 = pml4;
     let tf = TrapFrame {
@@ -381,17 +381,17 @@ fn load_user(tid: usize) -> bool {
 
 /// Load the program and its stack into `pml4`. Everything allocated is
 /// mapped into `pml4`, so on failure the caller frees it all at once.
-fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Option<u64> {
-    let entry = load_elf(pml4, img, pages)?;
-    for i in 1..=mm::USER_STACK_PAGES {
-        let f = mm::alloc_frame()?;
+fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'static str> {
+    let l = load_kx(pml4, img, pages)?;
+    for i in 1..=l.stack_pages {
+        let f = mm::alloc_frame().ok_or("out of memory")?;
         if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W | mm::nx()) {
             mm::free_frame(f);
-            return None;
+            return Err("out of memory");
         }
         *pages += 1;
     }
-    Some(entry)
+    Ok(l)
 }
 
 fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bool) {
@@ -403,20 +403,20 @@ fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bo
     if !load_user(tid) {
         panic!("failed to start task '{}'", name);
     }
-    kprintln!("kiln: started task {} '{}' ({} pages)", tid, name, t.user_pages);
+    kprintln!("kiln: started task {} '{}' ({} pages) at {:#x}", tid, name, t.user_pages, t.base);
 }
 
 pub fn init(fb: Framebuffer) {
     init_guard_pages();
     k().fb = Some(fb);
     spawn_idle();
-    spawn(TID_CONSOLE, "console", CONSOLE_ELF, true, true);
-    spawn(TID_PING, "ping", PING_ELF, false, true);
-    spawn(TID_GLAZE, "glaze", GLAZE_ELF, false, true);
+    spawn(TID_CONSOLE, "console", CONSOLE_KX, true, true);
+    spawn(TID_PING, "ping", PING_KX, false, true);
+    spawn(TID_GLAZE, "glaze", GLAZE_KX, false, true);
     for (tid, name) in TID_FILTERS {
-        spawn(tid, name, FILTER_ELF, false, true);
+        spawn(tid, name, FILTER_KX, false, true);
     }
-    spawn(TID_WASM, "wasm", WASM_ELF, false, true);
+    spawn(TID_WASM, "wasm", WASM_KX, false, true);
 }
 
 /// Enter the first task (idle); interrupts take it from there.
@@ -615,7 +615,7 @@ fn reap() {
             kk.tasks[tid].restarts += 1;
             if load_user(tid) {
                 cap::owner_restarted(tid);
-                kprintln!("kiln: restarted task {} '{}'", tid, name(tid));
+                kprintln!("kiln: restarted task {} '{}' at {:#x}", tid, name(tid), kk.tasks[tid].base);
                 continue;
             }
             kprintln!("kiln: could not restart task {} '{}'", tid, name(tid));

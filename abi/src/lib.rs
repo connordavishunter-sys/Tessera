@@ -183,6 +183,8 @@ pub struct TaskInfo {
     pub cpu_ns: u64,
     pub restarts: u64,
     pub user_pages: u64,
+    /// Where the task's program image starts (each load picks a new one).
+    pub base: u64,
 }
 
 /// `task_info` argument naming the calling task itself.
@@ -227,6 +229,10 @@ pub struct SysInfo {
     pub ipc_messages: u64,
     pub syscalls: u64,
     pub max_tasks: u64,
+    /// Frames holding user address spaces' page tables. How many a task
+    /// needs depends on where its image landed, so free memory alone
+    /// changes when a task is reloaded; free + table frames doesn't.
+    pub table_frames: u64,
 }
 
 /// Framebuffer mapping returned to the console driver.

@@ -511,9 +511,9 @@ const PROGRAMS: [&str; 5] = ["console", "ping", "glaze", "filter", "wasm"];
 
 fn pie_dir() -> std::path::PathBuf {
     let dir = std::env::var("KX_PIE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/target-pie/x86_64-unknown-none/release")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/target/x86_64-unknown-none/release")
     });
-    assert!(dir.join("glaze").exists(), "{} has no PIE builds: run `make kx` first", dir.display());
+    assert!(dir.join("glaze").exists(), "{} has no user programs: run `make user` first", dir.display());
     dir
 }
 
@@ -558,11 +558,10 @@ fn elf2kx_refusals() {
     let elf = std::fs::read(pie_dir().join("ping")).unwrap();
     let err = |b: &[u8], opts: &kx::Options| kx::elf2kx(b, opts).unwrap_err();
     assert!(err(&elf, &kx::Options::default()).contains("no .kx.manifest"));
-    // The fixed-address build the kernel loads today.
-    let fixed = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/target/x86_64-unknown-none/release/ping");
-    if let Ok(f) = std::fs::read(fixed) {
-        assert!(err(&f, &no_manifest()).contains("ET_EXEC"));
-    }
+    // A fixed-address executable (e_type ET_EXEC).
+    let mut fixed = elf.clone();
+    fixed[0x10] = 2;
+    assert!(err(&fixed, &no_manifest()).contains("ET_EXEC"));
     // Make the code segment writable as well as executable.
     let phoff = kx::u64_at(&elf, 0x20).unwrap() as usize;
     let (phentsize, phnum) = (kx::u16_at(&elf, 0x36).unwrap() as usize, kx::u16_at(&elf, 0x38).unwrap() as usize);
