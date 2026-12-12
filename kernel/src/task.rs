@@ -21,6 +21,7 @@ pub const TID_FILTERS: [(usize, &str); 4] = [(4, "upper"), (5, "rev"), (6, "grep
 pub const TID_WASM: usize = 8;
 pub const TID_EDU: usize = 9;
 pub const TID_XHCI: usize = 10;
+pub const TID_ACPI: usize = 11;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -54,9 +55,16 @@ pub struct Task {
     /// PCI task: may claim PCI devices, map their BARs, get their MSI and
     /// allocate DMA memory.
     pub pci: bool,
-    /// Bytes used in its BAR and DMA windows (mm::MMIO_VADDR, DMA_VADDR).
+    /// ACPI task: may map firmware memory, use I/O ports outside the
+    /// kernel's and the console's, reach any PCI function's configuration
+    /// space and take the SCI.
+    pub acpi: bool,
+    /// Bytes used in its BAR, DMA, heap and firmware windows
+    /// (mm::MMIO_VADDR, DMA_VADDR, HEAP_VADDR, PHYS_VADDR).
     pub mmio_used: u64,
     pub dma_used: u64,
+    pub heap_used: u64,
+    pub phys_used: u64,
     /// Respawn automatically when it dies.
     pub restart: bool,
     pub image: &'static [u8],
@@ -108,8 +116,11 @@ impl Task {
         ksp: 0,
         driver: false,
         pci: false,
+        acpi: false,
         mmio_used: 0,
         dma_used: 0,
+        heap_used: 0,
+        phys_used: 0,
         restart: false,
         image: &[],
         base: 0,
@@ -147,6 +158,8 @@ pub struct Kernel {
     /// the timer then just goes off early, and `expire_timeouts` recomputes it.
     pub next_deadline: u64,
     pub timer_irqs: u64,
+    /// Interrupts on the ACPI SCI's line (a storm shows here).
+    pub sci_irqs: u64,
     pub ctx_switches: u64,
     pub ipc_messages: u64,
     pub syscalls: u64,
@@ -164,6 +177,7 @@ static K: KCell<Kernel> = KCell::new(Kernel {
     timer_at: NEVER,
     next_deadline: NEVER,
     timer_irqs: 0,
+        sci_irqs: 0,
     ctx_switches: 0,
     ipc_messages: 0,
     syscalls: 0,
@@ -357,6 +371,8 @@ fn load_user(tid: usize) -> bool {
     t.base = 0;
     t.mmio_used = 0;
     t.dma_used = 0;
+    t.heap_used = 0;
+    t.phys_used = 0;
     let Some(pml4) = mm::new_address_space() else { return false };
     let entry = match build_user_image(pml4, t.image, &mut t.user_pages) {
         Ok(l) => {
@@ -446,6 +462,8 @@ pub fn init(bi: &BootInfo) {
     spawn_with(TID_EDU, "edu", module(bi, "edu"), false, true, true);
     // The USB driver: PCI only; it types into the console through IPC.
     spawn_with(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
+    k().tasks[TID_ACPI].acpi = true;
+    spawn_with(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
 }
 
 /// Enter the first task (idle); interrupts take it from there.
@@ -709,9 +727,12 @@ fn wake_blocked_on(tid: usize, senders: bool) {
 
 /// Unbind the interrupts bound to `tid`'s endpoints (it won't come back).
 fn release_irqs(tid: usize) {
-    for b in k().irq_ep.iter_mut() {
+    for (irq, b) in k().irq_ep.iter_mut().enumerate() {
         if b.is_some_and(|ep| cap::endpoint(ep as usize).owner == tid) {
             *b = None;
+            if crate::arch::irq_is_level(irq as u8) {
+                crate::arch::irq_mask(irq as u8); // nobody left to service it
+            }
         }
     }
 }

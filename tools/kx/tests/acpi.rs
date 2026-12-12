@@ -29,6 +29,8 @@ fn lenovo_madt() {
     assert_eq!(m.overrides().len(), 2);
     assert_eq!(m.isa_route(0), IsaRoute { gsi: 2, polarity: Polarity::High, trigger: Trigger::Edge });
     assert_eq!(m.isa_route(9), IsaRoute { gsi: 9, polarity: Polarity::High, trigger: Trigger::Level });
+    // The SCI is on IRQ 9: its override says level, active high.
+    assert_eq!(m.sci_route(9), IsaRoute { gsi: 9, polarity: Polarity::High, trigger: Trigger::Level });
     // No override: identity, active high, edge.
     assert_eq!(m.isa_route(1), IsaRoute { gsi: 1, polarity: Polarity::High, trigger: Trigger::Edge });
     assert_eq!(m.isa_route(4), IsaRoute { gsi: 4, polarity: Polarity::High, trigger: Trigger::Edge });
@@ -118,6 +120,24 @@ fn override_flags() {
     fix_checksum(&mut t);
     let m = parse_madt(&t).unwrap();
     assert_eq!(m.isa_route(9), IsaRoute { gsi: 9, polarity: Polarity::Low, trigger: Trigger::Edge });
+    assert_eq!(m.sci_route(9), IsaRoute { gsi: 9, polarity: Polarity::Low, trigger: Trigger::Edge });
+}
+
+#[test]
+fn sci_defaults_to_level_low() {
+    let mut t = table("lenovo-APIC.bin");
+    let mut off = 44;
+    while !(t[off] == 2 && t[off + 3] == 9) {
+        off += t[off + 1] as usize;
+    }
+    // "Conforms to the bus": an ISA IRQ is edge/high, but the SCI is level/low.
+    t[off + 8..off + 10].copy_from_slice(&0u16.to_le_bytes());
+    fix_checksum(&mut t);
+    let m = parse_madt(&t).unwrap();
+    assert_eq!(m.isa_route(9), IsaRoute { gsi: 9, polarity: Polarity::High, trigger: Trigger::Edge });
+    assert_eq!(m.sci_route(9), IsaRoute { gsi: 9, polarity: Polarity::Low, trigger: Trigger::Level });
+    // No override for the IRQ at all: the same, on GSI = IRQ.
+    assert_eq!(m.sci_route(10), IsaRoute { gsi: 10, polarity: Polarity::Low, trigger: Trigger::Level });
 }
 
 #[test]

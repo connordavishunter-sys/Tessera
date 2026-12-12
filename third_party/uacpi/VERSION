@@ -1,0 +1,4 @@
+uACPI 7.0.0 (https://github.com/uACPI/uACPI, MIT licence, see LICENSE)
+from https://github.com/uACPI/uACPI/archive/refs/tags/7.0.0.tar.gz
+sha256 4ccdb4c06d06c54116920eb861adf3a87efd3285c762e2e6f3529b52c6d20fa5
+Only include/ and source/ are kept, unchanged.

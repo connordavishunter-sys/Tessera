@@ -67,7 +67,7 @@ pub fn reset() -> ! {
 pub fn power_off() -> u64 {
     let Some(f) = acpi::fadt() else { return abi::E_UNSUPPORTED };
     let (Some(pm1a), true) = (f.pm1a_cnt, acpi::is_qemu()) else {
-        kprintln!("kiln: power off needs ACPI's \\_S5 sleep type, which needs AML (not supported yet)");
+        kprintln!("kiln: power off needs ACPI's \\_S5 sleep type, from the ACPI server (the kernel knows only QEMU's)");
         return abi::E_UNSUPPORTED;
     };
     const SLP_EN: u16 = 1 << 13;

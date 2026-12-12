@@ -246,6 +246,22 @@ def usb_polled(esp):
     return Boot(check, monitor=True, xhci="qemu-xhci,id=xhci", usb_keyboard=True)
 
 
+def power_button(esp):
+    """The power button (QEMU's system_powerdown): an ACPI fixed event, so
+    the SCI, a level-triggered interrupt the kernel holds masked until the
+    ACPI server has dealt with it. The server powers off through \\_S5."""
+    def check(m, t):
+        wait_serial(m, r"acpi: ready: .*SCI on IRQ 9", t)
+        expect_prompt(m, t)
+        hmp(m.monitor, "system_powerdown")
+        m.expect(r"acpi: power button pressed: powering off", 10)
+        status = m.wait_exit(15)
+        if status != 0:
+            raise TestFailure(f"QEMU exited with status {status}\n" + m.tail())
+
+    return Boot(check, monitor=True)
+
+
 def no_pit(esp):
     """No PIT, and a CPU that doesn't report its TSC frequency (QEMU's
     qemu64): the kernel gives up on the PIT and measures the TSC against the
@@ -277,7 +293,7 @@ def no_acpi(esp):
     The kernel falls back to the 8259 PIC for device IRQs (typing on serial
     needs COM1's IRQ 4), and reaches PCI configuration space through ports
     0xCF8/0xCFC: the edu driver's self-test, MSI and DMA included, still
-    passes."""
+    passes. The ACPI server finds no DSDT, says so, and keeps answering."""
     def check(m, t):
         m.expect(r"kiln: ACPI: no MADT; interrupts go through the 8259 PIC", t)
         m.expect(r"device IRQs through the 8259 PIC", t)
@@ -288,6 +304,10 @@ def no_acpi(esp):
         m.expect(r"\nvia-the-pic\n", 10)
         m.type("edu\r")
         m.expect(r"edu: ok: .*10! = 3628800 by MSI.*DMA 4096 bytes there and back", 15)
+        # No DSDT: the ACPI server says so, and still answers.
+        wait_serial(m, r"acpi: FAILED while loading the AML namespace: not found", 5)
+        m.type("acpi\r")
+        m.expect(r"\nacpi: FAILED while loading the AML namespace: not found\n", 10)
     return Boot(check, args=["-machine", "acpi=off"])
 
 
@@ -333,7 +353,7 @@ def loader_above_4gib(esp):
 
 
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_polled, loader_above_4gib]
+             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_polled, power_button, loader_above_4gib]
 
 
 def main():

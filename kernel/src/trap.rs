@@ -143,6 +143,13 @@ fn irq(n: u8) {
     if arch::irq_spurious(n) {
         return;
     }
+    if crate::acpi::fadt().is_some_and(|f| f.sci_irq == n as u16) {
+        task::k().sci_irqs += 1;
+    }
+    if arch::irq_is_level(n) {
+        // Still raised until the driver deals with the device: hold it.
+        arch::irq_mask(n);
+    }
     arch::irq_eoi(n);
     task::deliver_irq(n);
 }

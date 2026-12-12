@@ -111,6 +111,7 @@ fn run(cmdline: &str) {
         "pci" => pci(parts),
         "edu" => edu(parts.next()),
         "usb" => usb(),
+        "acpi" => acpi(parts.next()),
         "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(ms) => {
                 let t0 = now_ns();
@@ -143,14 +144,7 @@ fn run(cmdline: &str) {
             let r = console::reboot();
             println!("reboot failed (error {})", r as i64);
         }
-        "poweroff" | "halt" => {
-            let r = console::poweroff();
-            if r == E_UNSUPPORTED {
-                println!("poweroff failed: not supported on this machine yet (it needs ACPI's \\_S5, which is AML)");
-            } else {
-                println!("poweroff failed (error {})", r as i64);
-            }
-        }
+        "poweroff" | "halt" => poweroff(),
         _ => println!("{}: command not found (try 'help')", cmd),
     }
 }
@@ -283,6 +277,8 @@ fn help() {
     println!("  pci claim <n>   try to claim device n (I'm not a PCI task: refused)");
     println!("  edu [crash]     run the edu driver's self-test (QEMU -device edu), or crash it");
     println!("  usb             the USB controllers and devices the xhci driver found");
+    println!("  acpi [check]    power: S5, power button, embedded controller, lid, AC, batteries;");
+    println!("                  check: what the kernel refuses the ACPI server");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
     println!("                    nx      run code on the stack (NX)");
@@ -292,7 +288,7 @@ fn help() {
     println!("                    int80   use the removed int 0x80 syscall gate");
     println!("  exit            exit glaze (it gets restarted)");
     println!("  reboot          reset the machine");
-    println!("  poweroff        power off (QEMU)");
+    println!("  poweroff        power off (through the ACPI server)");
 }
 
 fn ps() {
@@ -513,8 +509,12 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
 /// POWER and the pipe's WIRE).
 const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-const PROTOCOL_RIGHTS: [(&str, u64, &str); 3] =
-    [("console", R_CON_POWER, "POWER"), ("console", R_CON_INPUT, "INPUT"), ("pipe", R_PIPE_WIRE, "WIRE")];
+const PROTOCOL_RIGHTS: [(&str, u64, &str); 4] = [
+    ("console", R_CON_POWER, "POWER"),
+    ("console", R_CON_INPUT, "INPUT"),
+    ("pipe", R_PIPE_WIRE, "WIRE"),
+    ("acpi", R_ACPI_POWER, "POWER"),
+];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.
 fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
@@ -858,6 +858,47 @@ fn pci<'a>(mut parts: impl Iterator<Item = &'a str>) {
         i += 1;
     }
     println!("{} devices", i);
+}
+
+/// Power off through the ACPI server (the firmware's \_S5); if it can't,
+/// through the console and the kernel, which know only QEMU's sleep type.
+fn poweroff() {
+    let mut m = Message::new(ACPI_POWEROFF);
+    let r = call_timeout(H_ACPI, &mut m, 5000);
+    let why = if is_err(r) { r } else { m.label };
+    println!("poweroff: the ACPI server couldn't ({}), asking the kernel", err_name(why));
+    let r = console::poweroff();
+    if r == E_UNSUPPORTED {
+        println!("poweroff failed: the kernel knows only QEMU's sleep type");
+    } else {
+        println!("poweroff failed (error {})", r as i64);
+    }
+}
+
+fn acpi(what: Option<&str>) {
+    if what == Some("check") {
+        let mut m = Message::new(ACPI_CHECK);
+        let r = call_timeout(H_ACPI, &mut m, 5000);
+        if is_err(r) {
+            println!("acpi check: {}", err_name(r));
+        } else {
+            println!("{}{}", core::str::from_utf8(m.bytes()).unwrap_or("?"), if m.label == 0 { "" } else { " (FAILED)" });
+        }
+        return;
+    }
+    for n in 0.. {
+        let mut m = Message::new(ACPI_LIST);
+        m.args[0] = n;
+        let r = call_timeout(H_ACPI, &mut m, 5000);
+        if is_err(r) {
+            println!("acpi: {}", err_name(r));
+            return;
+        }
+        if m.label != 0 {
+            return;
+        }
+        println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?"));
+    }
 }
 
 fn usb() {

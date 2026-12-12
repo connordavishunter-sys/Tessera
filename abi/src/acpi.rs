@@ -204,6 +204,17 @@ impl Madt {
         &self.overrides[..self.n_overrides]
     }
 
+    /// Where the SCI (ISA IRQ `irq`, from the FADT) is wired. Unlike other
+    /// ISA IRQs its default ("conforms to the bus", or no override at all)
+    /// is level triggered, active low (ACPI 5.2.12.5).
+    pub fn sci_route(&self, irq: u8) -> IsaRoute {
+        let o = self.overrides().iter().find(|o| o.irq == irq);
+        let flags = o.map_or(0, |o| o.flags);
+        let polarity = if flags & 3 == 1 { Polarity::High } else { Polarity::Low };
+        let trigger = if (flags >> 2) & 3 == 1 { Trigger::Edge } else { Trigger::Level };
+        IsaRoute { gsi: o.map_or(irq as u32, |o| o.gsi), polarity, trigger }
+    }
+
     /// Where ISA IRQ `irq` (0..16) is wired.
     pub fn isa_route(&self, irq: u8) -> IsaRoute {
         let Some(o) = self.overrides().iter().find(|o| o.irq == irq) else {

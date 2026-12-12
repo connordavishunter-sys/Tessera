@@ -18,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,8 +74,9 @@ pub const EP_FILTERS: usize = 3;
 pub const EP_WASM: usize = 7;
 pub const EP_EDU: usize = 8;
 pub const EP_XHCI: usize = 9;
+pub const EP_ACPI: usize = 10;
 
-static ENDPOINTS: KCell<[Endpoint; 10]> = KCell::new([
+static ENDPOINTS: KCell<[Endpoint; 11]> = KCell::new([
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
@@ -86,6 +87,7 @@ static ENDPOINTS: KCell<[Endpoint; 10]> = KCell::new([
     ep(TID_WASM, &PROTO_WASM),
     ep(TID_EDU, &PROTO_EDU),
     ep(TID_XHCI, &PROTO_USB),
+    ep(TID_ACPI, &PROTO_ACPI),
 ]);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
@@ -169,6 +171,18 @@ const MANIFEST: &[Grant] = &[
         badge: BADGE_USB,
     },
     Grant { tid: TID_GLAZE, slot: H_USB, kind: Kind::Client, ep: EP_XHCI, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    // The ACPI server owns its endpoint (the SCI arrives there) and may
+    // write to the console; glaze may ask it for its report, and to power off.
+    Grant { tid: TID_ACPI, slot: H_SERVICE, kind: Kind::Owner, ep: EP_ACPI, rights: R_RECV | R_MINT, badge: 0 },
+    Grant { tid: TID_ACPI, slot: H_ACPI_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_ACPI },
+    Grant {
+        tid: TID_GLAZE,
+        slot: H_ACPI,
+        kind: Kind::Client,
+        ep: EP_ACPI,
+        rights: R_CALL | R_TRACE | R_ACPI_POWER,
+        badge: BADGE_GLAZE,
+    },
 ];
 
 const fn filter_owner(i: usize) -> Grant {

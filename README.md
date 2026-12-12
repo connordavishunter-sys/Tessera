@@ -38,10 +38,12 @@ You need:
 - [rustup](https://rustup.rs). Stable Rust is enough. `rust-toolchain.toml`
   installs the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets on
   first build.
+- clang and llvm-ar, which build uACPI (C) into the ACPI server, and
+  iasl (ACPICA), which `make test` uses to compile its test SSDT.
 - QEMU and OVMF (UEFI firmware for QEMU):
-  - Debian/Ubuntu: `sudo apt install qemu-system-x86 ovmf`
-  - Fedora: `sudo dnf install qemu-system-x86 edk2-ovmf`
-  - Arch: `sudo pacman -S qemu-full edk2-ovmf`
+  - Debian/Ubuntu: `sudo apt install qemu-system-x86 ovmf clang llvm acpica-tools`
+  - Fedora: `sudo dnf install qemu-system-x86 edk2-ovmf clang llvm acpica-tools`
+  - Arch: `sudo pacman -S qemu-full edk2-ovmf clang llvm acpica`
 
 ```bash
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
@@ -119,7 +121,8 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - `acpi=off`, where OVMF's own minimal tables have no MADT, FADT or MCFG:
   device IRQs fall back to the 8259 PIC, and typing on serial still works;
   PCI configuration space is read through ports 0xCF8/0xCFC, and the edu
-  driver's self-test, MSI and DMA included, still passes;
+  driver's self-test, MSI and DMA included, still passes; the ACPI server
+  finds no DSDT, says so, and `acpi` reports it;
 - two PCIe root ports, one empty and one with an xHCI controller behind it:
   the kernel finds the device behind the bridge and reports the empty one;
 - no serial port and a full-speed (USB 1.1) keyboard on the xHCI controller,
@@ -128,6 +131,9 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - an xHCI controller without MSI (QEMU's default offers only MSI-X, which
   the kernel doesn't do yet): the driver polls it every 8 ms, and typing
   still works;
+- the power button (QEMU's `system_powerdown`): an ACPI fixed event, so the
+  SCI, which the ACPI server handles by powering off through `\_S5`, and
+  QEMU exits;
 - `reboot`: the kernel resets through the FADT's reset register (QEMU's:
   0xF to port 0xCF9), and QEMU, run with `-no-reboot`, exits.
 
@@ -149,6 +155,23 @@ The main suite runs with a USB keyboard on QEMU's xHCI controller (MSI);
 (shift, Ctrl-C, a key held down repeating), and hundreds of reports in a
 row, so the transfer and event rings wrap around. `console_input_right`
 checks that glaze can't type into the console itself.
+
+The main suite also adds an SSDT (`tools/acpi/test-devices.asl`, compiled
+with iasl) with a battery, an AC adapter and a lid, and room to hot-add two
+CPUs. `acpi` checks what the ACPI server read through uACPI: S5's sleep
+type, the power button, the SSDT's read of the host bridge's IDs through
+ECAM while it loads, the battery's charge, rate and model computed from
+`_BIX` and `_BST`, the AC adapter and the lid. `acpi_sci` hot-adds the two
+CPUs: each raises a GPE whose AML sends a Notify, so the SCI, which is
+level triggered, must come back after the server acknowledges it, with
+about one interrupt per SCI (a line not held masked meanwhile storms),
+and the kernel's log must show the line routed level triggered, as read
+back from the I/O APIC. `acpi_check`
+has the server try what the kernel must refuse it: ordinary RAM, the
+interrupt controllers, PCI configuration space as memory, the kernel's and
+the console's ports, a device the edu driver claimed, another IRQ and a heap
+past its limit. `poweroff` checks that power-off went through the ACPI
+server, not the kernel's QEMU-only fallback.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -216,11 +239,12 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
+| `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
 | `usb` | the xHCI controllers and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
-| `reboot`, `poweroff` | sent to the console driver, which asks the kernel (`power`): reset through the FADT's reset register (or fallbacks), power-off on QEMU only |
+| `reboot`, `poweroff` | `reboot` is sent to the console driver, which asks the kernel (`power`) to reset through the FADT's reset register (or fallbacks); `poweroff` asks the ACPI server (`\_PTS`, then `\_S5`'s sleep type into PM1 control), and if it can't, the kernel, which knows only QEMU's sleep type |
 
 ## Layout
 
@@ -237,6 +261,7 @@ kernel/  the microkernel
   src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
   src/power.rs    reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
   src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI, the DMA pool
+  src/firmware.rs the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
@@ -254,6 +279,11 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   wasm.rs     the WebAssembly runtime server (task 8)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 9)
   xhci.rs     xHCI host controller driver and USB boot keyboards (task 10)
+  acpi.rs     the ACPI server (task 11): uACPI's kernel API, events, the report
+user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
+                   power button, lid, AC, batteries, power-off
+third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
+tools/acpi/        the test SSDT: a battery, an AC adapter and a lid
 user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
@@ -273,7 +303,7 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci
+build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi
 ```
 
 To change a program, replace its `.kx` file; neither the loader nor the
@@ -665,6 +695,54 @@ messages; a controller without MSI is polled every 8 ms. Devices plugged in
 later are brought up on their port-change event, and unplugged ones are
 dropped. Hubs, mice and storage are only listed.
 
+**ACPI.** Power-off, the power button, the lid, AC and batteries are all
+described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of
+it on the development laptop). The `acpi` server (task 11) runs it with
+[uACPI](https://github.com/uACPI/uACPI) 7.0.0, a C library kept unchanged in
+`third_party/uacpi` and built with clang into that one program
+(freestanding, position independent, no SSE). The server provides uACPI's
+kernel API, through system calls only it may use:
+
+- `phys_map`: firmware memory (tables, operation regions, device
+  registers): write-back where the memory map lists it as reserved,
+  uncached where it lists nothing. The kernel refuses memory it hands out,
+  its own image, the interrupt controllers, PCI configuration space as
+  memory (ECAM), the framebuffer, and the BARs of a device another task
+  claimed.
+- `port_io`: one port access at a time, except the interrupt controllers',
+  the timer's, PCI configuration's and the console's (PS/2, COM1).
+- `pci_addr_config`: configuration space by address, for PCI operation
+  regions; writes neither to a device another task claimed nor to the
+  registers the kernel keeps (BARs, ROM, MSI).
+- the SCI, ACPI's interrupt: level triggered (active low unless the MADT
+  says otherwise), so the kernel masks it in the I/O APIC when it fires
+  and the server unmasks it with `irq_done` once uACPI has dealt with it.
+- SystemMemory regions over PCI configuration space: firmware often reads
+  a device's registers that way (the laptop's DSDT does for its Wi-Fi
+  while loading a table). The kernel won't map ECAM, so the server replaces
+  uACPI's SystemMemory handler with one that sends those accesses through
+  `pci_addr_config`, and maps everything else.
+- `mem_alloc`, a heap that only grows (any task may use it, up to 64 MiB):
+  uACPI's namespace lives there, in size classes up to 2 KiB and whole pages
+  above.
+
+uACPI's locks never wait (the server is single-threaded), and its deferred
+work (GPE methods, notifications) runs from the main loop after each SCI.
+The server's C glue (`user/acpi/glue.c`) finds the embedded controller (from
+the ECDT, or the PNP0C09 device's `_CRS`) and drives it: the
+EmbeddedControl address space the AML reads the battery and lid through,
+and its GPE, whose events (`_Qxx` methods) are how most laptops report the
+lid, AC and battery changing. It takes the power button (the fixed event,
+and a PNP0C0C device), the lid (PNP0C0D, `_LID`), AC adapters (ACPI0003,
+`_PSR`) and batteries (PNP0C0A, `_BIX` or `_BIF`, and `_BST`), and counts
+every other Notify. The power button powers off. `acpi` also shows how
+many interrupts the kernel took on the SCI's line, next to how many SCIs
+the server handled. `acpi` reports it all;
+`poweroff` runs `\_PTS(5)` and writes `\_S5`'s sleep type to PM1 control.
+At start the server prints one line: how long the namespace took to load,
+how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
+(the first eight are printed).
+
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
 reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
@@ -700,8 +778,9 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 ## Limits (by design, to stay small)
 
 - It is single-CPU. Device interrupts are ISA IRQs (edge triggered),
-  through the I/O APIC, and MSI (one vector per device); level-triggered
-  lines, legacy PCI interrupts and MSI-X aren't supported yet.
+  through the I/O APIC, the SCI (level triggered), and MSI (one vector per
+  device); other level-triggered lines, legacy PCI interrupts and MSI-X
+  aren't supported yet.
 - There is no IOMMU support: a PCI driver can point its device's DMA at any
   physical memory, so PCI tasks are trusted. A memory BAR smaller than a
   page is mapped with the rest of its page, which may hold another
@@ -710,8 +789,11 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 - USB: only devices on the root ports (no hubs), and only boot-protocol
   keyboards are driven; no LEDs (caps lock's light stays off), no arrow
   or function keys, and US layout only.
-- Power-off works only under QEMU: elsewhere it needs the S5 sleep type
-  from the DSDT's `\_S5`, which is AML, and the kernel doesn't run AML.
+- ACPI: no sleep states but S5 (no suspend), no thermal zones, fans,
+  backlight or processor power states, and the embedded controller ignores
+  the global lock (`_GLK`). The ACPI server is trusted with the power,
+  the embedded controller and whatever ports and firmware memory the AML
+  uses, outside what the kernel keeps for itself.
 - There is no dynamic task creation, filesystem or name server. The boot
   tasks, their endpoints and their handles are fixed in the boot manifest,
   so there is one server per filter, and a filter serves one stream at a

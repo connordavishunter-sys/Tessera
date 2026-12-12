@@ -21,6 +21,11 @@ pub fn inb(port: u16) -> u8 {
 pub fn outw(port: u16, v: u16) {
     unsafe { asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack)) };
 }
+pub fn inw(port: u16) -> u16 {
+    let v: u16;
+    unsafe { core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nomem, nostack)) };
+    v
+}
 pub fn outl(port: u16, v: u32) {
     unsafe { asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack)) };
 }
@@ -379,35 +384,90 @@ fn init_ioapics() {
     }
 }
 
-/// Route ISA IRQ `irq` to vector IRQ_BASE + irq on this CPU, as the MADT
-/// says it is wired (GSI, polarity, trigger), and unmask it. Level-triggered
-/// lines are refused for now: the kernel acknowledges an IRQ as soon as it
-/// queues the message, and a level line would fire again at once until the
-/// driver had serviced the device.
-fn ioapic_route(irq: u8) -> bool {
+/// The redirection entry of each ISA IRQ routed so far, and which of them
+/// are level triggered.
+static ROUTES: KCell<[u32; 16]> = KCell::new([0; 16]);
+static LEVEL: KCell<u16> = KCell::new(0);
+
+/// Route ISA IRQ `irq` to vector IRQ_BASE + irq on this CPU, wired as `r`
+/// says (GSI, polarity, trigger), and unmask it. A level-triggered line
+/// stays raised until its driver has serviced the device, so the kernel
+/// masks it when it fires (`irq_mask`) and the driver lets it through
+/// again with `irq_done` once it has.
+fn ioapic_route(irq: u8, r: abi::acpi::IsaRoute) -> bool {
     use abi::acpi::{Polarity, Trigger};
-    let Some(madt) = crate::acpi::madt() else { return false };
-    let r = madt.isa_route(irq);
     let Some(io) = ioapic_for(r.gsi) else { return false };
-    if r.trigger == Trigger::Level {
-        return false;
-    }
     let low = if r.polarity == Polarity::Low { 1 << 13 } else { 0 };
+    let level = if r.trigger == Trigger::Level { 1 << 15 } else { 0 };
     let entry = 0x10 + 2 * (r.gsi - io.gsi_base);
     let dest = lapic_id();
     ioapic_write(&io, entry + 1, dest << 24);
-    ioapic_write(&io, entry, (IRQ_BASE as u32 + irq as u32) | low); // fixed, physical, edge, unmasked
+    ioapic_write(&io, entry, (IRQ_BASE as u32 + irq as u32) | low | level); // fixed, physical, unmasked
+    ROUTES.get()[irq as usize] = r.gsi;
+    if level != 0 {
+        *LEVEL.get() |= 1 << irq;
+    } else {
+        *LEVEL.get() &= !(1 << irq);
+    }
     true
 }
 
-/// Let ISA IRQ `irq` through to the CPU. False if it can't be routed.
+/// Let ISA IRQ `irq` through to the CPU. False if it can't be routed, or
+/// if it is level triggered (only the SCI may be: `sci_enable`).
 pub fn irq_enable(irq: u8) -> bool {
     if ioapic_mode() {
-        return ioapic_route(irq);
+        let Some(madt) = crate::acpi::madt() else { return false };
+        let r = madt.isa_route(irq);
+        return r.trigger == abi::acpi::Trigger::Edge && ioapic_route(irq, r);
     }
     *PIC_MASK.get() &= !(1 << irq);
     pic_write_mask();
     true
+}
+
+/// Let the ACPI SCI (ISA IRQ `irq`) through: level triggered, active low,
+/// unless the MADT says otherwise. Only with I/O APICs: the 8259s would
+/// need their edge/level control registers set, and a machine without a
+/// MADT has no SCI to speak of.
+pub fn sci_enable(irq: u8) -> bool {
+    let Some(madt) = crate::acpi::madt() else { return false };
+    if !(ioapic_mode() && irq < 16 && ioapic_route(irq, madt.sci_route(irq))) {
+        return false;
+    }
+    // Read back from the I/O APIC, so the log shows what it was told.
+    let gsi = ROUTES.get()[irq as usize];
+    if let Some(io) = ioapic_for(gsi) {
+        let v = ioapic_read(&io, 0x10 + 2 * (gsi - io.gsi_base));
+        kprintln!(
+            "kiln: SCI: IRQ {} on GSI {}, {}, active {}",
+            irq,
+            gsi,
+            if v & 1 << 15 != 0 { "level" } else { "edge" },
+            if v & 1 << 13 != 0 { "low" } else { "high" }
+        );
+    }
+    true
+}
+
+pub fn irq_is_level(irq: u8) -> bool {
+    irq < 16 && *LEVEL.get() & (1 << irq) != 0
+}
+
+fn set_masked(irq: u8, masked: bool) {
+    let gsi = ROUTES.get()[irq as usize];
+    let Some(io) = ioapic_for(gsi) else { return };
+    let entry = 0x10 + 2 * (gsi - io.gsi_base);
+    let v = ioapic_read(&io, entry);
+    ioapic_write(&io, entry, if masked { v | 1 << 16 } else { v & !(1 << 16) });
+}
+
+/// Hold a level-triggered line until its driver says it is done.
+pub fn irq_mask(irq: u8) {
+    set_masked(irq, true);
+}
+
+pub fn irq_unmask(irq: u8) {
+    set_masked(irq, false);
 }
 
 /// Is a PIC IRQ 7 or 15 spurious? (A PIC raises one when an interrupt

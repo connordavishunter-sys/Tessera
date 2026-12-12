@@ -55,6 +55,11 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_PCI_MAP_BAR => pci_call(|t| crate::pci::map_bar(t, a as usize, b)),
         SYS_PCI_MSI => pci_call(|t| pci_msi(t, a as usize, b)),
         SYS_DMA_ALLOC => pci_call(|t| dma_alloc(t, a, b)),
+        SYS_MEM_ALLOC => crate::firmware::mem_alloc(a),
+        SYS_PHYS_MAP => crate::firmware::phys_map(a, b),
+        SYS_PORT_IO => crate::firmware::port_io(a, b),
+        SYS_PCI_ADDR_CONFIG => crate::firmware::pci_addr_config(a, b),
+        SYS_IRQ_DONE => irq_done(a),
         _ => E_INVAL,
     };
 }
@@ -588,11 +593,14 @@ fn sleep(ms: u64) -> u64 {
 }
 
 /// Bind IRQ `irq` to the endpoint behind owner handle `h`: it then arrives
-/// there as a message with badge `IRQ_BADGE | irq`. Drivers only.
+/// there as a message with badge `IRQ_BADGE | irq`. Drivers only, and the
+/// ACPI task for the SCI (level triggered: see `irq_done`).
 fn irq_register(irq: u64, h: u64) -> u64 {
     let k = task::k();
     let cur = k.current;
-    if !k.tasks[cur].driver {
+    let sci = crate::acpi::fadt().map(|f| f.sci_irq as u64);
+    let is_sci = k.tasks[cur].acpi && sci == Some(irq);
+    if !k.tasks[cur].driver && !is_sci {
         return E_PERM;
     }
     if irq == 0 || irq == 2 || irq >= 16 {
@@ -605,11 +613,30 @@ fn irq_register(irq: u64, h: u64) -> u64 {
     if hd.rights as u64 & R_RECV == 0 {
         return E_PERM;
     }
-    if !crate::arch::irq_enable(irq as u8) {
-        return E_INVAL; // not routable (or level triggered, not supported yet)
+    let routed = if is_sci { crate::arch::sci_enable(irq as u8) } else { crate::arch::irq_enable(irq as u8) };
+    if !routed {
+        return E_INVAL; // not routable (or level triggered, other than the SCI)
     }
     k.irq_ep[irq as usize] = Some(hd.object);
     0
+}
+
+/// The task that owns IRQ `irq`'s endpoint has dealt with it: unmask the
+/// line if it is level triggered (the kernel masked it when it fired).
+fn irq_done(irq: u64) -> u64 {
+    let k = task::k();
+    if irq >= 16 {
+        return E_INVAL;
+    }
+    match k.irq_ep[irq as usize] {
+        Some(ep) if cap::endpoint(ep as usize).owner == k.current => {
+            if crate::arch::irq_is_level(irq as u8) {
+                crate::arch::irq_unmask(irq as u8);
+            }
+            0
+        }
+        _ => E_PERM,
+    }
 }
 
 fn task_info(tid: u64, uptr: u64) -> u64 {
@@ -654,6 +681,8 @@ fn sysinfo(uptr: u64) -> u64 {
         table_frames: k.tasks[1..].iter().filter(|t| t.pml4 != 0).map(|t| mm::table_frames(t.pml4)).sum(),
         dma_used: crate::pci::dma_used() as u64,
         dma_pages: if mm::dma_pool() != 0 { mm::DMA_POOL_PAGES as u64 } else { 0 },
+        rsdp: crate::acpi::rsdp(),
+        sci_irqs: k.sci_irqs,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }

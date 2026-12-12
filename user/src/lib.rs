@@ -197,6 +197,32 @@ pub fn dma_alloc(pages: u64, buf: &mut abi::pci::DmaBuf) -> u64 {
     syscall(SYS_DMA_ALLOC, pages, buf as *mut _ as u64)
 }
 
+/// More zeroed memory, after what `mem_alloc` gave before: returns its address.
+pub fn mem_alloc(pages: u64) -> u64 {
+    syscall(SYS_MEM_ALLOC, pages, 0)
+}
+
+/// Map physical memory the firmware describes (ACPI task only).
+pub fn phys_map(addr: u64, len: u64) -> u64 {
+    syscall(SYS_PHYS_MAP, addr, len)
+}
+
+/// One I/O port access of `size` bytes (ACPI task only); returns the value read.
+pub fn port_io(port: u16, size: u8, write: bool, value: u64) -> u64 {
+    syscall(SYS_PORT_IO, port as u64 | (size as u64) << 16 | (write as u64) << 24, value)
+}
+
+/// Configuration space of PCI function `bdf` by address (ACPI task only).
+pub fn pci_addr_config(bdf: u16, offset: u16, size: u8, write: bool, value: u64) -> u64 {
+    let arg = bdf as u64 | (offset as u64) << 16 | (size as u64) << 32 | (write as u64) << 40;
+    syscall(SYS_PCI_ADDR_CONFIG, arg, value)
+}
+
+/// A level-triggered IRQ has been dealt with: let it through again.
+pub fn irq_done(irq: u64) -> u64 {
+    syscall(SYS_IRQ_DONE, irq, 0)
+}
+
 pub fn map_framebuffer(fb: &mut FbMapping) -> u64 {
     syscall(SYS_MAP_FRAMEBUFFER, fb as *mut _ as u64, 0)
 }

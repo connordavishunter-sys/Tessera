@@ -21,6 +21,7 @@ mod arch;
 mod acpi;
 mod cap;
 mod fbcon;
+mod firmware;
 mod mm;
 mod pci;
 mod power;

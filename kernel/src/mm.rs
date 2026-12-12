@@ -8,6 +8,8 @@
 //!   0x0000_0001_0000_0000             framebuffer (console driver only)
 //!   0x0000_0002_0000_0000 ..+4 GiB    PCI BARs a driver maps (uncached)
 //!   0x0000_0003_0000_0000 ..+4 GiB    DMA buffers a driver allocates
+//!   0x0000_0004_0000_0000 ..+64 MiB   heap (mem_alloc), growing up
+//!   0x0000_0005_0000_0000 ..+4 GiB    firmware memory the ACPI server maps
 //!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
 //!   0xFFFF_D000_0000_0000 ..          PCI configuration space (ECAM, uncached)
 //!   0xFFFF_FFFF_8000_0000 ..          kernel image
@@ -17,7 +19,7 @@
 
 use crate::KCell;
 use crate::arch;
-use abi::{BootInfo, MemKind, PHYS_MAP_SIZE, PHYS_OFFSET};
+use abi::{BootInfo, MAX_MEM_REGIONS, MemKind, MemRegion, PHYS_MAP_SIZE, PHYS_OFFSET};
 
 pub const PAGE: u64 = 4096;
 pub const USER_BASE: u64 = 0x40_0000;
@@ -28,6 +30,8 @@ pub const FB_VADDR: u64 = 0x1_0000_0000;
 pub const FB_MAX_PAGES: u64 = (256 << 20) / PAGE;
 pub const MMIO_VADDR: u64 = 0x2_0000_0000;
 pub const DMA_VADDR: u64 = 0x3_0000_0000;
+pub const HEAP_VADDR: u64 = 0x4_0000_0000;
+pub const PHYS_VADDR: u64 = 0x5_0000_0000;
 /// Each window above is 4 GiB.
 pub const WINDOW_SIZE: u64 = 1 << 32;
 pub const ECAM_VIRT: u64 = 0xFFFF_D000_0000_0000;
@@ -113,11 +117,24 @@ pub fn kernel_pml4() -> u64 {
     *KERNEL_PML4.get()
 }
 
+/// The firmware's memory map, as the loader passed it.
+static REGIONS: KCell<([MemRegion; MAX_MEM_REGIONS], usize)> =
+    KCell::new(([MemRegion { start: 0, pages: 0, kind: MemKind::Reserved }; MAX_MEM_REGIONS], 0));
+
+/// What the memory map says about the page at `pa`; None if it doesn't
+/// list it (a hole: device registers, usually).
+pub fn mem_kind(pa: u64) -> Option<MemKind> {
+    let (r, n) = REGIONS.get();
+    r[..*n].iter().find(|r| (r.start..r.start + r.pages * PAGE).contains(&pa)).map(|r| r.kind)
+}
+
 pub fn init(bi: &BootInfo) {
     if arch::nx_enabled() {
         *NX.get() = PTE_NX;
     }
-    let mem = &bi.mem[..bi.mem_count as usize];
+    let mem = &bi.mem[..(bi.mem_count as usize).min(MAX_MEM_REGIONS)];
+    REGIONS.get().0[..mem.len()].copy_from_slice(mem);
+    REGIONS.get().1 = mem.len();
     // The DMA pool: the lowest usable run of DMA_POOL_PAGES above 1 MiB and
     // below DMA_POOL_LIMIT, 2 MiB aligned (the regions aren't sorted).
     let want = DMA_POOL_PAGES as u64 * PAGE;

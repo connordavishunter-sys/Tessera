@@ -42,7 +42,7 @@ OVMF_VARS ?= $(word 2,$(subst :, ,$(OVMF_PAIR)))
 
 USER_DIR   := user/target/x86_64-unknown-none/release
 KX_TOOLS   := tools/kx/target/release
-PROGRAMS   := console ping glaze filter wasm edu xhci
+PROGRAMS   := console ping glaze filter wasm edu xhci acpi
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp

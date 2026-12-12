@@ -59,7 +59,15 @@ fn name(sig: &[u8]) -> &str {
     core::str::from_utf8(sig).unwrap_or("????")
 }
 
+static RSDP: KCell<u64> = KCell::new(0);
+
+/// Physical address of the RSDP, for the ACPI server (0: none).
+pub fn rsdp() -> u64 {
+    *RSDP.get()
+}
+
 pub fn init(rsdp_pa: u64) {
+    *RSDP.get() = rsdp_pa;
     if rsdp_pa == 0 {
         kprintln!("kiln: ACPI: no tables (the loader found no RSDP); using legacy defaults");
         return;

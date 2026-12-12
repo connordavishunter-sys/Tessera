@@ -165,6 +165,31 @@ pub const SYS_PCI_MSI: u64 = 25;
 /// 4 GiB for a device to read and write (`pci::DmaBuf`). PCI tasks only;
 /// freed when the task dies.
 pub const SYS_DMA_ALLOC: u64 = 26;
+/// `mem_alloc(pages)`: more zeroed memory for this task, after what it got
+/// before (a heap that only grows). Returns its address. Freed when the
+/// task dies; at most `HEAP_MAX` bytes.
+pub const SYS_MEM_ALLOC: u64 = 27;
+/// `phys_map(addr, len)`: map physical memory the firmware describes
+/// (ACPI tables, operation regions, device registers) into this task:
+/// write-back where the memory map lists it as reserved, uncached where
+/// it lists nothing. Never memory the kernel hands out. Returns the
+/// address of `addr`. ACPI task only.
+pub const SYS_PHYS_MAP: u64 = 28;
+/// `port_io(port | size << 16 | write << 24, value)`: one 1, 2 or 4 byte
+/// I/O port access; returns the value read. Ports that belong to the
+/// kernel or the console are refused. ACPI task only.
+pub const SYS_PORT_IO: u64 = 29;
+/// `pci_addr_config(bdf | offset << 16 | size << 32 | write << 40, value)`:
+/// configuration space by address (segment 0), for the firmware's PCI
+/// operation regions. Writes to a device another task claimed, and to
+/// the registers the kernel keeps (BARs, ROM, MSI), are refused. ACPI task
+/// only.
+pub const SYS_PCI_ADDR_CONFIG: u64 = 30;
+/// `irq_done(irq)`: a level-triggered IRQ (the ACPI SCI) has been dealt
+/// with: let it through again. The kernel masks such a line when it fires.
+pub const SYS_IRQ_DONE: u64 = 31;
+/// Most a task can get from `mem_alloc`.
+pub const HEAP_MAX: u64 = 64 << 20;
 pub const POWER_RESET: u64 = 0;
 pub const POWER_OFF: u64 = 1;
 
@@ -314,6 +339,10 @@ pub struct SysInfo {
     /// DMA pool pages in use, and the pool's size (0: no pool).
     pub dma_used: u64,
     pub dma_pages: u64,
+    /// Physical address of the ACPI RSDP (0: none).
+    pub rsdp: u64,
+    /// Interrupts the kernel has taken on the SCI's line.
+    pub sci_irqs: u64,
 }
 
 /// Framebuffer mapping returned to the console driver.
@@ -522,6 +551,10 @@ pub const H_EDU: u64 = 9;
 pub const H_USB: u64 = 10;
 /// The USB driver's handle to the console (WRITE, and INPUT for key presses).
 pub const H_USB_CONSOLE: u64 = 2;
+/// glaze's handle to the ACPI server (`PROTO_ACPI`).
+pub const H_ACPI: u64 = 11;
+/// The ACPI server's handle to the console (WRITE).
+pub const H_ACPI_CONSOLE: u64 = 2;
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
@@ -529,6 +562,8 @@ pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("gre
 pub const BADGE_GLAZE: u64 = u64::from_le_bytes(*b"glaze\0\0\0");
 /// The USB driver's badge on its console handle ("usb").
 pub const BADGE_USB: u64 = u64::from_le_bytes(*b"usb\0\0\0\0\0");
+/// The ACPI server's badge on its console handle ("acpi").
+pub const BADGE_ACPI: u64 = u64::from_le_bytes(*b"acpi\0\0\0\0");
 
 // ---------------------------------------------------------------------------
 // Protocols
@@ -787,6 +822,30 @@ pub const PROTO_USB: Protocol = Protocol {
     rules: &[rule(0, USB_LIST, OP_CALL | OP_REPLAY, 0, 0)],
 };
 
+// ACPI protocol, spoken by the ACPI server (uACPI).
+/// Line `args[0]` of its report (power states, devices, battery, AC, lid)
+/// in `data`; E_INVAL past the last line.
+pub const ACPI_LIST: u64 = 1;
+/// Power off (S5) through the firmware: \_PTS, then the sleep type from
+/// \_S5 into PM1 control. Needs the POWER right. Replies only if it fails.
+pub const ACPI_POWEROFF: u64 = 2;
+/// Check what the kernel refuses the ACPI server (interrupt controllers,
+/// PCI configuration as memory, the kernel's and console's ports, a claimed
+/// device's registers, other IRQs, an oversized heap); the report in `data`.
+pub const ACPI_CHECK: u64 = 3;
+pub const R_ACPI_POWER: u64 = 1 << 8;
+
+pub const PROTO_ACPI: Protocol = Protocol {
+    name: "acpi",
+    states: &["ready"],
+    labels: &[("LIST", ACPI_LIST), ("POWEROFF", ACPI_POWEROFF), ("CHECK", ACPI_CHECK)],
+    rules: &[
+        rule(0, ACPI_LIST, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, ACPI_POWEROFF, OP_CALL, R_ACPI_POWER, 0),
+        rule(0, ACPI_CHECK, OP_CALL, 0, 0),
+    ],
+};
+
 pub const WASM_MAX_MODULE: usize = 32 * 1024;
 pub const WASM_FUEL: u64 = 50_000_000;
 
@@ -822,8 +881,8 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 7] =
-    [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE, &PROTO_WASM, &PROTO_EDU, &PROTO_USB];
+pub const PROTOCOLS: [&Protocol; 8] =
+    [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE, &PROTO_WASM, &PROTO_EDU, &PROTO_USB, &PROTO_ACPI];
 
 pub fn protocol(name: &str) -> Option<&'static Protocol> {
     PROTOCOLS.iter().copied().find(|p| p.name == name)

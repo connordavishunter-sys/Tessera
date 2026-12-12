@@ -161,7 +161,7 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
-BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci")
+BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci", "acpi")
 
 
 def test_boot(m, st):
@@ -212,6 +212,7 @@ def test_boot(m, st):
     # The USB driver prints what it found when it is ready, before or after
     # glaze's prompt: wait for it, so it doesn't land in a later test's output.
     wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
+    wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
 
 
 def test_boot_log_on_screen(m, st):
@@ -303,6 +304,85 @@ def test_console_input_right(m, st):
     lacks the INPUT right, so the kernel refuses its CON_INPUT."""
     out = m.run("call 1 INPUT injected")
     check("E_PERM" in out, "glaze could type into the console", out)
+
+
+def test_devices_aml():
+    """tools/acpi/test-devices.asl, compiled with iasl into build/."""
+    out = os.path.abspath("build/test-devices")
+    subprocess.run(["iasl", "-p", out, "tools/acpi/test-devices.asl"], check=True, capture_output=True)
+    return out + ".aml"
+
+
+def test_acpi(m, st):
+    """The ACPI server ran QEMU's DSDT and the test SSDT through uACPI: S5,
+    the power button, no EC; the SSDT's closed lid, offline AC adapter and
+    half-charged battery, read through their methods; the SSDT's read of
+    the host bridge's IDs through ECAM, which the server sends through
+    pci_addr_config."""
+    out = m.run("acpi")
+    want = [
+        r"acpi: uACPI 7\.0\.0, DSDT and 1 SSDTs, \d+ KiB of memory, SCI \d+ times \(\d+ interrupts\), \d+ notifications",
+        r"acpi: power off: S5 \(sleep type 0/0\)",
+        r"acpi: power button: fixed \(powers off\)",
+        r"acpi: embedded controller: none",
+        r"acpi: lid: closed",
+        r"acpi: AC adapter: offline",
+        # The SSDT's read of the host bridge's IDs through ECAM, at load.
+        r"acpi: PCI configuration as memory: 1 reads, 0 writes, 0 refused",
+        # 23650 / 47300 mWh; 9100 mW
+        r"acpi: battery 1: 50%, 23\.7 of 47\.3 Wh \(design 52\.0 Wh\), discharging at 9\.1 W, model KILN-TEST-1",
+    ]
+    lines = [l for l in out.splitlines() if l.startswith("acpi:")]
+    check(len(lines) == len(want), f"{len(lines)} lines, expected {len(want)}", out)
+    for pat, line in zip(want, lines):
+        check(re.fullmatch(pat, line), f"expected {pat!r}, got {line!r}", out)
+
+
+def sci_counts(m):
+    """(SCIs the ACPI server handled, notifications, interrupts the kernel took)."""
+    f = re.search(r"SCI (\d+) times \((\d+) interrupts\), (\d+) notifications", m.run("acpi"))
+    check(f, "no SCI count in `acpi`")
+    return int(f[1]), int(f[3]), int(f[2])
+
+
+def test_acpi_sci(m, st):
+    """The SCI is level triggered: the kernel masks it when it fires and
+    the ACPI server unmasks it when done, so it must keep arriving. Hot-
+    adding a CPU raises a GPE in QEMU; its AML method sends a Notify, which
+    the server's catch-all handler counts (no "no listeners" warning)."""
+    # QEMU's MADT overrides IRQ 9 to level, active high; an edge-triggered
+    # SCI works under QEMU but loses interrupts on shared real hardware.
+    check("kiln: SCI: IRQ 9 on GSI 9, level, active high" in m.text(), "the SCI isn't routed level triggered")
+    sci, notes, irqs = sci_counts(m)
+    for core in (1, 2):
+        hmp(st.monitor, f"device_add host-x86_64-cpu,id=hot{core},socket-id=0,core-id={core},thread-id=0")
+        deadline = time.monotonic() + 5
+        while sci_counts(m)[1] < notes + core and time.monotonic() < deadline:
+            time.sleep(0.2)
+    sci2, notes2, irqs2 = sci_counts(m)
+    check(sci2 >= sci + 2, f"SCI went from {sci} to {sci2} times over two CPU hot-adds")
+    # Held masked until the server is done: an interrupt per SCI, not a storm.
+    check(irqs2 - irqs <= 2 * (sci2 - sci), f"{irqs2 - irqs} interrupts for {sci2 - sci} SCIs: the line wasn't held")
+    check(notes2 == notes + 2, f"notifications went from {notes} to {notes2}, expected 2 more")
+    check("firmware:" not in m.text(), "uACPI warned", m.tail())
+
+
+def test_acpi_check(m, st):
+    """What the kernel refuses the ACPI server: the interrupt controllers,
+    PCI configuration space as memory, the kernel's and the console's
+    ports, a device a driver claimed, other IRQs, a heap past its limit."""
+    out = m.run("acpi check")
+    # RAM, LAPIC, I/O APIC, ECAM, five ports, the edu device's configuration
+    # and BAR, IRQ 1, the heap.
+    check(re.search(r"^acpi check: 13 of 13 refused$", out, re.M), "the kernel allowed the ACPI server something", out)
+
+
+def test_acpi_power_right(m, st):
+    """Powering off through the ACPI server needs its POWER right: a copy of
+    glaze's handle without it is refused by the kernel."""
+    nopower = new_handle(m, "dup 11 call")
+    check(raw(m, f"call {nopower} POWEROFF") == ("E_PERM", "ready"), "ACPI poweroff without POWER was not refused")
+    m.run(f"close {nopower}")
 
 
 def test_pci(m, st):
@@ -467,6 +547,7 @@ def test_handles(m, st):
     want[8] = ("client", "'glaze'", "wasm", getattr(st, "wasm_state", "empty"), restarts["wasm"], ["call", "grant", "trace"])
     want[9] = ("client", "'glaze'", "edu", "ready", restarts["edu"], ["call", "trace"])
     want[10] = ("client", "'glaze'", "usb", "ready", restarts["xhci"], ["call", "trace"])
+    want[11] = ("client", "'glaze'", "acpi", "ready", restarts["acpi"], ["call", "trace", "POWER"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1133,9 +1214,13 @@ def test_wasm(m, st):
 
 
 def test_poweroff(m, st):
+    """`poweroff` goes through the ACPI server (the firmware's \\_S5), not
+    the kernel's QEMU-only fallback."""
     m.type("poweroff\r")
     status = m.wait_exit(15)
     check("poweroff failed" not in m.text(), "glaze printed 'poweroff failed'")
+    check("acpi: powering off" in m.text(), "the ACPI server didn't power off", m.tail())
+    check("kiln: powering off" not in m.text(), "the kernel's fallback powered off, not the ACPI server", m.tail())
     check(status != PANIC_EXIT, "kernel panicked during poweroff\n" + m.tail())
     check(status == 0, f"QEMU exited with status {status}, expected 0\n" + m.tail())
 
@@ -1349,6 +1434,10 @@ TESTS = [
     test_edu_restart,
     test_usb,
     test_usb_keyboard,
+    test_acpi,
+    test_acpi_sci,
+    test_acpi_check,
+    test_acpi_power_right,
     test_usb_long_line,
     test_console_input_right,
     test_kernel_log_off_screen,  # restarts glaze: after the restart-counting tests
@@ -1369,7 +1458,7 @@ XHCI = "qemu-xhci,id=xhci,msi=on,msix=off"
 
 
 def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,
-                 serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False):
+                 serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False, acpi_table=None):
     """`monitor`: a Unix socket path for the HMP monitor (screendump), or None.
     `serial=False` gives the machine no COM1 at all, like most laptops.
     `debug_exit=False` leaves out the exit device, so a kernel panic halts
@@ -1378,6 +1467,8 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
     return [
         qemu,
         "-machine", "q35", "-accel", accel, "-cpu", cpu, "-m", memory, "-net", "none",
+        # One CPU, room to hot-add two more (an ACPI GPE: see test_acpi_sci).
+        "-smp", "1,maxcpus=3",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
         "-drive", f"format=raw,file=fat:rw:{esp}",
@@ -1389,6 +1480,8 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         # A USB keyboard takes QEMU's key events (sendkey) from the PS/2 one.
         # `usb_keyboard` may also be the device's own option string.
         *(["-device", usb_keyboard if isinstance(usb_keyboard, str) else "usb-kbd,bus=xhci.0"] if usb_keyboard else []),
+        # An extra SSDT (a battery, AC adapter and lid for the ACPI server).
+        *(["-acpitable", f"file={acpi_table}"] if acpi_table else []),
         "-no-reboot",  # a triple fault ends the run instead of rebooting forever
     ]
 
@@ -1418,7 +1511,7 @@ def main():
     if os.path.exists(monitor):
         os.remove(monitor)
     cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp, monitor,
-                       usb_keyboard=True)
+                       usb_keyboard=True, acpi_table=test_devices_aml())
     st = State(args.boot_timeout, args.esp)
     st.monitor = monitor
     m = Machine(cmd, args.log)

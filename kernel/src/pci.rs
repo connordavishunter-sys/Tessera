@@ -415,6 +415,33 @@ pub fn config_write(tid: usize, index: usize, off_size: u64, value: u64) -> u64 
     0
 }
 
+/// Does `[pa, pa + len)` overlap a memory BAR of a device some task other
+/// than `tid` claimed? (Its registers are that driver's.)
+pub fn bar_claimed_by_other(tid: usize, pa: u64, len: u64) -> bool {
+    devices().iter().filter(|d| d.owner != 0 && d.owner != tid).any(|d| {
+        d.bars.iter().any(|b| b.kind == BAR_MEM && b.size != 0 && pa < b.base + b.size && b.base < pa + len)
+    })
+}
+
+/// The ACPI server's access to configuration space by address (segment 0):
+/// reads anywhere; writes neither to a device another task claimed nor to
+/// the registers the kernel keeps.
+pub fn addr_config(tid: usize, bdf: u16, off: u16, size: u8, write: bool, value: u32) -> u64 {
+    if !matches!(size, 1 | 2 | 4) || off % size as u16 != 0 || off as u32 + size as u32 > config_size(bdf) as u32 {
+        return E_INVAL;
+    }
+    if !write {
+        return read(bdf, off, size) as u64;
+    }
+    if let Some(d) = devices().iter().find(|d| d.bdf == bdf) {
+        if (d.owner != 0 && d.owner != tid) || reserved(d, off, size) {
+            return E_PERM;
+        }
+    }
+    self::write(bdf, off, size, value);
+    0
+}
+
 /// Map memory BAR `bar` of a claimed device into `tid`'s window, uncached.
 pub fn map_bar(tid: usize, index: usize, bar: u64) -> u64 {
     let d = match owned(tid, index) {
