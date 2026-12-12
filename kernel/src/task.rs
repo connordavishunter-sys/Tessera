@@ -20,6 +20,7 @@ pub const TID_GLAZE: usize = 3;
 pub const TID_FILTERS: [(usize, &str); 4] = [(4, "upper"), (5, "rev"), (6, "grep"), (7, "wc")];
 pub const TID_WASM: usize = 8;
 pub const TID_EDU: usize = 9;
+pub const TID_XHCI: usize = 10;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -443,6 +444,8 @@ pub fn init(bi: &BootInfo) {
     spawn(TID_WASM, "wasm", module(bi, "wasm"), false, true);
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
     spawn_with(TID_EDU, "edu", module(bi, "edu"), false, true, true);
+    // The USB driver: PCI only; it types into the console through IPC.
+    spawn_with(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
 }
 
 /// Enter the first task (idle); interrupts take it from there.

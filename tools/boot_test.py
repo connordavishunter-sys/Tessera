@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 
-from qemu_test import BOOT_PROGRAMS, PROMPT, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
+from qemu_test import BOOT_PROGRAMS, PROMPT, XHCI, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
 
 KILN = "kiln"
 
@@ -51,9 +51,10 @@ class Boot:
     """How a scenario wants to be booted, when the defaults won't do."""
 
     def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True, accel=None, cpu=None,
-                 memory=None):
+                 memory=None, xhci=XHCI, usb_keyboard=False):
         self.check, self.args, self.accel, self.cpu, self.memory = check, list(args), accel, cpu, memory
         self.monitor, self.serial, self.debug_exit = monitor, serial, debug_exit
+        self.xhci, self.usb_keyboard = xhci, usb_keyboard
 
 
 def wait_serial(m, pattern, timeout):
@@ -212,6 +213,39 @@ def no_serial_port(esp):
     return Boot(check, monitor=True, serial=False)
 
 
+def usb_keyboard_only(esp):
+    """The development laptop's situation: no serial port, and a full-speed
+    (USB 1.1) keyboard. Type through it and read the answer off the screen."""
+    def check(m, t):
+        wait_screen(m, r"usb: ready, 1 controller, 1 keyboard", t)
+        wait_screen(m, r"usb: 00:0\d\.0 port \d: 0627:0001 full speed, keyboard, typing into the console", 5)
+        for key in "echo usb-only":
+            hmp(m.monitor, "sendkey " + {" ": "spc", "-": "minus"}.get(key, key))
+            time.sleep(0.1)
+        hmp(m.monitor, "sendkey ret")
+        wait_screen(m, r"^usb-only\s*$", 10)
+
+    return Boot(check, monitor=True, serial=False, usb_keyboard="usb-kbd,bus=xhci.0,usb_version=1")
+
+
+def usb_polled(esp):
+    """An xHCI controller without MSI (QEMU's offers only MSI-X by default,
+    which the kernel doesn't do yet): the driver polls it, and typing still
+    works."""
+    def check(m, t):
+        # The prompt and the driver's lines come in either order.
+        wait_serial(m, r"usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, polled \(no MSI\), 1 device", t)
+        wait_serial(m, r"usb: ready, 1 controller, 1 keyboard", t)
+        wait_serial(m, re.escape(PROMPT), t)
+        for key in "echo polled":
+            hmp(m.monitor, "sendkey " + {" ": "spc"}.get(key, key))
+            time.sleep(0.1)
+        hmp(m.monitor, "sendkey ret")
+        m.expect(r"\npolled\n", 10)
+
+    return Boot(check, monitor=True, xhci="qemu-xhci,id=xhci", usb_keyboard=True)
+
+
 def no_pit(esp):
     """No PIT, and a CPU that doesn't report its TSC frequency (QEMU's
     qemu64): the kernel gives up on the PIT and measures the TSC against the
@@ -299,7 +333,7 @@ def loader_above_4gib(esp):
 
 
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, loader_above_4gib]
+             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_polled, loader_above_4gib]
 
 
 def main():
@@ -332,7 +366,8 @@ def main():
             boot = Boot(boot)
         monitor = os.path.abspath(os.path.join(d, "monitor.sock")) if boot.monitor else None
         cmd = qemu_command(args.qemu, boot.accel or args.accel, boot.cpu or args.cpu, boot.memory or args.memory, args.ovmf_code, vars_copy, esp,
-                           monitor, serial=boot.serial, debug_exit=boot.debug_exit) + boot.args
+                           monitor, serial=boot.serial, debug_exit=boot.debug_exit, xhci=boot.xhci,
+                           usb_keyboard=boot.usb_keyboard) + boot.args
         m = Machine(cmd, os.path.join(d, "serial.log"))
         m.monitor = monitor
         check = boot.check

@@ -122,6 +122,12 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   driver's self-test, MSI and DMA included, still passes;
 - two PCIe root ports, one empty and one with an xHCI controller behind it:
   the kernel finds the device behind the bridge and reports the empty one;
+- no serial port and a full-speed (USB 1.1) keyboard on the xHCI controller,
+  the development laptop's situation: the test types on the USB keyboard
+  and reads the answer off the screen;
+- an xHCI controller without MSI (QEMU's default offers only MSI-X, which
+  the kernel doesn't do yet): the driver polls it every 8 ms, and typing
+  still works;
 - `reboot`: the kernel resets through the FADT's reset register (QEMU's:
   0xF to port 0xCF9), and QEMU, run with `-no-reboot`, exits.
 
@@ -138,6 +144,11 @@ broken capability lists (loops, pointers into the header, a device that
 reads all ones). In QEMU, `pci`, `edu` and `edu_restart` check the device
 list, the edu driver's self-test, and that a driver's death turns its
 device's bus mastering and MSI off and returns its MSI slot and DMA pages.
+The main suite runs with a USB keyboard on QEMU's xHCI controller (MSI);
+`usb`, `usb_keyboard` and `usb_long_line` check the device list, typing
+(shift, Ctrl-C, a key held down repeating), and hundreds of reports in a
+row, so the transfer and event rings wrap around. `console_input_right`
+checks that glaze can't type into the console itself.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -205,6 +216,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
+| `usb` | the xHCI controllers and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -241,6 +253,7 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   filter.rs   a pipeline stage: upper, rev, grep or wc, by task name (tasks 4-7)
   wasm.rs     the WebAssembly runtime server (task 8)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 9)
+  xhci.rs     xHCI host controller driver and USB boot keyboards (task 10)
 user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
@@ -260,7 +273,7 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu
+build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci
 ```
 
 To change a program, replace its `.kx` file; neither the loader nor the
@@ -608,7 +621,8 @@ names each function by vendor and class (`01:00.0 10de:2860 NVIDIA VGA
 display controller`), gives each bridge's bus range, and says when nothing
 answers behind a bridge (an empty slot, or a device that is powered off).
 Anyone may list the devices (`pci_info`); a task with the PCI privilege
-(only `edu`, task 9, which has no I/O ports or ISA IRQs) may also:
+(only `edu`, task 9, and `xhci`, task 10, which have no I/O ports or ISA
+IRQs) may also:
 
 - claim a device, which no other task can then claim;
 - read its configuration space and write it, except for the BARs, the
@@ -629,6 +643,27 @@ test` adds it, and an xHCI controller) shows all of it: the edu driver
 checks its registers through the mapped BAR, has it compute 10! and waits
 for the MSI, and has it copy a page from memory into the device and back out
 by DMA.
+
+**USB keyboards.** The `xhci` driver (task 10) takes each xHCI controller
+from the firmware (the legacy-support handoff, which also stops the
+firmware's SMIs), resets it, and gives it a command ring, one event ring
+and the device context array in DMA memory. It reads the supported-protocol
+capabilities to know which ports are USB 2 (they need a port reset) and
+which USB 3. For each connected port it enables a slot, addresses the
+device, reads its device and configuration descriptors (fixing endpoint 0's
+packet size for full-speed devices first), and lists it. A HID keyboard
+with the boot protocol (the laptop's internal one is a full-speed ITE
+keyboard on root port 9 of the chipset's controller) gets its configuration
+set, the boot protocol selected and its interrupt endpoint configured, with
+eight report buffers queued. Each report (modifiers and up to six keys) is
+compared with the last: new keys become characters (US layout: shift, caps
+lock, Ctrl-letter as control codes, the keypad), a key held repeats after
+500 ms every 33 ms, and the bytes go to the console as `CON_INPUT`, so
+glaze reads them like PS/2 or serial input. Only a handle with the INPUT
+right may send that, and only the driver has one. Interrupts arrive as MSI
+messages; a controller without MSI is polled every 8 ms. Devices plugged in
+later are brought up on their port-change event, and unplugged ones are
+dropped. Hubs, mice and storage are only listed.
 
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
@@ -671,7 +706,10 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   physical memory, so PCI tasks are trusted. A memory BAR smaller than a
   page is mapped with the rest of its page, which may hold another
   device's registers. The clock assumes a constant-rate TSC, as on any recent
-  x86 CPU. Real laptops would also need a USB keyboard driver.
+  x86 CPU.
+- USB: only devices on the root ports (no hubs), and only boot-protocol
+  keyboards are driven; no LEDs (caps lock's light stays off), no arrow
+  or function keys, and US layout only.
 - Power-off works only under QEMU: elsewhere it needs the S5 sleep type
   from the DSDT's `\_S5`, which is AML, and the kernel doesn't run AML.
 - There is no dynamic task creation, filesystem or name server. The boot

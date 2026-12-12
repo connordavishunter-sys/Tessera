@@ -18,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,8 +73,9 @@ pub const EP_GLAZE: usize = 2;
 pub const EP_FILTERS: usize = 3;
 pub const EP_WASM: usize = 7;
 pub const EP_EDU: usize = 8;
+pub const EP_XHCI: usize = 9;
 
-static ENDPOINTS: KCell<[Endpoint; 9]> = KCell::new([
+static ENDPOINTS: KCell<[Endpoint; 10]> = KCell::new([
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
@@ -84,6 +85,7 @@ static ENDPOINTS: KCell<[Endpoint; 9]> = KCell::new([
     ep(TID_FILTERS[3].0, &PROTO_PIPE),
     ep(TID_WASM, &PROTO_WASM),
     ep(TID_EDU, &PROTO_EDU),
+    ep(TID_XHCI, &PROTO_USB),
 ]);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
@@ -155,6 +157,18 @@ const MANIFEST: &[Grant] = &[
     // may run its self-test.
     Grant { tid: TID_EDU, slot: H_SERVICE, kind: Kind::Owner, ep: EP_EDU, rights: R_RECV | R_MINT, badge: 0 },
     Grant { tid: TID_GLAZE, slot: H_EDU, kind: Kind::Client, ep: EP_EDU, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    // The USB driver owns its endpoint (MSI arrives there) and may write to
+    // the console and type into it; glaze may ask it what it found.
+    Grant { tid: TID_XHCI, slot: H_SERVICE, kind: Kind::Owner, ep: EP_XHCI, rights: R_RECV | R_MINT, badge: 0 },
+    Grant {
+        tid: TID_XHCI,
+        slot: H_USB_CONSOLE,
+        kind: Kind::Client,
+        ep: EP_CONSOLE,
+        rights: R_CALL | R_CON_INPUT,
+        badge: BADGE_USB,
+    },
+    Grant { tid: TID_GLAZE, slot: H_USB, kind: Kind::Client, ep: EP_XHCI, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
 ];
 
 const fn filter_owner(i: usize) -> Grant {

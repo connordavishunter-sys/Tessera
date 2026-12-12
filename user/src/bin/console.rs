@@ -554,6 +554,15 @@ fn main() {
                     }
                     reply(r, &m);
                 }
+                CON_INPUT => {
+                    // Key presses from the USB keyboard driver, as typed.
+                    for &c in m.bytes() {
+                        input.push(c);
+                    }
+                    m.label = 0;
+                    m.len = 0;
+                    reply(r, &m);
+                }
                 CON_REBOOT => {
                     // The kernel tries every reset method it knows; it
                     // returns only if none worked.

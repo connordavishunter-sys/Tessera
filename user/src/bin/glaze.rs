@@ -110,6 +110,7 @@ fn run(cmdline: &str) {
         "crash" => crash(parts.next().unwrap_or("kernel")),
         "pci" => pci(parts),
         "edu" => edu(parts.next()),
+        "usb" => usb(),
         "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(ms) => {
                 let t0 = now_ns();
@@ -281,6 +282,7 @@ fn help() {
     println!("  pci             list the PCI devices, their memory BARs and who claimed them");
     println!("  pci claim <n>   try to claim device n (I'm not a PCI task: refused)");
     println!("  edu [crash]     run the edu driver's self-test (QEMU -device edu), or crash it");
+    println!("  usb             the USB controllers and devices the xhci driver found");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
     println!("                    nx      run code on the stack (NX)");
@@ -367,11 +369,6 @@ fn ping(n: u64) {
 }
 
 /// Nanoseconds since boot.
-fn now_ns() -> u64 {
-    let mut si = SysInfo::default();
-    sysinfo(&mut si);
-    si.uptime_ns
-}
 
 /// Whole milliseconds since `t0` (from `now_ns`).
 fn ms_since(t0: u64) -> u64 {
@@ -516,7 +513,8 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
 /// POWER and the pipe's WIRE).
 const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-const PROTOCOL_RIGHTS: [(&str, u64, &str); 2] = [("console", R_CON_POWER, "POWER"), ("pipe", R_PIPE_WIRE, "WIRE")];
+const PROTOCOL_RIGHTS: [(&str, u64, &str); 3] =
+    [("console", R_CON_POWER, "POWER"), ("console", R_CON_INPUT, "INPUT"), ("pipe", R_PIPE_WIRE, "WIRE")];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.
 fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
@@ -860,6 +858,25 @@ fn pci<'a>(mut parts: impl Iterator<Item = &'a str>) {
         i += 1;
     }
     println!("{} devices", i);
+}
+
+fn usb() {
+    for n in 0.. {
+        let mut m = Message::new(USB_LIST);
+        m.args[0] = n;
+        let r = call_timeout(H_USB, &mut m, 5000);
+        if is_err(r) {
+            println!("usb: {}", err_name(r));
+            return;
+        }
+        if m.label != 0 {
+            if n == 0 {
+                println!("usb: no xHCI controllers");
+            }
+            return;
+        }
+        println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?"));
+    }
 }
 
 fn edu(what: Option<&str>) {

@@ -368,6 +368,8 @@ pub const R_PROTOCOL: u64 = 0xFF00;
 pub const R_CLIENT: u64 = R_SEND | R_CALL | R_GRANT | R_TRACE | R_PROTOCOL;
 /// Console protocol right: reboot and power off.
 pub const R_CON_POWER: u64 = 1 << 8;
+/// May type into the console (`CON_INPUT`): the USB keyboard driver's right.
+pub const R_CON_INPUT: u64 = 1 << 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -516,11 +518,17 @@ pub const H_WC: u64 = 7;
 pub const H_WASM: u64 = 8;
 /// glaze's handle to the edu device driver (`PROTO_EDU`).
 pub const H_EDU: u64 = 9;
+/// glaze's handle to the USB driver (`PROTO_USB`).
+pub const H_USB: u64 = 10;
+/// The USB driver's handle to the console (WRITE, and INPUT for key presses).
+pub const H_USB_CONSOLE: u64 = 2;
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
 /// glaze's badge on the handles the manifest gives it ("glaze").
 pub const BADGE_GLAZE: u64 = u64::from_le_bytes(*b"glaze\0\0\0");
+/// The USB driver's badge on its console handle ("usb").
+pub const BADGE_USB: u64 = u64::from_le_bytes(*b"usb\0\0\0\0\0");
 
 // ---------------------------------------------------------------------------
 // Protocols
@@ -598,18 +606,29 @@ pub const CON_READ: u64 = 2;
 pub const CON_CLEAR: u64 = 3;
 pub const CON_REBOOT: u64 = 4;
 pub const CON_POWEROFF: u64 = 5;
+/// Key presses from a keyboard driver (the USB one): the bytes in `data`
+/// are taken as typed. Needs `R_CON_INPUT`.
+pub const CON_INPUT: u64 = 6;
 
 /// One state: the protocol enforces the label set and the POWER right.
 pub const PROTO_CONSOLE: Protocol = Protocol {
     name: "console",
     states: &["ready"],
-    labels: &[("WRITE", CON_WRITE), ("READ", CON_READ), ("CLEAR", CON_CLEAR), ("REBOOT", CON_REBOOT), ("POWEROFF", CON_POWEROFF)],
+    labels: &[
+        ("WRITE", CON_WRITE),
+        ("READ", CON_READ),
+        ("CLEAR", CON_CLEAR),
+        ("REBOOT", CON_REBOOT),
+        ("POWEROFF", CON_POWEROFF),
+        ("INPUT", CON_INPUT),
+    ],
     rules: &[
         rule(0, CON_WRITE, OP_CALL, 0, 0),
         rule(0, CON_READ, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, CON_CLEAR, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, CON_REBOOT, OP_CALL, R_CON_POWER, 0),
         rule(0, CON_POWEROFF, OP_CALL, R_CON_POWER, 0),
+        rule(0, CON_INPUT, OP_CALL, R_CON_INPUT, 0),
     ],
 };
 
@@ -756,6 +775,18 @@ pub const PROTO_EDU: Protocol = Protocol {
     rules: &[rule(0, EDU_TEST, OP_CALL, 0, 0), rule(0, EDU_CRASH, OP_CALL, 0, 0)],
 };
 
+// USB protocol, spoken by the xHCI driver.
+/// Line `args[0]` of its report on the controllers and devices, in `data`;
+/// E_INVAL past the last line.
+pub const USB_LIST: u64 = 1;
+
+pub const PROTO_USB: Protocol = Protocol {
+    name: "usb",
+    states: &["ready"],
+    labels: &[("LIST", USB_LIST)],
+    rules: &[rule(0, USB_LIST, OP_CALL | OP_REPLAY, 0, 0)],
+};
+
 pub const WASM_MAX_MODULE: usize = 32 * 1024;
 pub const WASM_FUEL: u64 = 50_000_000;
 
@@ -791,7 +822,8 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 6] = [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE, &PROTO_WASM, &PROTO_EDU];
+pub const PROTOCOLS: [&Protocol; 7] =
+    [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE, &PROTO_WASM, &PROTO_EDU, &PROTO_USB];
 
 pub fn protocol(name: &str) -> Option<&'static Protocol> {
     PROTOCOLS.iter().copied().find(|p| p.name == name)

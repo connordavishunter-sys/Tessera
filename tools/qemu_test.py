@@ -161,7 +161,7 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
-BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu")
+BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci")
 
 
 def test_boot(m, st):
@@ -198,7 +198,7 @@ def test_boot(m, st):
     check(int(f[1], 16) + (4 << 20) <= 256 << 20, f"DMA pool at {f[1]} reaches past 256 MiB")
     m.expect(r"kiln: PCI 00:00\.0 8086:29c0 Intel host bridge\n")
     m.expect(r"kiln: PCI 00:02\.0 1234:11e8 QEMU unclassified device, MSI\n")
-    m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI-X\n")
+    m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI\n")
     m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
     m.expect(r"kiln: PCI: 7 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
@@ -209,6 +209,9 @@ def test_boot(m, st):
     m.expect(r"kiln: starting scheduler")
     m.expect(r"Type 'help' for a list of commands\.")
     m.expect(re.escape(PROMPT))
+    # The USB driver prints what it found when it is ready, before or after
+    # glaze's prompt: wait for it, so it doesn't land in a later test's output.
+    wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
 
 
 def test_boot_log_on_screen(m, st):
@@ -226,6 +229,82 @@ def test_boot_log_on_screen(m, st):
     check(order == sorted(order), f"boot log and banner out of order on screen: rows {order}")
 
 
+def wait_for(m, pattern, timeout):
+    """Wait for `pattern` anywhere in the serial output so far, without
+    moving the read position."""
+    deadline = time.monotonic() + timeout
+    while not re.search(pattern, m.text()):
+        if time.monotonic() > deadline:
+            raise TestFailure(f"timed out waiting for {pattern!r}\n" + m.tail())
+        time.sleep(0.05)
+
+
+def sendkeys(st, keys, gap=0.05, hold=None):
+    """Type on QEMU's USB keyboard (QEMU key names, space separated), each
+    key held for `hold` ms (QEMU's default: 100)."""
+    for k in keys.split():
+        hmp(st.monitor, "sendkey " + k + (f" {hold}" if hold else ""))
+        time.sleep(gap)
+
+
+def spell(text):
+    names = {" ": "spc", "-": "minus", ".": "dot", "\n": "ret"}
+    return " ".join(names.get(c, f"shift-{c.lower()}" if c.isupper() else c) for c in text)
+
+
+def test_usb(m, st):
+    """`usb` lists the controller (MSI) and the keyboard on its port."""
+    out = m.run("usb")
+    check(re.search(r"^usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, MSI, 1 device$", out, re.M), "no controller line", out)
+    check(re.search(r"^usb: 00:0\d\.0 port \d: 0627:0001 \w+ speed, keyboard, typing into the console \(\d+ reports\)$",
+                    out, re.M), "no keyboard line", out)
+
+
+def test_usb_keyboard(m, st):
+    """Typing on a USB keyboard: QEMU's key events go to its usb-kbd, the
+    xhci driver gets the reports by MSI and types into the console, and
+    glaze sees an ordinary line. Shift, Ctrl-C and keys held down (repeat)."""
+    start = m.pos
+    sendkeys(st, spell("echo Typed-on-USB\n"))
+    m.expect(r"\nTyped-on-USB\n", 10)
+    m.expect(re.escape(PROMPT), 10)
+    # Ctrl-C drops the line.
+    sendkeys(st, spell("echo never") + " ctrl-c")
+    m.expect(r"\^C\n", 10)
+    m.expect(re.escape(PROMPT), 10)
+    # A key held for a second repeats (after 500 ms, every 33 ms).
+    sendkeys(st, spell("echo "))
+    hmp(st.monitor, "sendkey x 1000")
+    time.sleep(1.3)
+    sendkeys(st, "ret")
+    f = m.expect(r"\n(x+)\n", 10)
+    check(10 <= len(f[1]) <= 40, f"holding x for 1 s typed {len(f[1])} of them, expected about 16")
+    m.expect(re.escape(PROMPT), 10)
+    check("never" not in m.text()[start:].replace("echo never", ""), "the ^C'd line ran", m.text()[start:])
+
+
+def test_usb_long_line(m, st):
+    """Hundreds of reports: the keyboard's transfer ring (255 TRBs) and the
+    event ring (256) both wrap around, which needs the cycle bits right."""
+    # Three lines of 65 keys (glaze's lines hold 128 bytes): about 400
+    # reports. Keys are held briefly, so they don't overlap.
+    for i in range(3):
+        text = "ab" * 30
+        sendkeys(st, spell(f"echo {i}{text}\n"), gap=0.03, hold=10)
+        m.expect(rf"\n{i}{text}\n", 20)
+        m.expect(re.escape(PROMPT), 10)
+    out = m.run("usb")
+    f = re.search(r"typing into the console \((\d+) reports\)", out)
+    check(f and int(f[1]) > 300, "fewer than 300 reports: the rings didn't wrap", out)
+
+
+def test_console_input_right(m, st):
+    """Only the USB driver may type into the console: glaze's console handle
+    lacks the INPUT right, so the kernel refuses its CON_INPUT."""
+    out = m.run("call 1 INPUT injected")
+    check("E_PERM" in out, "glaze could type into the console", out)
+
+
 def test_pci(m, st):
     """`pci` lists the devices with their memory BARs (the xHCI's 64-bit BAR
     is above 4 GiB) and who claimed them; glaze, not a PCI task, can't
@@ -233,7 +312,7 @@ def test_pci(m, st):
     out = m.run("pci")
     check(re.search(r"^ *\d+ 00:02\.0 1234:11e8 QEMU unclassified device  bar0 0x[0-9a-f]+ 1M  MSI  \[edu\]$", out, re.M),
           "edu not listed as claimed by the edu driver", out)
-    f = re.search(r"^ *\d+ 00:03\.0 1b36:000d Red Hat USB xHCI controller  bar0 (0x[0-9a-f]+) 16K  MSI-X$", out, re.M)
+    f = re.search(r"^ *\d+ 00:03\.0 1b36:000d Red Hat USB xHCI controller  bar0 (0x[0-9a-f]+) 16K  MSI  \[xhci\]$", out, re.M)
     check(f, "xHCI not listed with its BAR", out)
     check(int(f[1], 16) >= 1 << 32, f"xHCI BAR at {f[1]}, expected above 4 GiB (OVMF puts 64-bit BARs there)")
     check("7 devices" in out, "not 7 devices", out)
@@ -387,6 +466,7 @@ def test_handles(m, st):
         want[slot] = ("client", "'glaze'", "pipe", "idle", restarts[name], ["call", "grant", "trace", "WIRE"])
     want[8] = ("client", "'glaze'", "wasm", getattr(st, "wasm_state", "empty"), restarts["wasm"], ["call", "grant", "trace"])
     want[9] = ("client", "'glaze'", "edu", "ready", restarts["edu"], ["call", "trace"])
+    want[10] = ("client", "'glaze'", "usb", "ready", restarts["xhci"], ["call", "trace"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1267,6 +1347,10 @@ TESTS = [
     test_pci,
     test_edu,
     test_edu_restart,
+    test_usb,
+    test_usb_keyboard,
+    test_usb_long_line,
+    test_console_input_right,
     test_kernel_log_off_screen,  # restarts glaze: after the restart-counting tests
     test_poweroff,
 ]
@@ -1279,8 +1363,13 @@ class State:
         self.info = []
 
 
+# QEMU's xHCI with plain MSI (the kernel doesn't do MSI-X yet; with
+# msix=off QEMU drops MSI too unless asked for it).
+XHCI = "qemu-xhci,id=xhci,msi=on,msix=off"
+
+
 def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,
-                 serial=True, debug_exit=True):
+                 serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False):
     """`monitor`: a Unix socket path for the HMP monitor (screendump), or None.
     `serial=False` gives the machine no COM1 at all, like most laptops.
     `debug_exit=False` leaves out the exit device, so a kernel panic halts
@@ -1296,7 +1385,10 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         *(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"] if debug_exit else []),
         # PCI devices for the drivers: edu (MSI and DMA, for the edu driver's
         # self-test) and an xHCI controller (USB, for the laptop's keyboard).
-        "-device", "edu", "-device", "qemu-xhci",
+        "-device", "edu", "-device", xhci,
+        # A USB keyboard takes QEMU's key events (sendkey) from the PS/2 one.
+        # `usb_keyboard` may also be the device's own option string.
+        *(["-device", usb_keyboard if isinstance(usb_keyboard, str) else "usb-kbd,bus=xhci.0"] if usb_keyboard else []),
         "-no-reboot",  # a triple fault ends the run instead of rebooting forever
     ]
 
@@ -1325,7 +1417,8 @@ def main():
     monitor = os.path.abspath("build/test-monitor.sock")
     if os.path.exists(monitor):
         os.remove(monitor)
-    cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp, monitor)
+    cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp, monitor,
+                       usb_keyboard=True)
     st = State(args.boot_timeout, args.esp)
     st.monitor = monitor
     m = Machine(cmd, args.log)

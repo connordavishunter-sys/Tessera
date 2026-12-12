@@ -153,6 +153,13 @@ pub fn klog_read(cursor: u64, buf: &mut [u8]) -> u64 {
     syscall3(SYS_KLOG_READ, cursor, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+/// Nanoseconds since boot.
+pub fn now_ns() -> u64 {
+    let mut si = SysInfo::default();
+    sysinfo(&mut si);
+    si.uptime_ns
+}
+
 /// The `index`th PCI device, or E_INVAL past the last one. Anyone may ask.
 pub fn pci_info(index: u64, info: &mut abi::pci::PciInfo) -> u64 {
     syscall(SYS_PCI_INFO, index, info as *mut _ as u64)
