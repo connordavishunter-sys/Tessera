@@ -214,12 +214,54 @@ def no_serial_port(esp):
 
 def no_pit(esp):
     """No PIT, and a CPU that doesn't report its TSC frequency (QEMU's
-    qemu64): the kernel can't calibrate its clock and says so, instead of
-    waiting forever for the PIT. Under TCG, whatever the run uses: OVMF
-    itself doesn't start under KVM without a PIT."""
-    return Boot(lambda m, t: expect_panic(m, r"cannot find the TSC frequency: the CPU doesn't report it "
-                                             r"\(CPUID 0x15/0x16\) and the PIT doesn't count", t),
-                args=["-machine", "pit=off"], accel="tcg", cpu="qemu64,+smep,+smap")
+    qemu64): the kernel gives up on the PIT and measures the TSC against the
+    ACPI PM timer. Under TCG, whatever the run uses: OVMF itself doesn't
+    start under KVM without a PIT."""
+    def check(m, t):
+        f = m.expect(r"kiln: tickless: TSC (\d+) MHz \(measured against the ACPI PM timer\)", t)
+        if not 100 <= int(f[1]) <= 20000:
+            raise TestFailure(f"TSC {f[1]} MHz is not plausible")
+        expect_prompt(m, t)
+        # The clock keeps pace with the host's: kernel uptime advances by
+        # about the wall-clock time between two `stats`.
+        def uptime():
+            m.type("stats\r")
+            u = float(m.expect(r"uptime\s+([\d.]+) s", 10)[1])
+            expect_prompt(m, 10)
+            return u, time.monotonic()
+        u0, w0 = uptime()
+        time.sleep(2)
+        u1, w1 = uptime()
+        ratio = (u1 - u0) / (w1 - w0)
+        if not 0.8 < ratio < 1.25:
+            raise TestFailure(f"kernel time ran at {ratio:.2f}x wall-clock time: the PM timer measurement is off")
+    return Boot(check, args=["-machine", "pit=off"], accel="tcg", cpu="qemu64,+smep,+smap")
+
+
+def no_acpi(esp):
+    """`acpi=off`: OVMF's own minimal tables, without a MADT or FADT. The
+    kernel falls back to the 8259 PIC for device IRQs (typing on serial
+    needs COM1's IRQ 4)."""
+    def check(m, t):
+        m.expect(r"kiln: ACPI: no MADT; interrupts go through the 8259 PIC", t)
+        m.expect(r"device IRQs through the 8259 PIC", t)
+        expect_prompt(m, t)
+        m.type("echo via-the-pic\r")
+        m.expect(r"\nvia-the-pic\n", 10)
+    return Boot(check, args=["-machine", "acpi=off"])
+
+
+def reboot(esp):
+    """`reboot` resets through the FADT's reset register (QEMU's: 0xF to port
+    0xCF9). With -no-reboot QEMU exits on a reset, with status 0."""
+    def check(m, t):
+        expect_prompt(m, t)
+        m.type("reboot\r")
+        m.expect(r"kiln: reset: writing 0xf to the FADT reset register \(I/O port 0xcf9\)", 10)
+        status = m.wait_exit(10)
+        if re.search(r"kiln: reset: (pulsing|through|by)", m.text()) or status != 0:
+            raise TestFailure(f"the FADT reset didn't work (exit status {status})\n" + m.tail())
+    return Boot(check)
 
 
 def loader_above_4gib(esp):
@@ -236,7 +278,7 @@ def loader_above_4gib(esp):
 
 
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit, loader_above_4gib]
+             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, loader_above_4gib]
 
 
 def main():

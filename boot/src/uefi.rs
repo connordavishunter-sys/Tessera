@@ -106,7 +106,31 @@ pub struct BootServices {
 }
 
 #[repr(C)]
+#[derive(PartialEq, Eq)]
 pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
+
+/// An entry of the system table's configuration table.
+#[repr(C)]
+pub struct ConfigurationTable {
+    pub vendor_guid: Guid,
+    pub vendor_table: *const c_void,
+}
+
+pub const ACPI_20_TABLE_GUID: Guid =
+    Guid(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
+pub const ACPI_10_TABLE_GUID: Guid =
+    Guid(0xeb9d2d30, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
+
+/// The ACPI RSDP's physical address from the configuration table: the ACPI
+/// 2.0+ one if the firmware lists it, else ACPI 1.0's, else 0.
+pub fn find_rsdp() -> u64 {
+    let st = unsafe { &*ST };
+    let tables = unsafe {
+        core::slice::from_raw_parts(st.configuration_table as *const ConfigurationTable, st.number_of_table_entries)
+    };
+    let find = |g: &Guid| tables.iter().find(|t| t.vendor_guid == *g).map(|t| t.vendor_table as u64);
+    find(&ACPI_20_TABLE_GUID).or_else(|| find(&ACPI_10_TABLE_GUID)).unwrap_or(0)
+}
 
 pub const GOP_GUID: Guid =
     Guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);

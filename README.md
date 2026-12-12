@@ -55,8 +55,10 @@ You can type into either one.
 
 The kernel's log is also drawn on the screen, from its first line until the
 console task takes the screen over, so a machine without a serial port
-(most laptops) still shows how far the boot got. After that the kernel keeps
-logging lines into its own buffer, off screen. If the kernel panics, it takes
+(most laptops) still shows how far the boot got. The console starts by
+reprinting that log (it reads it with `klog_read`), so it stays on screen
+above glaze's banner. After that the kernel keeps logging lines into its
+own buffer, off screen. If the kernel panics, it takes
 the screen back and shows the whole log, then the panic in red. Serial is
 optional: the kernel and the console check for a UART at COM1 (through its
 scratch register) and leave the port alone if there is none.
@@ -110,9 +112,21 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   running from there when it switches to the kernel's page tables, so they
   map its pages too (this is what stopped the first boot on real hardware);
 - a machine without a PIT (`-machine pit=off`) and a CPU that doesn't report
-  its TSC frequency: the kernel panics with a message instead of waiting for
-  the PIT forever. This one always runs under TCG: OVMF doesn't start under
-  KVM without a PIT.
+  its TSC frequency: the kernel gives up on the PIT and measures against
+  the ACPI PM timer, and kernel time then keeps pace with the host's clock
+  across two `stats`. This one always runs under TCG: OVMF doesn't start
+  under KVM without a PIT;
+- `acpi=off`, where OVMF's own minimal tables have no MADT or FADT: device
+  IRQs fall back to the 8259 PIC, and typing on serial still works;
+- `reboot`: the kernel resets through the FADT's reset register (QEMU's:
+  0xF to port 0xCF9), and QEMU, run with `-no-reboot`, exits.
+
+The ACPI parsers (`abi::acpi`) also have host tests, on the MADT, FADT, MCFG
+and HPET copied from the development laptop (`tools/kx/tests/acpi/`), and
+on damaged tables: every truncation, bad checksums, entries running past the
+end. The main suite's `boot` test checks what the kernel reads from QEMU's
+tables, and `boot_log_on_screen` that the console starts by reprinting the
+kernel's log.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -181,7 +195,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
-| `reboot`, `poweroff` | sent to the console driver, which owns those I/O ports |
+| `reboot`, `poweroff` | sent to the console driver, which asks the kernel (`power`): reset through the FADT's reset register (or fallbacks), power-off on QEMU only |
 
 ## Layout
 
@@ -189,10 +203,13 @@ timeout. The full serial output goes to `build/test-serial.log`.
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
+  src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
-  src/arch.rs     GDT, TSS + I/O bitmap, IDT, 8259 PIC, LAPIC timer + TSC clock
+  src/arch.rs     GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC clock
+  src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
+  src/power.rs    reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
@@ -305,7 +322,9 @@ struct definitions. It does the following:
   i9-13900H, reports 38.4 MHz × 156/2 = 2995.2 MHz) but not under QEMU,
   which zeroes those leaves. Otherwise the kernel measures the TSC against
   50 ms of PIT channel 2, giving up after about a second if the PIT doesn't
-  count; with neither, it panics and says so. The LAPIC timer is then
+  count, then against the ACPI PM timer (3.579545 MHz, its port from the
+  FADT); with none of these, it panics and says so. The PIT comes before
+  the PM timer as in Linux, and so that QEMU, which has both, tests both. The LAPIC timer is then
   measured against 10 ms of TSC. The PIT and its IRQ 0 are unused after
   boot, and the boot log names the clock's source. `stats` counts
   timer interrupts, and `spin` shows a busy task left alone until something
@@ -343,6 +362,8 @@ struct definitions. It does the following:
 | 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed |
 | 16 | `trace(h, on)` | turns tracing of `h`'s endpoint on or off; needs `trace`. Returns whether it was on |
 | 17 | `trace_read(h, out, cursor)` | up to 16 trace events of `h`'s endpoint from `cursor` on, the next cursor and how many events were lost; needs `trace` |
+| 18 | `power(op)` | `POWER_RESET` (returns only if every method failed) or `POWER_OFF` (`E_UNSUPPORTED` where the kernel doesn't know the S5 sleep type); drivers only |
+| 19 | `klog_read(cursor, buf, len)` | the kernel's log from byte `cursor` on (the last 16 KiB are kept); drivers only |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -590,9 +611,12 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 
 ## Limits (by design, to stay small)
 
-- It is single-CPU and routes device interrupts through the legacy 8259
-  PIC. The clock assumes a constant-rate TSC, as on any recent x86 CPU.
-  Real laptops would also need a USB keyboard driver.
+- It is single-CPU. Device interrupts are ISA IRQs (edge triggered) only,
+  through the I/O APIC; level-triggered lines and PCI interrupts aren't
+  supported yet. The clock assumes a constant-rate TSC, as on any recent
+  x86 CPU. Real laptops would also need a USB keyboard driver.
+- Power-off works only under QEMU: elsewhere it needs the S5 sleep type
+  from the DSDT's `\_S5`, which is AML, and the kernel doesn't run AML.
 - There is no dynamic task creation, filesystem or name server. The boot
   tasks, their endpoints and their handles are fixed in the boot manifest,
   so there is one server per filter, and a filter serves one stream at a

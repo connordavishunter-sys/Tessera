@@ -1,5 +1,6 @@
-//! x86_64 plumbing: port I/O, GDT/TSS, IDT, the legacy PIC for device
-//! IRQs, and the local APIC timer and TSC for time.
+//! x86_64 plumbing: port I/O, GDT/TSS, IDT, the I/O APICs (or, without
+//! ACPI, the legacy PIC) for device IRQs, and the local APIC timer and TSC
+//! for time.
 
 use crate::KCell;
 use core::arch::asm;
@@ -35,7 +36,11 @@ pub fn write_cr3(v: u64) {
 /// write goes nowhere and the caller carries on.
 pub const QEMU_EXIT_PORT: u16 = 0xF4;
 pub fn qemu_exit(code: u8) {
-    outb(QEMU_EXIT_PORT, code);
+    // Only under QEMU (its ACPI OEM ID): on real hardware port 0xF4 may be
+    // something else.
+    if crate::acpi::is_qemu() {
+        outb(QEMU_EXIT_PORT, code);
+    }
 }
 
 fn read_cr0() -> u64 {
@@ -278,18 +283,10 @@ fn pic_write_mask() {
     outb(0xA1, (m >> 8) as u8);
 }
 
-pub fn pic_unmask(irq: u8) {
-    *PIC_MASK.get() &= !(1 << irq);
-    pic_write_mask();
-}
-
-pub fn pic_eoi(irq: u8) {
-    if irq >= 8 {
-        outb(0xA0, 0x20);
-    }
-    outb(0x20, 0x20);
-}
-
+/// Remap the 8259 PICs to vectors 32..47 (away from the CPU's exceptions)
+/// and leave every input masked but the cascade. With I/O APICs the PICs
+/// stay fully masked; remapping them still matters, because a masked PIC
+/// can raise a spurious IRQ 7 or 15.
 fn init_pic() {
     outb(0x20, 0x11);
     io_wait();
@@ -307,32 +304,149 @@ fn init_pic() {
     io_wait();
     outb(0xA1, 1);
     io_wait();
-    // Only the cascade: device IRQs are unmasked as drivers bind them. The
-    // PIT's IRQ 0 stays masked; the local APIC timer replaces it.
-    *PIC_MASK.get() = !(1 << 2);
+    *PIC_MASK.get() = if ioapic_mode() { 0xFFFF } else { !(1 << 2) };
     pic_write_mask();
 }
 
-/// UEFI firmware may leave the local APIC / IO-APIC configured. Put the
-/// system into "virtual wire" mode so the legacy 8259 PIC drives the CPU's
-/// LINT0 pin, and mask every IO-APIC input so nothing is delivered twice.
+// --- I/O APICs ---------------------------------------------------------------
+
+/// The I/O APICs the MADT lists: their registers (through the direct map)
+/// and the GSIs each serves.
+#[derive(Clone, Copy)]
+struct IoApic {
+    regs: u64,
+    gsi_base: u32,
+    inputs: u32,
+}
+
+static IOAPICS: KCell<([Option<IoApic>; abi::acpi::MAX_IOAPICS], usize)> =
+    KCell::new(([None; abi::acpi::MAX_IOAPICS], 0));
+
+fn ioapic_read(io: &IoApic, reg: u32) -> u32 {
+    unsafe {
+        (io.regs as *mut u32).write_volatile(reg);
+        ((io.regs + 0x10) as *const u32).read_volatile()
+    }
+}
+
+fn ioapic_write(io: &IoApic, reg: u32, v: u32) {
+    unsafe {
+        (io.regs as *mut u32).write_volatile(reg);
+        ((io.regs + 0x10) as *mut u32).write_volatile(v);
+    }
+}
+
+/// Are device interrupts routed through I/O APICs (else through the PIC)?
+pub fn ioapic_mode() -> bool {
+    IOAPICS.get().1 > 0
+}
+
+fn ioapic_for(gsi: u32) -> Option<IoApic> {
+    let (list, n) = IOAPICS.get();
+    list[..*n].iter().flatten().copied().find(|io| (io.gsi_base..io.gsi_base + io.inputs).contains(&gsi))
+}
+
+/// Find the I/O APICs (from the MADT) and mask all their inputs. UEFI
+/// firmware may leave some programmed; inputs are unmasked one by one as
+/// drivers bind IRQs.
+fn init_ioapics() {
+    let Some(madt) = crate::acpi::madt() else { return };
+    let (list, n) = IOAPICS.get();
+    for io in madt.ioapics() {
+        if io.addr as u64 >= abi::PHYS_MAP_SIZE {
+            kprintln!("kiln: I/O APIC {} at {:#x} is outside the direct map; not used", io.id, io.addr);
+            continue;
+        }
+        let mut a = IoApic { regs: abi::PHYS_OFFSET + io.addr as u64, gsi_base: io.gsi_base, inputs: 0 };
+        a.inputs = ((ioapic_read(&a, 1) >> 16) & 0xFF) + 1;
+        for i in 0..a.inputs {
+            ioapic_write(&a, 0x10 + 2 * i, 1 << 16); // masked
+        }
+        kprintln!("kiln: I/O APIC {} at {:#x}: GSI {}-{}", io.id, io.addr, a.gsi_base, a.gsi_base + a.inputs - 1);
+        list[*n] = Some(a);
+        *n += 1;
+    }
+}
+
+/// Route ISA IRQ `irq` to vector IRQ_BASE + irq on this CPU, as the MADT
+/// says it is wired (GSI, polarity, trigger), and unmask it. Level-triggered
+/// lines are refused for now: the kernel acknowledges an IRQ as soon as it
+/// queues the message, and a level line would fire again at once until the
+/// driver had serviced the device.
+fn ioapic_route(irq: u8) -> bool {
+    use abi::acpi::{Polarity, Trigger};
+    let Some(madt) = crate::acpi::madt() else { return false };
+    let r = madt.isa_route(irq);
+    let Some(io) = ioapic_for(r.gsi) else { return false };
+    if r.trigger == Trigger::Level {
+        return false;
+    }
+    let low = if r.polarity == Polarity::Low { 1 << 13 } else { 0 };
+    let entry = 0x10 + 2 * (r.gsi - io.gsi_base);
+    let dest = lapic_read(0x20) >> 24; // this CPU's local APIC ID
+    ioapic_write(&io, entry + 1, dest << 24);
+    ioapic_write(&io, entry, (IRQ_BASE as u32 + irq as u32) | low); // fixed, physical, edge, unmasked
+    true
+}
+
+/// Let ISA IRQ `irq` through to the CPU. False if it can't be routed.
+pub fn irq_enable(irq: u8) -> bool {
+    if ioapic_mode() {
+        return ioapic_route(irq);
+    }
+    *PIC_MASK.get() &= !(1 << irq);
+    pic_write_mask();
+    true
+}
+
+/// Is a PIC IRQ 7 or 15 spurious? (A PIC raises one when an interrupt
+/// goes away before the CPU takes it; nothing is in service then.) In I/O
+/// APIC mode the PICs are cut off (LINT0 masked), so every interrupt on
+/// these vectors is a real one from an I/O APIC.
+pub fn irq_spurious(irq: u8) -> bool {
+    if ioapic_mode() || (irq != 7 && irq != 15) {
+        return false;
+    }
+    let cmd = if irq == 7 { 0x20 } else { 0xA0 };
+    outb(cmd, 0x0B); // read the in-service register
+    if inb(cmd) & 0x80 != 0 {
+        return false;
+    }
+    if irq == 15 {
+        outb(0x20, 0x20); // the master still saw the cascade
+    }
+    true
+}
+
+/// End of interrupt for ISA IRQ `irq`, at whichever controller sent it.
+pub fn irq_eoi(irq: u8) {
+    if ioapic_mode() {
+        lapic_eoi();
+        return;
+    }
+    if irq >= 8 {
+        outb(0xA0, 0x20);
+    }
+    outb(0x20, 0x20);
+}
+
+/// Set up the local APIC. With I/O APICs (from the MADT) device interrupts
+/// come through them, and LINT0 is masked. Without ACPI the legacy 8259 PIC
+/// drives LINT0 ("virtual wire" mode), and the I/O APIC at its usual address
+/// is masked so nothing is delivered twice.
 fn init_apic() {
     *LAPIC_BASE.get() = abi::PHYS_OFFSET + (rdmsr(0x1B) & 0xFFFF_F000);
     lapic_write(LAPIC_LVT_TIMER, 1 << 16); // masked until init_timer
-    lapic_write(0x350, 0x700); // LVT LINT0: ExtINT
+    init_ioapics();
+    lapic_write(0x350, if ioapic_mode() { 1 << 16 } else { 0x700 }); // LVT LINT0: masked, or ExtINT
     lapic_write(0x360, 0x400); // LVT LINT1: NMI
     lapic_write(0xF0, 0x100 | 0xFF); // enable, spurious vector 0xFF
     lapic_write(LAPIC_EOI, 0); // EOI anything pending
-    let ioapic = (abi::PHYS_OFFSET + 0xFEC0_0000) as *mut u32;
-    unsafe {
-        let sel = ioapic;
-        let win = ioapic.add(4);
-        sel.write_volatile(1);
-        let max = (win.read_volatile() >> 16) & 0xFF;
+    if !ioapic_mode() {
+        let a = IoApic { regs: abi::PHYS_OFFSET + 0xFEC0_0000, gsi_base: 0, inputs: 0 };
+        let max = (ioapic_read(&a, 1) >> 16) & 0xFF;
         for i in 0..=max {
-            sel.write_volatile(0x10 + 2 * i);
-            let v = win.read_volatile();
-            win.write_volatile(v | 1 << 16);
+            ioapic_write(&a, 0x10 + 2 * i, 1 << 16);
         }
     }
 }
@@ -366,6 +480,13 @@ fn lapic_read(reg: u64) -> u32 {
 
 pub fn lapic_eoi() {
     lapic_write(LAPIC_EOI, 0);
+}
+
+/// Reset the machine the way that always works: an interrupt with no valid
+/// IDT is a triple fault, and the CPU resets.
+pub fn triple_fault() -> ! {
+    let empty = DescPtr { limit: 0, base: 0 };
+    unsafe { asm!("lidt [{}]", "int3", in(reg) &empty, options(noreturn)) }
 }
 
 pub fn rdtsc() -> u64 {
@@ -460,16 +581,52 @@ fn tsc_hz_from_pit() -> Option<u64> {
     (done && (100_000_000..=20_000_000_000).contains(&hz)).then_some(hz)
 }
 
+/// The ACPI PM timer counts at 3.579545 MHz on every machine that has one.
+const PM_TIMER_HZ: u64 = 3_579_545;
+
+/// Measure the TSC against 50 ms of the ACPI PM timer (its port and width
+/// from the FADT). None if there is none, or it doesn't count.
+fn tsc_hz_from_pm_timer() -> Option<u64> {
+    let (port, wide) = crate::acpi::fadt()?.pm_timer?;
+    let mask: u32 = if wide { u32::MAX } else { 0xFF_FFFF };
+    let read = || {
+        let v: u32;
+        unsafe { asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack)) };
+        v & mask
+    };
+    let ticks = (PM_TIMER_HZ * 50 / 1000) as u32;
+    let p0 = read();
+    let t0 = rdtsc();
+    loop {
+        let elapsed = read().wrapping_sub(p0) & mask;
+        let t1 = rdtsc();
+        if elapsed >= ticks {
+            let hz = ((t1 - t0) as u128 * PM_TIMER_HZ as u128 / elapsed as u128) as u64;
+            return (100_000_000..=20_000_000_000).contains(&hz).then_some(hz);
+        }
+        if t1 - t0 > PIT_TIMEOUT_TSC {
+            return None;
+        }
+    }
+}
+
 /// Find the TSC's frequency (see `TscSource`), then measure the LAPIC timer
 /// (divided by 16) against 10 ms of TSC.
 fn init_timer() {
     let (tsc_hz, source) = match tsc_hz_from_cpuid() {
         Some(v) => v,
+        // The PIT before the PM timer, as Linux does (and so that QEMU,
+        // which has both, tests both: the PIT normally, the PM timer in the
+        // boot scenario without a PIT).
         None => match tsc_hz_from_pit() {
             Some(hz) => (hz, TscSource::Pit),
-            None => panic!(
-                "cannot find the TSC frequency: the CPU doesn't report it (CPUID 0x15/0x16) and the PIT doesn't count"
-            ),
+            None => match tsc_hz_from_pm_timer() {
+                Some(hz) => (hz, TscSource::PmTimer),
+                None => panic!(
+                    "cannot find the TSC frequency: the CPU doesn't report it (CPUID 0x15/0x16), \
+                     the PIT doesn't count and there is no ACPI PM timer"
+                ),
+            },
         },
     };
 
@@ -665,11 +822,15 @@ pub fn init() {
     init_pic();
     init_timer();
     let c = CLOCK.get();
-    kprintln!("kiln: GDT/TSS/IDT loaded, syscall/sysret on, PIC remapped");
+    kprintln!(
+        "kiln: GDT/TSS/IDT loaded, syscall/sysret on, device IRQs through {}",
+        if ioapic_mode() { "the I/O APIC" } else { "the 8259 PIC (no ACPI MADT)" }
+    );
     let source = match c.source {
         TscSource::Cpuid15 => "from CPUID 0x15",
         TscSource::Cpuid16 => "from CPUID 0x15/0x16 (base frequency)",
         TscSource::Pit => "measured against the PIT",
+        TscSource::PmTimer => "measured against the ACPI PM timer",
     };
     kprintln!(
         "kiln: tickless: TSC {} MHz ({}), LAPIC timer {} kHz (one-shot)",

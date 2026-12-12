@@ -11,6 +11,8 @@ pub enum TscSource {
     Cpuid16,
     /// Measured against PIT channel 2.
     Pit,
+    /// Measured against the ACPI PM timer (3.579545 MHz, from the FADT).
+    PmTimer,
 }
 
 /// The TSC frequency in Hz from CPUID leaf 0x15 (`eax` = ratio denominator,

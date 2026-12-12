@@ -135,17 +135,9 @@ fn exception(f: &mut TrapFrame) {
 }
 
 fn irq(n: u8) {
-    if n == 7 || n == 15 {
-        // Possibly spurious: check the PIC's in-service register.
-        let (cmd, bit) = if n == 7 { (0x20, 7) } else { (0xA0, 7) };
-        arch::outb(cmd, 0x0B);
-        if arch::inb(cmd) & (1 << bit) == 0 {
-            if n == 15 {
-                arch::outb(0x20, 0x20); // master still saw the cascade
-            }
-            return;
-        }
+    if arch::irq_spurious(n) {
+        return;
     }
-    arch::pic_eoi(n);
+    arch::irq_eoi(n);
     task::deliver_irq(n);
 }

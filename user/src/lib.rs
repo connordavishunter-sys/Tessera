@@ -140,6 +140,19 @@ pub fn sysinfo(info: &mut SysInfo) -> u64 {
     syscall(SYS_SYSINFO, info as *mut _ as u64, 0)
 }
 
+/// Reset (`POWER_RESET`, returns only on failure) or power off
+/// (`POWER_OFF`): E_UNSUPPORTED if the kernel can't on this machine.
+/// Drivers only.
+pub fn power(op: u64) -> u64 {
+    syscall(SYS_POWER, op, 0)
+}
+
+/// Copy the kernel's log, from byte `cursor` on, into `buf`. Returns the
+/// number of bytes copied (0 at the end). Drivers only.
+pub fn klog_read(cursor: u64, buf: &mut [u8]) -> u64 {
+    syscall3(SYS_KLOG_READ, cursor, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
 pub fn map_framebuffer(fb: &mut FbMapping) -> u64 {
     syscall(SYS_MAP_FRAMEBUFFER, fb as *mut _ as u64, 0)
 }

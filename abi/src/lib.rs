@@ -4,6 +4,7 @@
 //! compiled programs agree on layout.
 #![no_std]
 
+pub mod acpi;
 pub mod clock;
 pub mod kx;
 
@@ -103,6 +104,9 @@ pub struct BootInfo {
     pub kernel_phys: u64,
     pub kernel_virt: u64,
     pub kernel_pages: u64,
+    /// Physical address of the ACPI RSDP, from UEFI's configuration table
+    /// (0 if the firmware has none).
+    pub rsdp: u64,
     pub module_count: u64,
     pub modules: [Module; MAX_MODULES],
     pub mem_count: u64,
@@ -110,7 +114,7 @@ pub struct BootInfo {
 }
 
 pub const BOOTINFO_MAGIC: u64 = 0x4B49_4C4E_424F_4F54; // "KILNBOOT"
-pub const BOOTINFO_VERSION: u32 = 3;
+pub const BOOTINFO_VERSION: u32 = 4;
 
 // ---------------------------------------------------------------------------
 // System calls (`syscall`; rax = number, rdi/rsi/rdx = args, result in rax;
@@ -135,6 +139,13 @@ pub const SYS_HANDLE_CLOSE: u64 = 14;
 pub const SYS_HANDLE_INFO: u64 = 15;
 pub const SYS_TRACE: u64 = 16;
 pub const SYS_TRACE_READ: u64 = 17;
+/// power(op): reset (never returns) or power off; drivers only.
+pub const SYS_POWER: u64 = 18;
+/// klog_read(cursor, buf, len) -> bytes: the kernel's log from byte
+/// `cursor` on (or from its oldest kept byte); drivers only.
+pub const SYS_KLOG_READ: u64 = 19;
+pub const POWER_RESET: u64 = 0;
+pub const POWER_OFF: u64 = 1;
 
 /// Timeout argument (milliseconds) of send / recv / call: block for as long
 /// as it takes. A timeout of 0 means "don't block" (not allowed for call).
@@ -161,6 +172,8 @@ pub const E_PROTOCOL: u64 = -8i64 as u64;
 pub const E_NOSPACE: u64 = -9i64 as u64;
 /// A WebAssembly module trapped (the wasm server says why).
 pub const E_TRAP: u64 = -10i64 as u64;
+/// The kernel can't do that on this machine (yet).
+pub const E_UNSUPPORTED: u64 = -11i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0

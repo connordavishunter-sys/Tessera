@@ -67,11 +67,19 @@ pub fn read(buf: &mut [u8]) -> usize {
 pub fn clear() {
     simple(CON_CLEAR);
 }
-pub fn reboot() {
-    simple(CON_REBOOT);
+/// Reset the machine. Returns only if that failed, with the reason.
+pub fn reboot() -> u64 {
+    power_call(CON_REBOOT)
 }
-pub fn poweroff() {
-    simple(CON_POWEROFF);
+/// Power off. Returns only if that failed, with the reason (E_UNSUPPORTED:
+/// the kernel doesn't know how on this machine yet).
+pub fn poweroff() -> u64 {
+    power_call(CON_POWEROFF)
+}
+fn power_call(label: u64) -> u64 {
+    let mut m = Message::new(label);
+    let r = call(H_CONSOLE, &mut m);
+    if is_err(r) { r } else { m.label }
 }
 
 /// Buffers formatted output into one message, flushing when full.

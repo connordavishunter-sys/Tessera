@@ -18,9 +18,11 @@
 #[macro_use]
 mod serial;
 mod arch;
+mod acpi;
 mod cap;
 mod fbcon;
 mod mm;
+mod power;
 mod syscall;
 mod task;
 mod trace;
@@ -75,6 +77,7 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
         "kiln: kernel image at {:#x} (phys {:#x}, {} KiB), {} boot modules",
         bi.kernel_virt, bi.kernel_phys, bi.kernel_pages * 4, bi.module_count
     );
+    acpi::init(bi.rsdp);
     arch::init();
     mm::init(bi);
     task::init(bi);

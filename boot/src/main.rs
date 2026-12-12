@@ -177,6 +177,12 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     bi.magic = BOOTINFO_MAGIC;
     bi.version = BOOTINFO_VERSION;
     bi.fb = fb;
+    bi.rsdp = find_rsdp();
+    if bi.rsdp == 0 {
+        println!("kiln-boot: warning: the firmware lists no ACPI tables");
+    } else {
+        println!("kiln-boot: ACPI RSDP at {:#x}", bi.rsdp);
+    }
 
     // --- Files from the ESP ---------------------------------------------------
     let vol = Volume::of_image(image)

@@ -136,10 +136,17 @@ fn run(cmdline: &str) {
             println!("bye (the kernel will restart me)");
             exit();
         }
-        "reboot" => console::reboot(),
+        "reboot" => {
+            let r = console::reboot();
+            println!("reboot failed (error {})", r as i64);
+        }
         "poweroff" | "halt" => {
-            console::poweroff();
-            println!("poweroff failed");
+            let r = console::poweroff();
+            if r == E_UNSUPPORTED {
+                println!("poweroff failed: not supported on this machine yet (it needs ACPI's \\_S5, which is AML)");
+            } else {
+                println!("poweroff failed (error {})", r as i64);
+            }
         }
         _ => println!("{}: command not found (try 'help')", cmd),
     }

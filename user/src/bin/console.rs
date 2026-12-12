@@ -8,7 +8,7 @@
 #![no_main]
 
 use ulib::font::{FIRST, GLYPHS, LAST};
-use ulib::io::{inb, outb, outw};
+use ulib::io::{inb, outb};
 use ulib::*;
 
 ulib::entry!(main);
@@ -477,6 +477,18 @@ fn main() {
     let mut term = if map_framebuffer(&mut fbm) == 0 { Some(Term::new(&fbm)) } else { None };
     if let Some(t) = term.as_mut() {
         t.clear();
+        // The kernel's log so far: on a machine without a serial port it is
+        // the only place to see how the boot went (serial has its own copy).
+        let mut buf = [0u8; 512];
+        let mut cursor = 0;
+        loop {
+            let n = klog_read(cursor, &mut buf);
+            if n == 0 || is_err(n) {
+                break;
+            }
+            t.write(&buf[..n as usize]);
+            cursor += n;
+        }
         t.show_cursor();
     }
     serial_init();
@@ -543,16 +555,21 @@ fn main() {
                     reply(r, &m);
                 }
                 CON_REBOOT => {
-                    ps2_wait_write();
-                    outb(0x64, 0xFE); // pulse the CPU reset line
-                    sleep(POWER_GRACE_MS);
-                    m.label = E_INVAL; // still running: it didn't work
+                    // The kernel tries every reset method it knows; it
+                    // returns only if none worked.
+                    m.label = power(POWER_RESET);
+                    m.len = 0;
                     reply(r, &m);
                 }
                 CON_POWEROFF => {
-                    outw(0x604, 0x2000); // QEMU ACPI PM1a_CNT: SLP_EN, S5
-                    sleep(POWER_GRACE_MS);
-                    m.label = E_INVAL;
+                    let e = power(POWER_OFF);
+                    if e == 0 {
+                        sleep(POWER_GRACE_MS);
+                        m.label = E_INVAL; // still running: it didn't work
+                    } else {
+                        m.label = e;
+                    }
+                    m.len = 0;
                     reply(r, &m);
                 }
                 _ => {

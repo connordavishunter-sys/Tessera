@@ -170,6 +170,7 @@ def test_boot(m, st):
     f = m.expect(r"kiln-boot: framebuffer (\d+)x(\d+) at 0x[0-9a-f]+ \(stride (\d+), (\d+) KiB\)", timeout=st.boot_timeout)
     w, h, stride, kib = map(int, f.groups())
     check(stride >= w and kib == stride * h * 4 // 1024, f"framebuffer size {kib} KiB, expected {stride * h * 4 // 1024}")
+    m.expect(r"kiln-boot: ACPI RSDP at 0x[0-9a-f]+\n")
     # The loader reads each boot program from \\kiln on the ESP...
     sizes = {}
     while len(sizes) < len(BOOT_PROGRAMS):
@@ -182,9 +183,15 @@ def test_boot(m, st):
     # ...and the kernel sees them as modules.
     m.expect(r"kiln: microkernel booting")
     m.expect(rf"kiln: kernel image at 0xffffffff80000000 \(phys 0x[0-9a-f]+, \d+ KiB\), {len(BOOT_PROGRAMS)} boot modules")
+    # QEMU q35's ACPI tables, as the kernel reads them.
+    m.expect(r"kiln: ACPI 2\.0\+ \(BOCHS\), XSDT with \d+ tables\n")
+    m.expect(r"kiln: ACPI MADT: 1 CPUs, I/O APIC 0 at 0xfec00000 \(GSI 0\+\), IRQ 0 -> GSI 2 \(edge high\)")
+    m.expect(r"kiln: ACPI FADT: SCI IRQ 9, PM timer at port 0x608 \(24-bit\), reset: 0xf to I/O port 0xcf9, 8042 present\n")
+    m.expect(r"kiln: ACPI MCFG: PCI segment 0 configuration space at 0x[0-9a-f]+, buses 0-255\n")
     m.expect(r"kiln: NX on, SMEP on, SMAP on, kernel write protection on")
     m.expect(r"kiln: task load addresses are random, from (RDRAND|the TSC)")
-    m.expect(r"kiln: GDT/TSS/IDT loaded, syscall/sysret on")
+    m.expect(r"kiln: I/O APIC 0 at 0xfec00000: GSI 0-23\n")
+    m.expect(r"kiln: GDT/TSS/IDT loaded, syscall/sysret on, device IRQs through the I/O APIC\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
     st.boot_bases = {}
     for task in ("console", "ping", "glaze"):
@@ -193,6 +200,21 @@ def test_boot(m, st):
     m.expect(r"kiln: starting scheduler")
     m.expect(r"Type 'help' for a list of commands\.")
     m.expect(re.escape(PROMPT))
+
+
+def test_boot_log_on_screen(m, st):
+    """The console starts by reprinting the kernel's log (a machine without
+    serial has no other record of the boot), then glaze's banner."""
+    time.sleep(0.3)
+    rows, _ = read_screen(*screendump(st.monitor, "build/test-screen.ppm"))
+    text = [r.rstrip() for r in rows]
+    def row(prefix):
+        hits = [i for i, r in enumerate(text) if r.startswith(prefix)]
+        check(hits, f"{prefix!r} is not on screen:\n" + "\n".join("    | " + r for r in text if r))
+        return hits[0]
+    order = [row("kiln: microkernel booting"), row("kiln: ACPI MADT:"), row("kiln: starting scheduler"),
+             row("kiln - a tiny x86_64 microkernel"), row("kiln> ")]
+    check(order == sorted(order), f"boot log and banner out of order on screen: rows {order}")
 
 
 def test_echo(m, st):
@@ -1145,6 +1167,7 @@ def test_screen(m, st):
 
 TESTS = [
     test_boot,
+    test_boot_log_on_screen,
     test_echo,
     test_unknown_command,
     test_ctrl_c_cancels_line,

@@ -46,6 +46,8 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_HANDLE_INFO => handle_info(a, b),
         SYS_TRACE => trace_ctl(a, b),
         SYS_TRACE_READ => trace_read(a, b, c),
+        SYS_POWER => power(a),
+        SYS_KLOG_READ => klog_read(a, b, c),
         _ => E_INVAL,
     };
 }
@@ -445,6 +447,44 @@ fn trace_read(h: u64, uptr: u64, cursor: u64) -> u64 {
     }
 }
 
+fn power(op: u64) -> u64 {
+    if !task::k().tasks[task::current()].driver {
+        return E_PERM;
+    }
+    match op {
+        POWER_RESET => crate::power::reset(),
+        POWER_OFF => crate::power::power_off(),
+        _ => E_INVAL,
+    }
+}
+
+/// Copy the kernel log into user memory, a page-sized chunk at a time.
+fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
+    if !task::k().tasks[task::current()].driver {
+        return E_PERM;
+    }
+    let mut chunk = [0u8; 512];
+    let mut done = 0u64;
+    let start = crate::serial::log_start(cursor);
+    while done < len {
+        let want = (len - done).min(chunk.len() as u64) as usize;
+        let n = crate::serial::log_read(start + done, &mut chunk[..want]);
+        if n == 0 {
+            break;
+        }
+        if !mm::user_range_ok(cur_pml4(), uptr + done, n as u64, true) {
+            return E_FAULT;
+        }
+        let dst = (uptr + done) as *mut u8;
+        arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, n) });
+        done += n as u64;
+        if n < want {
+            break;
+        }
+    }
+    done
+}
+
 fn handle_close(h: u64) -> u64 {
     let cur = task::current();
     if cap::get(cur, h).is_none() {
@@ -515,8 +555,10 @@ fn irq_register(irq: u64, h: u64) -> u64 {
     if hd.rights as u64 & R_RECV == 0 {
         return E_PERM;
     }
+    if !crate::arch::irq_enable(irq as u8) {
+        return E_INVAL; // not routable (or level triggered, not supported yet)
+    }
     k.irq_ep[irq as usize] = Some(hd.object);
-    crate::arch::pic_unmask(irq as u8);
     0
 }
 
