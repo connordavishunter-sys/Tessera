@@ -84,6 +84,10 @@ fn read_line(line: &mut [u8]) -> Option<usize> {
 fn run(cmdline: &str) {
     let mut parts = cmdline.split_whitespace();
     let Some(cmd) = parts.next() else { return };
+    if cmd != "trace" && cmdline.contains('>') {
+        redirect(cmdline);
+        return;
+    }
     if cmd != "trace" && cmdline.contains('|') {
         pipeline(cmdline);
         return;
@@ -102,7 +106,23 @@ fn run(cmdline: &str) {
             println!();
         }
         "clear" => console::clear(),
-        "cat" => cat(),
+        "cat" => match parts.next() {
+            Some(path) => cat_file(path),
+            None => cat(),
+        },
+        "ls" => ls(parts.next().unwrap_or("")),
+        "stat" => stat(parts.next().unwrap_or("")),
+        "mkdir" => match parts.next() {
+            Some(path) => mkdir(path),
+            None => println!("usage: mkdir <path>"),
+        },
+        "rm" => match parts.next() {
+            Some(path) => rm(path),
+            None => println!("usage: rm <path>"),
+        },
+        "cd" => cd(parts.next().unwrap_or("/")),
+        "pwd" => pwd(),
+        "fs" => fs_cmd(parts),
         "wasm" => wasm(parts),
         "ps" => ps(),
         "stats" | "uptime" | "mem" => stats(),
@@ -196,8 +216,9 @@ fn pipeline(line: &str) {
         return;
     }
 
-    // Wire from the last stage back to the first.
-    let mut down = handle_dup(H_CONSOLE, R_CALL | R_GRANT);
+    // Wire from the last stage back to the first. The last one writes to my
+    // output: the console (without POWER), or a file I redirected to.
+    let mut down = output_copy();
     for i in (0..n).rev() {
         let (h, name, args) = stages[i];
         let mut m = Message::new(PIPE_CONNECT);
@@ -237,6 +258,18 @@ fn pipeline(line: &str) {
     }
 }
 
+/// A copy of my output handle to give another task, able to take WRITE
+/// and nothing more: the console without POWER, a pipe without WIRE (no
+/// rewiring my pipeline), or a file with the fs WRITE right (APPEND needs
+/// it). Those are all bit 8, so it goes by the handle's protocol.
+fn output_copy() -> u64 {
+    let out = console::output();
+    let mut hi = HandleInfo::default();
+    handle_info(out, &mut hi);
+    let file = hi.protocol.starts_with(b"fs\0");
+    handle_dup(out, R_CALL | R_GRANT | if file { R_FS_WRITE } else { 0 })
+}
+
 /// END the stream through `h`; returns the first error.
 fn end_stream(h: u64) -> u64 {
     let mut m = Message::new(PIPE_END);
@@ -257,6 +290,17 @@ fn help() {
     println!("  wasm call [<function>] [args...] [fuel=n]  run the module last sent");
     println!("  <cmd> | <filter> [| <filter>...]  pipe a command's output through filter servers:");
     println!("                    upper, rev (each line), grep <text>, wc; ends at the console");
+    println!("  <cmd> > <file>  write a command's output to a file (>> appends); works after pipes too");
+    println!("  ls [path]       list a directory (paths without / start at the current one)");
+    println!("  cat <path>      print a file");
+    println!("  stat <path>     a file's or directory's kind, size and inode number");
+    println!("  mkdir <path>    make a directory");
+    println!("  rm <path>       remove a file or an empty directory");
+    println!("  cd [path]       change directory: a handle to it; there is no .., so cd / goes back");
+    println!("  cd +<slot>      use a directory handle I hold (say a read-only copy made with dup)");
+    println!("  pwd             the current directory");
+    println!("  fs [compact|crash|churn <file> <n>]  the volume's report; compact its log;");
+    println!("                  crash the fs server (it replays the log); overwrite a file n times");
     println!("  ps              list tasks");
     println!("  stats           uptime, memory and IPC counters");
     println!("  ping [n]        time n IPC round trips to the ping server");
@@ -510,11 +554,13 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
 /// POWER and the pipe's WIRE).
 const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-const PROTOCOL_RIGHTS: [(&str, u64, &str); 4] = [
+const PROTOCOL_RIGHTS: [(&str, u64, &str); 6] = [
     ("console", R_CON_POWER, "POWER"),
     ("console", R_CON_INPUT, "INPUT"),
     ("pipe", R_PIPE_WIRE, "WIRE"),
     ("acpi", R_ACPI_POWER, "POWER"),
+    ("fs", R_FS_WRITE, "WRITE"),
+    ("block", R_BLK_WRITE, "WRITE"),
 ];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.
@@ -548,7 +594,7 @@ fn dup(mut args: core::str::SplitWhitespace) {
         return;
     };
     let Some(rights) = parse_rights(args) else {
-        println!("dup: rights are send, call, grant, trace, POWER, WIRE or none");
+        println!("dup: rights are send, call, grant, trace, POWER, WIRE, WRITE or none");
         return;
     };
     show_new("dup", handle_dup(h, rights));
@@ -715,7 +761,7 @@ fn crash(what: &str) {
 // ---------------------------------------------------------------------------
 
 /// The handles glaze traces through, and each one's read cursor.
-const NT: usize = 7;
+const NT: usize = 9;
 const TRACED: [(u64, &str); NT] = [
     (H_CONSOLE, "console"),
     (H_PING, "ping"),
@@ -724,6 +770,8 @@ const TRACED: [(u64, &str); NT] = [
     (H_GREP, "grep"),
     (H_WC, "wc"),
     (H_WASM, "wasm"),
+    (H_FS, "fs"),
+    (H_BLOCK, "ramdisk"),
 ];
 static CURSORS: [core::sync::atomic::AtomicU64; NT] = [const { core::sync::atomic::AtomicU64::new(0) }; NT];
 
@@ -1168,7 +1216,7 @@ fn wasm_call(func: &str, args: core::str::SplitWhitespace) {
     m.set_bytes(func.as_bytes());
     // The server gets a copy of my output handle without POWER or WIRE: it
     // may only write.
-    let out = handle_dup(console::output(), R_CALL | R_GRANT);
+    let out = output_copy();
     if !is_err(out) {
         m.handles[0] = out as u32;
     }
@@ -1258,4 +1306,312 @@ fn wasm_chunk(chunk: &mut Message) -> bool {
     }
     *chunk = Message::new(WASM_CHUNK);
     !is_err(r)
+}
+
+// ---------------------------------------------------------------------------
+// Files: the fs server, through handles. My root directory handle is H_FS;
+// the current directory is another directory handle (or H_FS itself).
+// ---------------------------------------------------------------------------
+
+/// The current directory's handle, and whether `cd` opened it (and so
+/// closes it when it moves on) or it is one I hold anyway.
+static CWD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(H_FS);
+static CWD_OPENED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Its path, for `pwd` (the fs server keeps none: a handle is all there is).
+static mut CWD_PATH: ([u8; 128], usize) = ([0; 128], 0);
+
+const FS_MS: u64 = 10_000;
+
+fn cwd() -> u64 {
+    CWD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which handle a path starts from, and the rest of it: `/x` from the root,
+/// `x` from the current directory. Trailing slashes are dropped.
+fn resolve(path: &str) -> (u64, &str) {
+    match path.strip_prefix('/') {
+        Some(rest) => (H_FS, rest.trim_matches('/')),
+        None => (cwd(), path.trim_end_matches('/')),
+    }
+}
+
+/// Call the fs through `h`; the reply, or the error.
+fn fs_call(h: u64, label: u64, arg: u64, data: &[u8]) -> Result<Message, u64> {
+    let mut m = Message::new(label);
+    m.args[0] = arg;
+    m.set_bytes(data);
+    let r = call_timeout(h, &mut m, FS_MS);
+    let r = if is_err(r) { r } else { m.label };
+    if is_err(r) { Err(r) } else { Ok(m) }
+}
+
+/// Open `path`: a new handle in my table (close it when done), and STAT's
+/// answer.
+fn open(path: &str, rw: bool, flags: u64) -> Result<(u64, Message), u64> {
+    let (h, rest) = resolve(path);
+    let m = fs_call(h, if rw { FS_OPEN_RW } else { FS_OPEN }, flags, rest.as_bytes())?;
+    Ok((m.handles[0] as u64, m))
+}
+
+fn fs_err(cmd: &str, path: &str, e: u64) {
+    println!("{}: {}: {}", cmd, path, err_name(e));
+}
+
+/// `cmd > file`, `cmd >> file`: the command's output goes to the file.
+fn redirect(line: &str) {
+    let at = line.rfind('>').unwrap();
+    let append = line[..at].ends_with('>');
+    let cmd = line[..if append { at - 1 } else { at }].trim();
+    let path = line[at + 1..].trim();
+    if cmd.is_empty() || path.is_empty() || path.contains(' ') {
+        println!("usage: <command> > <file>  or  <command> >> <file>");
+        return;
+    }
+    let flags = FS_CREATE | if append { 0 } else { FS_TRUNC };
+    let (h, _) = match open(path, true, flags) {
+        Ok(x) => x,
+        Err(e) => return fs_err(">", path, e),
+    };
+    let prev = console::set_output(h);
+    run(cmd);
+    let err = console::output_error();
+    console::set_output(prev);
+    handle_close(h);
+    if err != 0 {
+        fs_err(">", path, err);
+    }
+}
+
+fn cat_file(path: &str) {
+    let (h, st) = match open(path, false, 0) {
+        Ok(x) => x,
+        Err(e) => return fs_err("cat", path, e),
+    };
+    if st.args[0] != abi::fs::KIND_FILE as u64 {
+        handle_close(h);
+        return fs_err("cat", path, E_INVAL);
+    }
+    let mut off = 0;
+    let mut last = b'\n';
+    loop {
+        match fs_call(h, FS_READ, off, b"") {
+            Ok(m) if m.len == 0 => break,
+            Ok(m) => {
+                last = m.bytes()[m.bytes().len() - 1];
+                // Through my output, so `cat f | upper` and `cat a > b` work.
+                let r = console::write_to(console::output(), m.bytes());
+                if is_err(r) {
+                    break; // the pipeline or file reports it
+                }
+                off += m.len;
+            }
+            Err(e) => {
+                fs_err("cat", path, e);
+                break;
+            }
+        }
+    }
+    if last != b'\n' && console::output() == H_CONSOLE {
+        println!(); // keep the prompt on a line of its own
+    }
+    handle_close(h);
+}
+
+fn ls(path: &str) {
+    let (h, opened) = if path.is_empty() {
+        (cwd(), false)
+    } else {
+        match open(path, false, 0) {
+            Ok((h, st)) if st.args[0] == abi::fs::KIND_DIR as u64 => (h, true),
+            Ok((h, st)) => {
+                println!("{:>8}  {}", st.args[1], path);
+                handle_close(h);
+                return;
+            }
+            Err(e) => return fs_err("ls", path, e),
+        }
+    };
+    for i in 0.. {
+        match fs_call(h, FS_LIST, i, b"") {
+            Ok(m) => {
+                let name = core::str::from_utf8(m.bytes()).unwrap_or("?");
+                if m.args[0] == abi::fs::KIND_DIR as u64 {
+                    println!("{:>8}  {}/", "dir", name);
+                } else {
+                    println!("{:>8}  {}", m.args[1], name);
+                }
+            }
+            Err(E_NOENT) => break,
+            Err(e) => {
+                fs_err("ls", path, e);
+                break;
+            }
+        }
+    }
+    if opened {
+        handle_close(h);
+    }
+}
+
+fn stat(path: &str) {
+    let (h, rest) = resolve(path);
+    match fs_call(h, FS_OPEN, 0, rest.as_bytes()) {
+        Ok(m) => {
+            handle_close(m.handles[0] as u64);
+            let kind = if m.args[0] == abi::fs::KIND_DIR as u64 { "directory" } else { "file" };
+            let unit = if m.args[0] == abi::fs::KIND_DIR as u64 { "entries" } else { "bytes" };
+            println!("{}: {}, {} {}, inode {}", if path.is_empty() { "." } else { path }, kind, m.args[1], unit, m.args[2]);
+        }
+        Err(e) => fs_err("stat", path, e),
+    }
+}
+
+fn mkdir(path: &str) {
+    match open(path, true, FS_CREATE | FS_DIR) {
+        Ok((h, _)) => {
+            handle_close(h);
+        }
+        Err(e) => fs_err("mkdir", path, e),
+    }
+}
+
+fn rm(path: &str) {
+    let (h, rest) = resolve(path);
+    if let Err(e) = fs_call(h, FS_UNLINK, 0, rest.as_bytes()) {
+        fs_err("rm", path, e);
+    }
+}
+
+fn set_cwd(h: u64, opened: bool, path: &[u8]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let old = CWD.swap(h, Relaxed);
+    if CWD_OPENED.swap(opened, Relaxed) && old != h {
+        handle_close(old);
+    }
+    // Only this task's one thread touches it.
+    let p = unsafe { &mut *core::ptr::addr_of_mut!(CWD_PATH) };
+    let n = path.len().min(p.0.len());
+    p.0[..n].copy_from_slice(&path[..n]);
+    p.1 = n;
+}
+
+fn cwd_path() -> &'static str {
+    let p = unsafe { &*core::ptr::addr_of!(CWD_PATH) };
+    core::str::from_utf8(&p.0[..p.1]).unwrap_or("?")
+}
+
+/// `cd path`: open the directory and make that handle the current one (a
+/// writable handle if my current one can write, else read-only). `cd /`
+/// goes back to the root; `cd +slot` uses a handle I already hold.
+fn cd(path: &str) {
+    if path == "/" {
+        return set_cwd(H_FS, false, b"");
+    }
+    if let Some(slot) = path.strip_prefix('+').and_then(|s| s.parse::<u64>().ok()) {
+        return match fs_call(slot, FS_STAT, 0, b"") {
+            Ok(m) if m.args[0] == abi::fs::KIND_DIR as u64 => {
+                let mut label = [0u8; 16];
+                let mut w = Buf { b: &mut label, n: 0 };
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("<slot {}>", slot));
+                let n = w.n;
+                set_cwd(slot, false, &label[..n]);
+            }
+            Ok(_) => fs_err("cd", path, E_INVAL),
+            Err(e) => fs_err("cd", path, e),
+        };
+    }
+    let mut hi = HandleInfo::default();
+    let (from, _) = resolve(path);
+    handle_info(from, &mut hi);
+    let rw = hi.rights & R_FS_WRITE != 0;
+    match open(path, rw, 0) {
+        Ok((h, st)) if st.args[0] == abi::fs::KIND_DIR as u64 => {
+            // The new path: absolute, or the current one plus this.
+            let mut buf = [0u8; 128];
+            let mut w = Buf { b: &mut buf, n: 0 };
+            let rel = path.trim_matches('/');
+            let _ = if path.starts_with('/') {
+                core::fmt::Write::write_fmt(&mut w, format_args!("/{}", rel))
+            } else {
+                core::fmt::Write::write_fmt(&mut w, format_args!("{}/{}", cwd_path(), rel))
+            };
+            let n = w.n;
+            set_cwd(h, true, &buf[..n]);
+        }
+        Ok((h, _)) => {
+            handle_close(h);
+            fs_err("cd", path, E_INVAL);
+        }
+        Err(e) => fs_err("cd", path, e),
+    }
+}
+
+fn pwd() {
+    let p = cwd_path();
+    println!("{} (handle {})", if p.is_empty() { "/" } else { p }, cwd());
+}
+
+/// A byte buffer to format into.
+struct Buf<'a> {
+    b: &'a mut [u8],
+    n: usize,
+}
+
+impl core::fmt::Write for Buf<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let k = s.len().min(self.b.len() - self.n);
+        self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+        self.n += k;
+        Ok(())
+    }
+}
+
+fn fs_cmd(mut parts: core::str::SplitWhitespace) {
+    match parts.next() {
+        None => {
+            for i in 0.. {
+                match fs_call(H_FS, FS_INFO, i, b"") {
+                    Ok(m) => println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?")),
+                    Err(E_NOENT) => break,
+                    Err(e) => {
+                        println!("fs: {}", err_name(e));
+                        break;
+                    }
+                }
+            }
+        }
+        Some("compact") => match fs_call(H_FS, FS_COMPACT, 0, b"") {
+            Ok(m) => println!("fs compact: {} records in {} pieces", m.args[0], m.args[1]),
+            Err(e) => println!("fs compact: {}", err_name(e)),
+        },
+        Some("crash") => {
+            let r = fs_call(H_FS, FS_CRASH, 0, b"");
+            println!("fs crash: {}", err_name(r.err().unwrap_or(0)));
+        }
+        Some("churn") => {
+            let (Some(path), Some(n)) = (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) else {
+                println!("usage: fs churn <file> <times>");
+                return;
+            };
+            let (h, _) = match open(path, true, FS_CREATE) {
+                Ok(x) => x,
+                Err(e) => return fs_err("fs churn", path, e),
+            };
+            // Each pass writes a full message at offset 0: the log grows by
+            // two pieces a time, and fills, and compacts.
+            let t0 = now_ns();
+            let mut line = [b'.'; MSG_DATA];
+            for i in 0..n {
+                let mut w = Buf { b: &mut line, n: 0 };
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("pass {:>8} of {:>8}", i + 1, n));
+                if let Err(e) = fs_call(h, FS_WRITE, 0, &line) {
+                    println!("fs churn: pass {}: {}", i + 1, err_name(e));
+                    break;
+                }
+            }
+            handle_close(h);
+            println!("fs churn: {} writes in {} ms", n, ms_since(t0));
+        }
+        Some(other) => println!("fs: unknown subcommand '{}' (compact, crash, churn)", other),
+    }
 }

@@ -18,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,8 +75,10 @@ pub const EP_WASM: usize = 7;
 pub const EP_EDU: usize = 8;
 pub const EP_XHCI: usize = 9;
 pub const EP_ACPI: usize = 10;
+pub const EP_RAMDISK: usize = 11;
+pub const EP_FS: usize = 12;
 
-static ENDPOINTS: KCell<[Endpoint; 11]> = KCell::new([
+static ENDPOINTS: KCell<[Endpoint; 13]> = KCell::new([
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
@@ -88,6 +90,8 @@ static ENDPOINTS: KCell<[Endpoint; 11]> = KCell::new([
     ep(TID_EDU, &PROTO_EDU),
     ep(TID_XHCI, &PROTO_USB),
     ep(TID_ACPI, &PROTO_ACPI),
+    ep(TID_RAMDISK, &PROTO_BLOCK),
+    ep(TID_FS, &PROTO_FS),
 ]);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
@@ -183,6 +187,30 @@ const MANIFEST: &[Grant] = &[
         rights: R_CALL | R_TRACE | R_ACPI_POWER,
         badge: BADGE_GLAZE,
     },
+    // The file system. The ramdisk owns its endpoint and nothing else. The
+    // fs server owns its endpoint, may read and write the ramdisk, and write
+    // to the console. glaze gets the root directory (its badge is the
+    // root's inode number), and may read the ramdisk but not write it.
+    Grant { tid: TID_RAMDISK, slot: H_SERVICE, kind: Kind::Owner, ep: EP_RAMDISK, rights: R_RECV | R_MINT, badge: 0 },
+    Grant { tid: TID_FS, slot: H_SERVICE, kind: Kind::Owner, ep: EP_FS, rights: R_RECV | R_MINT, badge: 0 },
+    Grant {
+        tid: TID_FS,
+        slot: H_FS_BLOCK,
+        kind: Kind::Client,
+        ep: EP_RAMDISK,
+        rights: R_CALL | R_BLK_WRITE,
+        badge: BADGE_FS,
+    },
+    Grant { tid: TID_FS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_FS },
+    Grant {
+        tid: TID_GLAZE,
+        slot: H_FS,
+        kind: Kind::Client,
+        ep: EP_FS,
+        rights: R_CALL | R_GRANT | R_TRACE | R_FS_WRITE,
+        badge: fs::ROOT as u64,
+    },
+    Grant { tid: TID_GLAZE, slot: H_BLOCK, kind: Kind::Client, ep: EP_RAMDISK, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
 ];
 
 const fn filter_owner(i: usize) -> Grant {

@@ -2,9 +2,9 @@
 
 kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
-glaze shell, the filter servers that glaze chains into pipelines and a
-WebAssembly runtime are ordinary user-mode tasks that talk over message
-passing.
+glaze shell, the filter servers that glaze chains into pipelines, a
+WebAssembly runtime and a log-structured file system are ordinary user-mode
+tasks that talk over message passing.
 
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
@@ -90,7 +90,7 @@ make test                       # boot headless, drive glaze over serial, check 
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
 make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
-make kx-test                    # only the host tests (KX format, CPUID clock math; see below)
+make kx-test                    # only the host tests (KX format, CPUID clock math, the file system...; see below)
 ```
 
 `make test` runs the host tests, then `tools/boot_test.py`, then the
@@ -181,6 +181,26 @@ the console's ports, a device the edu driver claimed, another IRQ and a heap
 past its limit. `poweroff` checks that power-off went through the ACPI
 server, not the kernel's QEMU-only fallback.
 
+The file system's volume code (`abi::fs`) has host tests on a disk in
+memory that can lose power after any number of piece writes
+(`tools/kx/tests/fs.rs`). The main one runs a workload that fills the log
+and compacts several times by itself, crashes it at every one of its
+writes in turn (several hundred points), and remounts: each time, exactly
+the operations that had returned are there, and the volume goes on
+working. Others check a torn record at the end is erased, a flipped bit
+or a bad record stops the replay there, losing the newer superblock falls
+back to the log before the last compaction, a removed node's inode number
+is never handed out again (across compaction and remount), holes and
+truncation read zeroes, and a full volume refuses writes without logging
+anything. In QEMU, `fs` through `fs_trace` check files, directories,
+redirects and the errors, pipelines into and out of files, that `..` is
+refused and a copy of the root without `WRITE` (and everything opened
+through it) can't write, that handles from before an fs restart still work
+after the replay, that 9000 overwrites compact the log and survive a
+restart, that glaze can read but not write the ramdisk, that the volume
+outlives a ramdisk restart (written back from the fs server's memory) and
+then an fs restart too, and the trace of a file write.
+
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
 The main suite's `screen` test checks every text cell against a model of the
@@ -218,7 +238,8 @@ operations against V8's answers, a module feeding a pipeline, each kind of
 trap, exact fuel accounting, a module pasted as base64 over serial with its
 start function and fresh globals on every run, malformed and oversized
 modules refused, the wasm protocol enforced, and 40 runs in a row with no
-restart, leaked handle or page), and `poweroff`. Before booting, `make test`
+restart, leaked handle or page), the file system (see above), and
+`poweroff`. Before booting, `make test`
 runs `tools/wat2wasm.py --check`, so a committed `.wasm` can't drift from
 its `.wat`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
@@ -231,6 +252,11 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `help`, `echo`, `clear` (also ^L) | the basics |
 | `<command> \| <filter> [args] [\| …]` | runs a glaze command with its output going through filter servers by IPC, ending at the console: `upper`, `rev` (reverses each line), `grep <text>`, `wc`. `ps \| grep recv \| wc`, `help \| grep trace \| upper` |
 | `cat` | prints the lines you type until ^C, so `cat \| rev` makes the keyboard a source |
+| `ls [path]`, `cat <path>`, `stat <path>` | list a directory, print a file, show a node's kind, size and inode number. Paths starting with `/` are from the root, others from the current directory; there is no `..` |
+| `mkdir <path>`, `rm <path>` | make a directory, remove a file or an empty directory |
+| `<command> > <file>`, `<command> >> <file>` | write (or append) any command's output to a file, pipelines included: `ps \| grep recv > procs`, `cat procs \| wc`, `wasm run primes 50 >> out` |
+| `cd [path]`, `cd +<slot>`, `pwd` | change the current directory: a handle to it (writable only if the one it was opened through was); `cd /` goes back to the root; `cd +slot` uses a directory handle glaze holds, such as a read-only copy of the root made with `dup 12 call grant` |
+| `fs [compact\|crash\|churn <file> <n>]` | the volume's report: the log's region, use and epoch, the contents, how the last mount went, compactions; `compact` compacts the log now; `crash` kills the fs server, which replays the log when it restarts; `churn` overwrites a file `n` times |
 | `wasm [list]` | the WebAssembly modules glaze carries: `hello`, `fib`, `primes`, `traps` (ways to fail) and `ops` (374 integer operations checked against V8's answers) |
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
@@ -243,7 +269,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping, filter and wasm endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping, filter, wasm, fs and ramdisk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
@@ -262,6 +288,7 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
   src/pci.rs      BAR decoding, the capability walk, class names (tested on the host)
+  src/fs.rs       the file system's volume: log records, replay, compaction (tested on the host)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
@@ -288,6 +315,8 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 9)
   xhci.rs     xHCI host controller driver and USB boot keyboards (task 10)
   acpi.rs     the ACPI server (task 11): uACPI's kernel API, events, the report
+  ramdisk.rs  4 MiB of memory as a block device (task 12)
+  fs.rs       the fs server (task 13): abi::fs over the fs protocol, its log on the ramdisk
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
                    power button, lid, AC, batteries, power-off
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
@@ -311,7 +340,7 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi
+build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi, ramdisk, fs
 ```
 
 To change a program, replace its `.kx` file; neither the loader nor the
@@ -757,6 +786,49 @@ At start the server prints one line: how long the namespace took to load,
 how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
+**Files.** The file system is two servers. The `ramdisk` (task 12) serves
+4 MiB of memory over the block protocol, one 128-byte piece per message;
+a disk driver will speak the same protocol. The `fs` server (task 13)
+keeps the volume (`abi::fs`) and serves the fs protocol. Only the fs server
+may write the ramdisk (`R_BLK_WRITE`); glaze may read it.
+
+Every handle to the fs server names one file or directory: its badge is
+the node's inode number. Opening a path through a directory handle mints
+a new handle, read-only (`OPEN`) or writable (`OPEN_RW`, which itself
+needs the `WRITE` right); the server passes it back with its reply and
+closes its own copy. `WRITE`, `APPEND`, `TRUNCATE`, `UNLINK` and
+`COMPACT` need the right too, and the kernel checks it, so a copy without
+it, and everything opened through that copy, is read-only whatever the
+server does. Names can't be `.` or `..` and paths can't go up, so a
+directory handle reaches only what is below it: hand a task `/home/x`
+and it has that subtree, nothing else. glaze's root handle comes from the
+boot manifest (badge 1, the root). `APPEND` is label 1, the console's
+`WRITE`, so a file handle takes any task's output: `>` just points glaze's
+output at one, and a pipeline's last filter writes into it.
+
+The volume is a log. The device has two superblocks, then two regions:
+the log, and a spare. Every change is one record (a 32-byte header with
+a CRC-32, up to 512 bytes of data, padded to whole pieces): create a node,
+write bytes, truncate, unlink. A record goes to the disk before the change
+is made in memory, so whatever a client was told happened survives a
+crash. Mounting replays the log; it stops at the first piece that isn't a
+record of this epoch, and a record a crash cut short (its checksum fails)
+is erased, so the next record can't run into its leftovers. When the log
+fills, the server writes the whole volume as fresh records into the spare
+region under a new epoch, and then the other superblock, one piece, which
+switches to it; until then the old log is untouched. Inode numbers only go
+up (the superblock carries the next one across compactions), so a handle
+never comes to name someone else's file.
+
+The fs server can crash and restart without its clients noticing: the new
+instance replays the log from the ramdisk, and every badge still names the
+same node (`fs crash`; glaze's current directory keeps working). Reads,
+writes and opens are replayed to it if it died answering them (`UNLINK`
+and `APPEND` are not: doing them twice is different). If the ramdisk
+restarts, its contents are gone, but the volume is still in the fs
+server's memory: it notices the ramdisk's endpoint epoch change and
+writes everything back before the next request.
+
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
 reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
@@ -808,7 +880,14 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   the global lock (`_GLK`). The ACPI server is trusted with the power,
   the embedded controller and whatever ports and firmware memory the AML
   uses, outside what the kernel keeps for itself.
-- There is no dynamic task creation, filesystem or name server. The boot
+- Files: the volume lives in RAM twice (the fs server keeps it all in
+  memory, and the log is on the ramdisk), so nothing survives a reboot
+  yet; it is meant to move to a disk partition once the NVMe driver can
+  write. At most 256 nodes, 64 KiB per file and 1 MiB of data in all;
+  names up to 48 printable ASCII characters; no rename, links,
+  timestamps or permissions beyond the handle's rights. A write larger
+  than 512 bytes is several records, each atomic, not the whole.
+- There is no dynamic task creation or name server. The boot
   tasks, their endpoints and their handles are fixed in the boot manifest,
   so there is one server per filter, and a filter serves one stream at a
   time. New programs run as WebAssembly in the one `wasm` server, one module

@@ -161,7 +161,7 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
-BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci", "acpi")
+BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci", "acpi", "ramdisk", "fs")
 
 
 def test_boot(m, st):
@@ -213,6 +213,8 @@ def test_boot(m, st):
     # glaze's prompt: wait for it, so it doesn't land in a later test's output.
     wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
+    # The ramdisk starts empty, so the fs server makes a new volume.
+    wait_for(m, r"fs: made a new volume on the ramdisk \(4096 KiB\)\n", 20)
 
 
 def test_boot_log_on_screen(m, st):
@@ -569,6 +571,10 @@ def test_handles(m, st):
     want[9] = ("client", "'glaze'", "edu", "ready", restarts["edu"], ["call", "trace"])
     want[10] = ("client", "'glaze'", "usb", "ready", restarts["xhci"], ["call", "trace"])
     want[11] = ("client", "'glaze'", "acpi", "ready", restarts["acpi"], ["call", "trace", "POWER"])
+    # The root directory: its badge is the root's inode number, 1.
+    want[12] = ("client", "0x00000001", "fs", "ready", restarts["fs"], ["call", "grant", "trace", "WRITE"])
+    # The ramdisk, read-only.
+    want[13] = ("client", "'glaze'", "block", "ready", restarts["ramdisk"], ["call", "trace"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1234,6 +1240,228 @@ def test_wasm(m, st):
     check(after == free, f"free memory {after} KiB after the wasm runs, {free} KiB before")
 
 
+# ---------------------------------------------------------------------------
+# The file system
+# ---------------------------------------------------------------------------
+
+
+def fs_info(m):
+    """`fs`, as {field: value}: seq, region, head, records, files, dirs,
+    bytes, blocks, compactions, rewrites, and the mount line."""
+    out = m.run("fs")
+    f = {}
+    for rx, keys in (
+        (r"epoch (\d+)", ["seq"]),
+        (r"log:\s+region (\d), (\d+) of (\d+) pieces used \(\d+%\), (\d+) records", ["region", "head", "region_pieces", "records"]),
+        (r"contents: (\d+) files? \((\d+) bytes\), (\d+) director(?:y|ies); (\d+) of 2048 data blocks; next inode (\d+)",
+         ["files", "bytes", "dirs", "blocks", "next_ino"]),
+        (r"since:\s+(\d+) compactions, (\d+) ramdisk restarts written back", ["compactions", "rewrites"]),
+    ):
+        g = re.search(rx, out)
+        check(g, f"fs report has no match for {rx!r}", out)
+        f.update(zip(keys, map(int, g.groups())))
+    g = re.search(r"mount:\s+(.*)", out)
+    f["mount"] = g[1] if g else ""
+    return f
+
+
+def since(m, start, pattern, timeout=15):
+    """Wait for `pattern` anywhere after text position `start` (kernel and
+    server lines land before or after glaze's prompt); returns the match."""
+    rx = re.compile(pattern)
+    deadline = time.monotonic() + timeout
+    while True:
+        f = rx.search(m.text(), start)
+        if f:
+            return f
+        if time.monotonic() > deadline:
+            raise TestFailure(f"timed out waiting for {pattern!r}\n" + m.tail())
+        time.sleep(0.05)
+
+
+def fs_crash(m):
+    """Crash the fs server; returns how many records the new one replayed."""
+    start = len(m.text())
+    out = m.run("fs crash")
+    check("fs crash: E_DEAD" in out, "fs crash", out)
+    since(m, start, r"kiln: restarted task 13 'fs'")
+    return since(m, start, r"fs: mounted: replayed (\d+) records in \d+ us: (.*)\n")
+
+
+def test_fs(m, st):
+    """Files and directories on the new volume: make, write (redirects),
+    append, read, list, stat, remove, and the errors."""
+    i = fs_info(m)
+    check(i["files"] == i["dirs"] == i["records"] == 0 and i["mount"] == "made a new volume", f"not a new volume: {i}")
+    m.run("mkdir docs")
+    m.run("echo hello world > docs/a.txt")
+    m.run("echo second line >> docs/a.txt")
+    out = m.run("cat docs/a.txt")
+    check(out == "hello world\nsecond line\n", "cat shows the wrong contents", out)
+    m.run("mkdir docs/sub")
+    out = m.run("ls docs")
+    check(re.search(r"^\s+24  a\.txt\n\s+dir  sub/\n$", out), "ls lists the wrong entries", out)
+    out = m.run("ls")
+    check(re.fullmatch(r"\s+dir  docs/\n", out), "ls / lists the wrong entries", out)
+    out = m.run("stat docs/a.txt")
+    check(re.fullmatch(r"docs/a\.txt: file, 24 bytes, inode (\d+)\n", out), "stat", out)
+    out = m.run("stat docs")
+    check(re.fullmatch(r"docs: directory, 2 entries, inode 2\n", out), "stat of a directory", out)
+    # Every open mints a handle in the fs server's table to pass back; it
+    # must let go of its copy (it has 32 slots).
+    for _ in range(40):
+        check(m.run("stat docs/a.txt").startswith("docs/a.txt: file"), "stat failed after many opens")
+    # A file holding no newline still leaves the prompt on its own line.
+    m.run("echo -n > docs/empty")
+    for cmd, want in (
+        ("cat docs/missing", "cat: docs/missing: E_NOENT"),
+        ("cat docs", "cat: docs: E_INVAL"),
+        ("mkdir docs/a.txt", "mkdir: docs/a.txt: E_EXIST"),
+        ("rm docs", "rm: docs: E_NOTEMPTY"),
+        ("rm docs/nothing", "rm: docs/nothing: E_NOENT"),
+        ("ls docs/a.txt/x", "ls: docs/a.txt/x: E_NOENT"),
+        ("echo x > docs/a.txt/x", ">: docs/a.txt/x: E_NOENT"),
+    ):
+        out = m.run(cmd)
+        check(out == want + "\n", f"{cmd!r} printed {out!r}, expected {want!r}")
+    m.run("rm docs/empty")
+    m.run("rm docs/sub")
+    out = m.run("ls docs")
+    check(re.fullmatch(r"\s+24  a\.txt\n", out), "rm left entries behind", out)
+    i = fs_info(m)
+    check((i["files"], i["dirs"], i["bytes"]) == (1, 1, 24), f"volume contents {i}")
+    check(i["records"] > 0 and i["head"] >= i["records"], f"nothing logged: {i}")
+
+
+def test_fs_redirect_pipelines(m, st):
+    """A file takes any output: a pipeline's last stage writes to it, and
+    cat feeds a pipeline from one."""
+    m.run("echo quiet words | upper | rev > docs/loud")
+    out = m.run("cat docs/loud")
+    check(out == "SDROW TEIUQ\n", "the pipeline didn't end in the file", out)
+    out = m.run("cat docs/a.txt | grep second | upper")
+    check(out == "SECOND LINE\n", "cat didn't feed the pipeline", out)
+    out = m.run("cat docs/a.txt | wc > docs/count")
+    out = m.run("cat docs/count")
+    check(re.fullmatch(r"\s+2\s+4\s+24\n", out), "wc's counts (lines, words, bytes) didn't reach the file", out)
+    # The wasm server writes a module's output through the copy of glaze's
+    # output it is passed: here a file, so the copy needs the fs WRITE right.
+    m.run("wasm run hello > docs/w")
+    m.run("wasm run hello | upper >> docs/w")
+    out = m.run("cat docs/w")
+    check(out == "Hello from WebAssembly, sandboxed in kiln's wasm server!\n"
+          "HELLO FROM WEBASSEMBLY, SANDBOXED IN KILN'S WASM SERVER!\n", "wasm output into a file", out)
+    m.run("rm docs/w")
+    m.run("cat docs/loud > docs/copy")
+    check(m.run("cat docs/copy") == "SDROW TEIUQ\n", "cat > copy")
+    m.run("rm docs/copy")
+    m.run("rm docs/count")
+
+
+def test_fs_confinement(m, st):
+    """A directory handle reaches only what is below it, and a copy without
+    WRITE (made with dup) is read-only, and so is everything opened through
+    it: the kernel refuses the writes."""
+    for cmd in ("cat ../a.txt", "cat docs/../docs/a.txt", "ls docs/.", "cat docs//a.txt"):
+        out = m.run(cmd)
+        check(out.endswith(": E_INVAL\n"), f"{cmd!r} wasn't refused", out)
+    m.run("cd docs")
+    check(m.run("pwd").startswith("/docs (handle "), "pwd")
+    check(m.run("cat a.txt") == "hello world\nsecond line\n", "cat relative to cd")
+    out = m.run("cat ../a.txt")
+    check(out == "cat: ../a.txt: E_INVAL\n", "no way up from a directory handle", out)
+    m.run("cd /")
+    out = m.run("dup 12 call grant")
+    f = re.fullmatch(r"dup: new handle in slot (\d+)\n", out)
+    check(f, "dup", out)
+    ro = int(f[1])
+    m.run(f"cd +{ro}")
+    check(m.run("cat docs/a.txt") == "hello world\nsecond line\n", "a read-only handle reads")
+    for cmd, err in (("echo x > docs/b", ">: docs/b"), ("mkdir new", "mkdir: new"), ("rm docs/a.txt", "rm: docs/a.txt")):
+        out = m.run(cmd)
+        check(out == err + ": E_PERM\n", f"{cmd!r} through a read-only handle wasn't refused", out)
+    m.run("cd docs")  # opened through the read-only handle: read-only too
+    out = m.run("echo y >> a.txt")
+    check(out == ">: a.txt: E_PERM\n", "a handle opened through a read-only one could write", out)
+    out = m.run("call 12 APPEND")
+    check("E_INVAL" in out, "APPEND to a directory", out)
+    m.run("cd /")
+    m.run(f"close {ro}")
+    check(m.run("cat docs/a.txt") == "hello world\nsecond line\n", "nothing was written")
+
+
+def test_fs_restart(m, st):
+    """The fs server dies; the restarted one replays the log from the
+    ramdisk, and handles from before (glaze's current directory, opened by
+    the old instance) still work: their badges are inode numbers."""
+    before = fs_info(m)
+    m.run("cd docs")
+    f = fs_crash(m)
+    check(int(f[1]) == before["records"], f"replayed {f[1]} records, the log had {before['records']}")
+    check(f[2] == f"2 files, 1 directory, {before['bytes']} bytes", f"after the restart: {f[2]}")
+    check(m.run("cat a.txt") == "hello world\nsecond line\n", "the old cwd handle stopped working")
+    m.run("echo after restart >> a.txt")
+    m.run("cd /")
+    check(m.run("cat docs/a.txt").endswith("after restart\n"), "writing after the restart")
+    after = fs_info(m)
+    check(after["mount"].startswith(f"replayed {before['records']} records"), f"mount line {after['mount']!r}")
+    check(after["next_ino"] == before["next_ino"], f"next inode {after['next_ino']} != {before['next_ino']}")
+
+
+def test_fs_compaction(m, st):
+    """Overwriting a file thousands of times fills the 2 MiB log region:
+    it compacts by itself into the other one, the file stays right, and a
+    restart replays the short new log."""
+    before = fs_info(m)
+    out = m.run("fs churn docs/churn 9000", 60)
+    f = re.fullmatch(r"fs churn: 9000 writes in (\d+) ms\n", out)
+    check(f, "churn", out)
+    st.info.append(f"fs: 9000 overwrites (with the log on the ramdisk) in {f[1]} ms")
+    out = m.run("cat docs/churn")
+    check(out.startswith("pass     9000 of     9000....") and len(out) == 193, "the last write isn't what's there", out)
+    i = fs_info(m)
+    check(i["compactions"] >= before["compactions"] + 1, f"no compaction: {i}")
+    check(i["seq"] > before["seq"] and i["region"] != before["region"] or i["compactions"] >= 2, f"epoch/region {i}")
+    check(i["records"] < 9000 and i["head"] < i["region_pieces"], f"log {i}")
+    f = fs_crash(m)
+    check(int(f[1]) == i["records"], f"replayed {f[1]}, the log had {i['records']}")
+    check(m.run("cat docs/churn").startswith("pass     9000 of     9000"), "after the restart")
+    out = m.run("fs compact")
+    f = re.fullmatch(r"fs compact: (\d+) records in (\d+) pieces\n", out)
+    check(f and int(f[1]) < 10, "fs compact", out)
+    check(m.run("cat docs/a.txt").endswith("after restart\n"), "compaction lost data")
+    m.run("rm docs/churn")
+
+
+def test_fs_ramdisk(m, st):
+    """glaze may read the ramdisk but not write it (the kernel checks the
+    right). When the ramdisk dies it loses the log, and the fs server writes
+    the volume back from memory; a later fs restart replays that."""
+    out = m.run("call 13 WRITE =0")
+    check("E_PERM" in out, "glaze wrote the ramdisk", out)
+    out = m.run("call 13 READ =0")
+    check("call 13 READ (2): ok" in out, "glaze can't read the ramdisk", out)
+    start = len(m.text())
+    m.run("call 13 CRASH")
+    since(m, start, r"kiln: restarted task 12 'ramdisk'")
+    out = m.run("ls docs")
+    since(m, start, r"fs: the ramdisk restarted and lost the log; wrote the volume back \(\d+ records\)")
+    check("a.txt" in out and "loud" in out, "ls after the ramdisk restart", out)
+    i = fs_info(m)
+    check(i["rewrites"] == 1, f"rewrites {i}")
+    f = fs_crash(m)
+    check(f[2].startswith("2 files, 1 directory"), f"after both restarts: {f[2]}")
+    check(m.run("cat docs/loud") == "SDROW TEIUQ\n", "the volume didn't survive both restarts")
+
+
+def test_fs_trace(m, st):
+    """Tracing shows a file write turn into ramdisk writes."""
+    out = m.run("trace echo hi > docs/t")
+    check(re.search(r"glaze\s+call\s+fs OPEN_RW", out) and re.search(r"fs\s+call\s+ramdisk WRITE", out)
+          and re.search(r"glaze\s+call\s+fs APPEND", out), "trace of a file write", out)
+    m.run("rm docs/t")
+
+
 def test_poweroff(m, st):
     """`poweroff` goes through the ACPI server (the firmware's \\_S5), not
     the kernel's QEMU-only fallback."""
@@ -1450,6 +1678,13 @@ TESTS = [
     test_trace,
     test_pipelines,
     test_wasm,
+    test_fs,
+    test_fs_redirect_pipelines,
+    test_fs_confinement,
+    test_fs_restart,
+    test_fs_compaction,
+    test_fs_ramdisk,
+    test_fs_trace,
     test_pci,
     test_edu,
     test_edu_restart,

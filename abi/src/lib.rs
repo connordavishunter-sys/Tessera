@@ -8,6 +8,7 @@ pub mod acpi;
 pub mod pci;
 pub mod clock;
 pub mod kx;
+pub mod fs;
 
 // ---------------------------------------------------------------------------
 // Loader -> kernel hand-off
@@ -222,6 +223,15 @@ pub const E_NOSPACE: u64 = -9i64 as u64;
 pub const E_TRAP: u64 = -10i64 as u64;
 /// The kernel can't do that on this machine (yet).
 pub const E_UNSUPPORTED: u64 = -11i64 as u64;
+/// No such file or directory.
+pub const E_NOENT: u64 = -12i64 as u64;
+/// A file or directory of that name is already there.
+pub const E_EXIST: u64 = -13i64 as u64;
+/// A directory that still has entries can't be removed.
+pub const E_NOTEMPTY: u64 = -14i64 as u64;
+/// The volume is full: no inodes or data blocks left, or a log region too
+/// small for what it holds.
+pub const E_FULL: u64 = -15i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0
@@ -240,6 +250,10 @@ pub fn err_name(v: u64) -> &'static str {
         E_NOSPACE => "E_NOSPACE",
         E_TRAP => "E_TRAP",
         E_UNSUPPORTED => "E_UNSUPPORTED",
+        E_NOENT => "E_NOENT",
+        E_EXIST => "E_EXIST",
+        E_NOTEMPTY => "E_NOTEMPTY",
+        E_FULL => "E_FULL",
         _ if is_err(v) => "error",
         _ => "ok",
     }
@@ -557,6 +571,13 @@ pub const H_USB_CONSOLE: u64 = 2;
 pub const H_ACPI: u64 = 11;
 /// The ACPI server's handle to the console (WRITE).
 pub const H_ACPI_CONSOLE: u64 = 2;
+/// glaze's handle to the file system's root directory (`PROTO_FS`).
+pub const H_FS: u64 = 12;
+/// glaze's handle to the ramdisk (`PROTO_BLOCK`), without the write right.
+pub const H_BLOCK: u64 = 13;
+/// The fs server's handles: its block device, and the console (WRITE).
+pub const H_FS_BLOCK: u64 = 2;
+pub const H_FS_CONSOLE: u64 = 3;
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
@@ -566,6 +587,8 @@ pub const BADGE_GLAZE: u64 = u64::from_le_bytes(*b"glaze\0\0\0");
 pub const BADGE_USB: u64 = u64::from_le_bytes(*b"usb\0\0\0\0\0");
 /// The ACPI server's badge on its console handle ("acpi").
 pub const BADGE_ACPI: u64 = u64::from_le_bytes(*b"acpi\0\0\0\0");
+/// The fs server's badge on its console and block handles ("fs").
+pub const BADGE_FS: u64 = u64::from_le_bytes(*b"fs\0\0\0\0\0\0");
 
 // ---------------------------------------------------------------------------
 // Protocols
@@ -852,6 +875,115 @@ pub const PROTO_ACPI: Protocol = Protocol {
     ],
 };
 
+// Block protocol, spoken by the ramdisk (and later by disk drivers): a
+// device of `fs::PIECE`-byte pieces, one piece per message.
+/// The reply's `args[0]` is the device's size in pieces, `args[1]` the
+/// piece size.
+pub const BLK_INFO: u64 = 1;
+/// Piece `args[0]`, in `data`.
+pub const BLK_READ: u64 = 2;
+/// Write `data` (one whole piece) to piece `args[0]`. Needs `R_BLK_WRITE`.
+pub const BLK_WRITE: u64 = 3;
+/// The ramdisk faults on purpose (and loses its contents: they are RAM).
+pub const BLK_CRASH: u64 = 4;
+pub const R_BLK_WRITE: u64 = 1 << 8;
+
+/// Reads and writes are replayed after a restart (writing a piece twice is
+/// writing it once); CRASH is not.
+pub const PROTO_BLOCK: Protocol = Protocol {
+    name: "block",
+    states: &["ready"],
+    labels: &[("INFO", BLK_INFO), ("READ", BLK_READ), ("WRITE", BLK_WRITE), ("CRASH", BLK_CRASH)],
+    rules: &[
+        rule(0, BLK_INFO, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, BLK_READ, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, BLK_WRITE, OP_CALL | OP_REPLAY, R_BLK_WRITE, 0),
+        rule(0, BLK_CRASH, OP_CALL, 0, 0),
+    ],
+};
+
+// File system protocol, spoken by the fs server. A handle is a file or a
+// directory: its badge is the node's inode number, which is never reused,
+// so handles keep working across fs restarts. Writing needs `R_FS_WRITE`,
+// which the kernel checks, so a copy made without it (`handle_dup`) and
+// everything opened through that copy is read-only. Paths are relative to
+// the directory handle they are sent through, and can't contain `.` or
+// `..`: a directory handle reaches only what is below it.
+/// Append `data` to the file. The same label as the console's WRITE and the
+/// pipe's DATA, so a file can take any task's output.
+pub const FS_APPEND: u64 = 1;
+/// Up to `args[1]` bytes (at most `MSG_DATA`) from offset `args[0]`, in
+/// `data`; none at the end.
+pub const FS_READ: u64 = 2;
+/// Write `data` at offset `args[0]`.
+pub const FS_WRITE: u64 = 3;
+/// Set the file's size to `args[0]`.
+pub const FS_TRUNCATE: u64 = 4;
+/// The reply's `args[0]` is the kind (`fs::KIND_FILE`, `fs::KIND_DIR`),
+/// `args[1]` the size (bytes, or entries), `args[2]` the inode number.
+pub const FS_STAT: u64 = 5;
+/// Directory entry `args[0]`: its name in `data`, and `args` as for STAT.
+/// E_NOENT past the last one.
+pub const FS_LIST: u64 = 6;
+/// Open the path in `data` (empty: this node): a read-only handle comes
+/// back in `handles[0]`, and `args` as for STAT.
+pub const FS_OPEN: u64 = 7;
+/// Open the path in `data` for writing, as OPEN but the handle has
+/// `R_FS_WRITE`. Flags in `args[0]`: `FS_CREATE` makes it if it isn't
+/// there (`FS_DIR`: as a directory), `FS_TRUNC` empties a file.
+pub const FS_OPEN_RW: u64 = 8;
+/// Remove the file or empty directory at the path in `data`.
+pub const FS_UNLINK: u64 = 9;
+/// Line `args[0]` of the volume's report, in `data`; E_NOENT past the last.
+pub const FS_INFO: u64 = 10;
+/// Compact the log now (it happens by itself when the log fills).
+pub const FS_COMPACT: u64 = 11;
+/// The fs server faults on purpose; the restarted one replays the log.
+pub const FS_CRASH: u64 = 12;
+pub const R_FS_WRITE: u64 = 1 << 8;
+pub const FS_CREATE: u64 = 1;
+pub const FS_DIR: u64 = 2;
+pub const FS_TRUNC: u64 = 4;
+
+/// Everything but UNLINK and CRASH is safe to replay: writes put the same
+/// bytes in the same place, and creating what is already there just opens
+/// it. (APPEND is the exception that proves the rule: appending twice adds
+/// twice, so it isn't replayed.)
+pub const PROTO_FS: Protocol = Protocol {
+    name: "fs",
+    states: &["ready"],
+    labels: &[
+        ("APPEND", FS_APPEND),
+        ("READ", FS_READ),
+        ("WRITE", FS_WRITE),
+        ("TRUNCATE", FS_TRUNCATE),
+        ("STAT", FS_STAT),
+        ("LIST", FS_LIST),
+        ("OPEN", FS_OPEN),
+        ("OPEN_RW", FS_OPEN_RW),
+        ("UNLINK", FS_UNLINK),
+        ("INFO", FS_INFO),
+        ("COMPACT", FS_COMPACT),
+        ("CRASH", FS_CRASH),
+    ],
+    rules: &[
+        rule(0, FS_APPEND, OP_CALL, R_FS_WRITE, 0),
+        rule(0, FS_READ, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, FS_WRITE, OP_CALL | OP_REPLAY, R_FS_WRITE, 0),
+        rule(0, FS_TRUNCATE, OP_CALL | OP_REPLAY, R_FS_WRITE, 0),
+        rule(0, FS_STAT, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, FS_LIST, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, FS_OPEN, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, FS_OPEN_RW, OP_CALL | OP_REPLAY, R_FS_WRITE, 0),
+        rule(0, FS_UNLINK, OP_CALL, R_FS_WRITE, 0),
+        rule(0, FS_INFO, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, FS_COMPACT, OP_CALL | OP_REPLAY, R_FS_WRITE, 0),
+        rule(0, FS_CRASH, OP_CALL, 0, 0),
+    ],
+};
+
+const _: () = assert!(FS_APPEND == CON_WRITE);
+
 pub const WASM_MAX_MODULE: usize = 32 * 1024;
 pub const WASM_FUEL: u64 = 50_000_000;
 
@@ -887,8 +1019,18 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 8] =
-    [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE, &PROTO_WASM, &PROTO_EDU, &PROTO_USB, &PROTO_ACPI];
+pub const PROTOCOLS: [&Protocol; 10] = [
+    &PROTO_CONSOLE,
+    &PROTO_PING,
+    &PROTO_GLAZE,
+    &PROTO_PIPE,
+    &PROTO_WASM,
+    &PROTO_EDU,
+    &PROTO_USB,
+    &PROTO_ACPI,
+    &PROTO_BLOCK,
+    &PROTO_FS,
+];
 
 pub fn protocol(name: &str) -> Option<&'static Protocol> {
     PROTOCOLS.iter().copied().find(|p| p.name == name)

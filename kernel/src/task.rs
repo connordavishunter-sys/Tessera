@@ -22,6 +22,8 @@ pub const TID_WASM: usize = 8;
 pub const TID_EDU: usize = 9;
 pub const TID_XHCI: usize = 10;
 pub const TID_ACPI: usize = 11;
+pub const TID_RAMDISK: usize = 12;
+pub const TID_FS: usize = 13;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -464,6 +466,10 @@ pub fn init(bi: &BootInfo) {
     spawn_with(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
     k().tasks[TID_ACPI].acpi = true;
     spawn_with(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
+    // The file system: a ramdisk holding the bytes, and the fs server,
+    // which keeps its log there. Neither is a driver.
+    spawn(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, true);
+    spawn(TID_FS, "fs", module(bi, "fs"), false, true);
 }
 
 /// Enter the first task (idle); interrupts take it from there.
