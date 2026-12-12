@@ -116,8 +116,12 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   the ACPI PM timer, and kernel time then keeps pace with the host's clock
   across two `stats`. This one always runs under TCG: OVMF doesn't start
   under KVM without a PIT;
-- `acpi=off`, where OVMF's own minimal tables have no MADT or FADT: device
-  IRQs fall back to the 8259 PIC, and typing on serial still works;
+- `acpi=off`, where OVMF's own minimal tables have no MADT, FADT or MCFG:
+  device IRQs fall back to the 8259 PIC, and typing on serial still works;
+  PCI configuration space is read through ports 0xCF8/0xCFC, and the edu
+  driver's self-test, MSI and DMA included, still passes;
+- two PCIe root ports, one empty and one with an xHCI controller behind it:
+  the kernel finds the device behind the bridge and reports the empty one;
 - `reboot`: the kernel resets through the FADT's reset register (QEMU's:
   0xF to port 0xCF9), and QEMU, run with `-no-reboot`, exits.
 
@@ -127,6 +131,13 @@ on damaged tables: every truncation, bad checksums, entries running past the
 end. The main suite's `boot` test checks what the kernel reads from QEMU's
 tables, and `boot_log_on_screen` that the console starts by reprinting the
 kernel's log.
+
+The PCI decoding (`abi::pci`) has host tests on the development laptop's
+xHCI configuration space (`tools/kx/tests/pci/`) and on made-up BARs and
+broken capability lists (loops, pointers into the header, a device that
+reads all ones). In QEMU, `pci`, `edu` and `edu_restart` check the device
+list, the edu driver's self-test, and that a driver's death turns its
+device's bus mastering and MSI off and returns its MSI slot and DMA pages.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -193,6 +204,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `trace <command>` | runs a command with the console, ping, filter and wasm endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
+| `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
+| `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
 | `reboot`, `poweroff` | sent to the console driver, which asks the kernel (`power`): reset through the FADT's reset register (or fallbacks), power-off on QEMU only |
@@ -204,12 +217,14 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
+  src/pci.rs      BAR decoding, the capability walk, class names (tested on the host)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
   src/arch.rs     GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC clock
   src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
   src/power.rs    reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
+  src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI, the DMA pool
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
@@ -225,6 +240,7 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   glaze.rs    the glaze shell (task 3)
   filter.rs   a pipeline stage: upper, rev, grep or wc, by task name (tasks 4-7)
   wasm.rs     the WebAssembly runtime server (task 8)
+  edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 9)
 user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
@@ -244,7 +260,7 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm
+build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu
 ```
 
 To change a program, replace its `.kx` file; neither the loader nor the
@@ -364,6 +380,13 @@ struct definitions. It does the following:
 | 17 | `trace_read(h, out, cursor)` | up to 16 trace events of `h`'s endpoint from `cursor` on, the next cursor and how many events were lost; needs `trace` |
 | 18 | `power(op)` | `POWER_RESET` (returns only if every method failed) or `POWER_OFF` (`E_UNSUPPORTED` where the kernel doesn't know the S5 sleep type); drivers only |
 | 19 | `klog_read(cursor, buf, len)` | the kernel's log from byte `cursor` on (the last 16 KiB are kept); drivers only |
+| 20 | `pci_info(index, out)` | the `index`th PCI function: address, IDs, class, BARs, MSI/MSI-X, owner; anyone |
+| 21 | `pci_claim(index)` | make the device the caller's; PCI tasks only, `E_PERM` if another task has it |
+| 22 | `pci_config_read(index, offset, size)` | 1, 2 or 4 bytes of a claimed device's configuration space |
+| 23 | `pci_config_write(index, offset \| size << 16, value)` | the same, written; `E_PERM` for the BARs, ROM and MSI/MSI-X registers |
+| 24 | `pci_map_bar(index, bar)` | maps a claimed device's memory BAR, uncached; returns its address |
+| 25 | `pci_msi(index, h)` | delivers the claimed device's MSI to the endpoint owned through `h`; returns the IRQ number in its messages |
+| 26 | `dma_alloc(pages, out)` | contiguous, zeroed DMA memory from the pool: its address and physical address; freed when the task dies |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -577,6 +600,36 @@ than glaze reads it (such as a module for `wasm load`) arrives whole.
   never reads the framebuffer back, which on a real GPU means slow reads
   across PCIe.
 
+**PCI drivers in user space.** The kernel lists the PCI functions at boot,
+reading configuration space through the ACPI MCFG's window (ECAM), which
+it maps uncached in its own half, or through ports 0xCF8/0xCFC on a machine
+without one. It sizes each BAR and finds the MSI and MSI-X capabilities. The boot log
+names each function by vendor and class (`01:00.0 10de:2860 NVIDIA VGA
+display controller`), gives each bridge's bus range, and says when nothing
+answers behind a bridge (an empty slot, or a device that is powered off).
+Anyone may list the devices (`pci_info`); a task with the PCI privilege
+(only `edu`, task 9, which has no I/O ports or ISA IRQs) may also:
+
+- claim a device, which no other task can then claim;
+- read its configuration space and write it, except for the BARs, the
+  expansion ROM and the MSI and MSI-X capabilities, which stay the
+  kernel's (`E_PERM`);
+- map a memory BAR into its address space, uncached;
+- have its MSI delivered to an endpoint it owns, as messages like the
+  console's IRQs (vectors 64-79, IRQ numbers 16-31);
+- allocate DMA memory: physically contiguous, zeroed pages from a 4 MiB pool
+  the kernel sets aside at boot below 256 MiB (QEMU's edu device can only
+  address 28 bits).
+
+When the owner dies, the kernel turns the device's bus mastering and MSI off
+before it frees the task's DMA pages, so the device can't write into pages
+that go to someone else; the log says what the device reports afterwards.
+The restarted driver claims the device again. QEMU's `edu` device (`make
+test` adds it, and an xHCI controller) shows all of it: the edu driver
+checks its registers through the mapped BAR, has it compute 10! and waits
+for the MSI, and has it copy a page from memory into the device and back out
+by DMA.
+
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
 reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
@@ -611,9 +664,13 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 
 ## Limits (by design, to stay small)
 
-- It is single-CPU. Device interrupts are ISA IRQs (edge triggered) only,
-  through the I/O APIC; level-triggered lines and PCI interrupts aren't
-  supported yet. The clock assumes a constant-rate TSC, as on any recent
+- It is single-CPU. Device interrupts are ISA IRQs (edge triggered),
+  through the I/O APIC, and MSI (one vector per device); level-triggered
+  lines, legacy PCI interrupts and MSI-X aren't supported yet.
+- There is no IOMMU support: a PCI driver can point its device's DMA at any
+  physical memory, so PCI tasks are trusted. A memory BAR smaller than a
+  page is mapped with the rest of its page, which may hold another
+  device's registers. The clock assumes a constant-rate TSC, as on any recent
   x86 CPU. Real laptops would also need a USB keyboard driver.
 - Power-off works only under QEMU: elsewhere it needs the S5 sleep type
   from the DSDT's `\_S5`, which is AML, and the kernel doesn't run AML.

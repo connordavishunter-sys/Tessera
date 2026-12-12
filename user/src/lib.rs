@@ -153,6 +153,43 @@ pub fn klog_read(cursor: u64, buf: &mut [u8]) -> u64 {
     syscall3(SYS_KLOG_READ, cursor, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+/// The `index`th PCI device, or E_INVAL past the last one. Anyone may ask.
+pub fn pci_info(index: u64, info: &mut abi::pci::PciInfo) -> u64 {
+    syscall(SYS_PCI_INFO, index, info as *mut _ as u64)
+}
+
+/// Make device `index` this task's. PCI tasks only; E_PERM if another
+/// task has it.
+pub fn pci_claim(index: u64) -> u64 {
+    syscall(SYS_PCI_CLAIM, index, 0)
+}
+
+/// Read `size` (1, 2 or 4) bytes of a claimed device's configuration space.
+pub fn pci_config_read(index: u64, offset: u64, size: u64) -> u64 {
+    syscall3(SYS_PCI_CONFIG_READ, index, offset, size)
+}
+
+/// Write `size` bytes; E_PERM for the BARs, ROM and MSI registers.
+pub fn pci_config_write(index: u64, offset: u64, size: u64, value: u64) -> u64 {
+    syscall3(SYS_PCI_CONFIG_WRITE, index, offset | size << 16, value)
+}
+
+/// Map memory BAR `bar` of a claimed device; returns its address.
+pub fn pci_map_bar(index: u64, bar: u64) -> u64 {
+    syscall(SYS_PCI_MAP_BAR, index, bar)
+}
+
+/// Deliver the claimed device's MSI to the endpoint owned through `h`;
+/// returns the IRQ number in its messages' badge (`IRQ_BADGE | irq`).
+pub fn pci_msi(index: u64, h: u64) -> u64 {
+    syscall(SYS_PCI_MSI, index, h)
+}
+
+/// `pages` of zeroed, physically contiguous memory a device can reach.
+pub fn dma_alloc(pages: u64, buf: &mut abi::pci::DmaBuf) -> u64 {
+    syscall(SYS_DMA_ALLOC, pages, buf as *mut _ as u64)
+}
+
 pub fn map_framebuffer(fb: &mut FbMapping) -> u64 {
     syscall(SYS_MAP_FRAMEBUFFER, fb as *mut _ as u64, 0)
 }

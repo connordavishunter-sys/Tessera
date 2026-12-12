@@ -108,6 +108,8 @@ fn run(cmdline: &str) {
         "stats" | "uptime" | "mem" => stats(),
         "ping" => ping(parts.next().and_then(|s| s.parse().ok()).unwrap_or(10_000)),
         "crash" => crash(parts.next().unwrap_or("kernel")),
+        "pci" => pci(parts),
+        "edu" => edu(parts.next()),
         "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(ms) => {
                 let t0 = now_ns();
@@ -276,6 +278,9 @@ fn help() {
     println!("  trace <command>        run a command and show the IPC it caused (console, ping, filters)");
     println!("  trace on|off [<server>|<h>]  trace in the background; trace show prints what came in");
     println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
+    println!("  pci             list the PCI devices, their memory BARs and who claimed them");
+    println!("  pci claim <n>   try to claim device n (I'm not a PCI task: refused)");
+    println!("  edu [crash]     run the edu driver's self-test (QEMU -device edu), or crash it");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
     println!("                    kernel  read kernel memory (default)");
     println!("                    nx      run code on the stack (NX)");
@@ -327,6 +332,7 @@ fn stats() {
         si.total_frames / 256,
         si.table_frames * 4
     );
+    println!("dma pool      {} of {} pages in use", si.dma_used, si.dma_pages);
     println!("ctx switches  {}", si.ctx_switches);
     println!("ipc messages  {}", si.ipc_messages);
     println!("syscalls      {}", si.syscalls);
@@ -813,6 +819,65 @@ impl Source {
             }
         }
         Some(self.batch.events[self.pos])
+    }
+}
+
+fn pci<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    use abi::pci::*;
+    if parts.next() == Some("claim") {
+        let n = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        println!("pci claim {}: {}", n, err_name(pci_claim(n)));
+        return;
+    }
+    let mut info = PciInfo::default();
+    let mut i = 0;
+    while pci_info(i, &mut info) == 0 {
+        let b = info.bdf;
+        print!(
+            "{:2} {:02x}:{:02x}.{} {:04x}:{:04x} {}",
+            i,
+            b >> 8,
+            (b >> 3) & 31,
+            b & 7,
+            info.vendor,
+            info.device,
+            Describe(info.vendor, info.class, info.subclass, info.progif)
+        );
+        for (n, bar) in info.bars.iter().enumerate().filter(|(_, b)| b.kind == BAR_MEM) {
+            let (size, unit) = if bar.size >= 1 << 20 { (bar.size >> 20, "M") } else { (bar.size.div_ceil(1024), "K") };
+            print!("  bar{} {:#x} {}{}", n, bar.base, size, unit);
+        }
+        if info.msix != 0 {
+            print!("  MSI-X");
+        }
+        if info.msi != 0 {
+            print!("  MSI");
+        }
+        if info.owner != 0 {
+            print!("  [{}]", name_str(&task_name(info.owner as u8)));
+        }
+        println!();
+        i += 1;
+    }
+    println!("{} devices", i);
+}
+
+fn edu(what: Option<&str>) {
+    let mut m = Message::new(if what == Some("crash") { EDU_CRASH } else { EDU_TEST });
+    let r = call_timeout(H_EDU, &mut m, 10_000);
+    if what == Some("crash") {
+        println!("edu crash: {}", err_name(r));
+        return;
+    }
+    if is_err(r) {
+        println!("edu: {}", err_name(r));
+        return;
+    }
+    let text = core::str::from_utf8(m.bytes()).unwrap_or("?");
+    if m.label == 0 {
+        println!("edu: ok: {}", text);
+    } else {
+        println!("edu: {}: {}", err_name(m.label), text);
     }
 }
 

@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod acpi;
+pub mod pci;
 pub mod clock;
 pub mod kx;
 
@@ -144,6 +145,26 @@ pub const SYS_POWER: u64 = 18;
 /// klog_read(cursor, buf, len) -> bytes: the kernel's log from byte
 /// `cursor` on (or from its oldest kept byte); drivers only.
 pub const SYS_KLOG_READ: u64 = 19;
+/// `pci_info(index, out)`: the `index`th PCI device (`pci::PciInfo`).
+pub const SYS_PCI_INFO: u64 = 20;
+/// `pci_claim(index)`: make the device this task's (PCI tasks only).
+pub const SYS_PCI_CLAIM: u64 = 21;
+/// `pci_config_read(index, offset, size)`: read 1, 2 or 4 bytes of a
+/// claimed device's configuration space.
+pub const SYS_PCI_CONFIG_READ: u64 = 22;
+/// `pci_config_write(index, offset | size << 16, value)`. The BARs, the
+/// expansion ROM and the MSI and MSI-X capabilities are the kernel's.
+pub const SYS_PCI_CONFIG_WRITE: u64 = 23;
+/// `pci_map_bar(index, bar)`: map a claimed device's memory BAR, uncached.
+/// Returns its address.
+pub const SYS_PCI_MAP_BAR: u64 = 24;
+/// `pci_msi(index, h)`: deliver the claimed device's MSI to the endpoint
+/// owned through `h`. Returns the IRQ number its messages carry (16-31).
+pub const SYS_PCI_MSI: u64 = 25;
+/// `dma_alloc(pages, out)`: physically contiguous, zeroed memory below
+/// 4 GiB for a device to read and write (`pci::DmaBuf`). PCI tasks only;
+/// freed when the task dies.
+pub const SYS_DMA_ALLOC: u64 = 26;
 pub const POWER_RESET: u64 = 0;
 pub const POWER_OFF: u64 = 1;
 
@@ -191,6 +212,7 @@ pub fn err_name(v: u64) -> &'static str {
         E_PROTOCOL => "E_PROTOCOL",
         E_NOSPACE => "E_NOSPACE",
         E_TRAP => "E_TRAP",
+        E_UNSUPPORTED => "E_UNSUPPORTED",
         _ if is_err(v) => "error",
         _ => "ok",
     }
@@ -289,6 +311,9 @@ pub struct SysInfo {
     /// needs depends on where its image landed, so free memory alone
     /// changes when a task is reloaded; free + table frames doesn't.
     pub table_frames: u64,
+    /// DMA pool pages in use, and the pool's size (0: no pool).
+    pub dma_used: u64,
+    pub dma_pages: u64,
 }
 
 /// Framebuffer mapping returned to the console driver.
@@ -489,6 +514,8 @@ pub const H_GREP: u64 = 6;
 pub const H_WC: u64 = 7;
 /// glaze's handle to the wasm runtime server (`PROTO_WASM`).
 pub const H_WASM: u64 = 8;
+/// glaze's handle to the edu device driver (`PROTO_EDU`).
+pub const H_EDU: u64 = 9;
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
@@ -712,6 +739,23 @@ pub const WASM_CHUNK: u64 = 2;
 /// carry a message in `data`.
 pub const WASM_RUN: u64 = 3;
 
+// Edu protocol, spoken by the driver for QEMU's `edu` teaching device (a
+// PCI device with MSI and a DMA engine), which shows a user-space driver
+// claiming a device, mapping its registers and doing DMA.
+/// Run the self-test. The reply: label 0, or the error, with a report in
+/// `data`; `E_UNSUPPORTED` without the device.
+pub const EDU_TEST: u64 = 1;
+/// Fault, to show that a dead driver's device is shut off and released,
+/// and claimed again by the restarted driver.
+pub const EDU_CRASH: u64 = 2;
+
+pub const PROTO_EDU: Protocol = Protocol {
+    name: "edu",
+    states: &["ready"],
+    labels: &[("TEST", EDU_TEST), ("CRASH", EDU_CRASH)],
+    rules: &[rule(0, EDU_TEST, OP_CALL, 0, 0), rule(0, EDU_CRASH, OP_CALL, 0, 0)],
+};
+
 pub const WASM_MAX_MODULE: usize = 32 * 1024;
 pub const WASM_FUEL: u64 = 50_000_000;
 
@@ -747,7 +791,7 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 5] = [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE, &PROTO_WASM];
+pub const PROTOCOLS: [&Protocol; 6] = [&PROTO_CONSOLE, &PROTO_PING, &PROTO_GLAZE, &PROTO_PIPE, &PROTO_WASM, &PROTO_EDU];
 
 pub fn protocol(name: &str) -> Option<&'static Protocol> {
     PROTOCOLS.iter().copied().find(|p| p.name == name)

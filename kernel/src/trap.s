@@ -66,6 +66,38 @@ ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
 ISR_NOERR 48
+// 49-63 unused; 64-79: MSI (pci::MSI_VECTOR_BASE)
+ISR_NOERR 49
+ISR_NOERR 50
+ISR_NOERR 51
+ISR_NOERR 52
+ISR_NOERR 53
+ISR_NOERR 54
+ISR_NOERR 55
+ISR_NOERR 56
+ISR_NOERR 57
+ISR_NOERR 58
+ISR_NOERR 59
+ISR_NOERR 60
+ISR_NOERR 61
+ISR_NOERR 62
+ISR_NOERR 63
+ISR_NOERR 64
+ISR_NOERR 65
+ISR_NOERR 66
+ISR_NOERR 67
+ISR_NOERR 68
+ISR_NOERR 69
+ISR_NOERR 70
+ISR_NOERR 71
+ISR_NOERR 72
+ISR_NOERR 73
+ISR_NOERR 74
+ISR_NOERR 75
+ISR_NOERR 76
+ISR_NOERR 77
+ISR_NOERR 78
+ISR_NOERR 79
 ISR_NOERR 255
 
 isr_common:
@@ -248,6 +280,37 @@ isr_table:
     .quad isr_46
     .quad isr_47
     .quad isr_48
+    .quad isr_49
+    .quad isr_50
+    .quad isr_51
+    .quad isr_52
+    .quad isr_53
+    .quad isr_54
+    .quad isr_55
+    .quad isr_56
+    .quad isr_57
+    .quad isr_58
+    .quad isr_59
+    .quad isr_60
+    .quad isr_61
+    .quad isr_62
+    .quad isr_63
+    .quad isr_64
+    .quad isr_65
+    .quad isr_66
+    .quad isr_67
+    .quad isr_68
+    .quad isr_69
+    .quad isr_70
+    .quad isr_71
+    .quad isr_72
+    .quad isr_73
+    .quad isr_74
+    .quad isr_75
+    .quad isr_76
+    .quad isr_77
+    .quad isr_78
+    .quad isr_79
 
 // Kernel stack top for syscall_entry (kept equal to TSS.rsp0), and a
 // scratch slot for the user rsp.

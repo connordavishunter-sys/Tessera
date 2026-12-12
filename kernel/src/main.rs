@@ -22,6 +22,7 @@ mod acpi;
 mod cap;
 mod fbcon;
 mod mm;
+mod pci;
 mod power;
 mod syscall;
 mod task;
@@ -80,6 +81,7 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
     acpi::init(bi.rsdp);
     arch::init();
     mm::init(bi);
+    pci::init(); // before any task: it maps configuration space into the kernel half
     task::init(bi);
     task::start()
 }

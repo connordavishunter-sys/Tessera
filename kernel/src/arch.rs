@@ -18,6 +18,17 @@ pub fn inb(port: u16) -> u8 {
     unsafe { asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack)) };
     v
 }
+pub fn outw(port: u16, v: u16) {
+    unsafe { asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack)) };
+}
+pub fn outl(port: u16, v: u32) {
+    unsafe { asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack)) };
+}
+pub fn inl(port: u16) -> u32 {
+    let v: u32;
+    unsafe { asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack)) };
+    v
+}
 pub fn read_cr2() -> u64 {
     let v;
     unsafe { asm!("mov {}, cr2", out(reg) v, options(nomem, nostack)) };
@@ -232,7 +243,7 @@ static IDT: KCell<Idt> = KCell::new(Idt(
 ));
 
 unsafe extern "C" {
-    static isr_table: [u64; 49];
+    static isr_table: [u64; 80];
     fn isr_spurious();
 }
 
@@ -249,7 +260,7 @@ fn set_gate(v: usize, handler: u64, dpl: u8, ist: u8) {
 }
 
 fn init_idt() {
-    for v in 0..49 {
+    for v in 0..80 {
         let h = unsafe { isr_table[v] };
         let ist = match v {
             8 => 1,      // double fault
@@ -383,7 +394,7 @@ fn ioapic_route(irq: u8) -> bool {
     }
     let low = if r.polarity == Polarity::Low { 1 << 13 } else { 0 };
     let entry = 0x10 + 2 * (r.gsi - io.gsi_base);
-    let dest = lapic_read(0x20) >> 24; // this CPU's local APIC ID
+    let dest = lapic_id();
     ioapic_write(&io, entry + 1, dest << 24);
     ioapic_write(&io, entry, (IRQ_BASE as u32 + irq as u32) | low); // fixed, physical, edge, unmasked
     true
@@ -474,6 +485,11 @@ const LAPIC_TIMER_DIV: u64 = 0x3E0;
 fn lapic_write(reg: u64, v: u32) {
     unsafe { ((*LAPIC_BASE.get() + reg) as *mut u32).write_volatile(v) };
 }
+/// This CPU's local APIC ID.
+pub fn lapic_id() -> u32 {
+    lapic_read(0x20) >> 24
+}
+
 fn lapic_read(reg: u64) -> u32 {
     unsafe { ((*LAPIC_BASE.get() + reg) as *const u32).read_volatile() }
 }

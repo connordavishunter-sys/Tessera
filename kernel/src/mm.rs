@@ -6,7 +6,10 @@
 //!                                     text RX, rodata R, data RW
 //!   0x0000_0000_8000_0000             top of user stack
 //!   0x0000_0001_0000_0000             framebuffer (console driver only)
+//!   0x0000_0002_0000_0000 ..+4 GiB    PCI BARs a driver maps (uncached)
+//!   0x0000_0003_0000_0000 ..+4 GiB    DMA buffers a driver allocates
 //!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
+//!   0xFFFF_D000_0000_0000 ..          PCI configuration space (ECAM, uncached)
 //!   0xFFFF_FFFF_8000_0000 ..          kernel image
 //!
 //! The lower half (PML4 entries 0..256) belongs to the task; the upper half
@@ -23,11 +26,24 @@ pub const USER_STACK_TOP: u64 = 0x8000_0000;
 pub const FB_VADDR: u64 = 0x1_0000_0000;
 /// Largest framebuffer a driver may map: 256 MiB (an 8K display needs 128).
 pub const FB_MAX_PAGES: u64 = (256 << 20) / PAGE;
+pub const MMIO_VADDR: u64 = 0x2_0000_0000;
+pub const DMA_VADDR: u64 = 0x3_0000_0000;
+/// Each window above is 4 GiB.
+pub const WINDOW_SIZE: u64 = 1 << 32;
+pub const ECAM_VIRT: u64 = 0xFFFF_D000_0000_0000;
+
+/// The DMA pool: physically contiguous pages set aside at boot, low enough
+/// for devices that address only 28 bits (QEMU's edu) or 32.
+pub const DMA_POOL_PAGES: usize = 1024;
+const DMA_POOL_LIMIT: u64 = 256 << 20;
 
 pub const PTE_P: u64 = 1;
 pub const PTE_W: u64 = 2;
 pub const PTE_U: u64 = 4;
 const PTE_PWT: u64 = 8;
+const PTE_PCD: u64 = 0x10;
+/// Uncached memory (device registers): PAT entry 3, UC.
+pub const PTE_UC: u64 = PTE_PCD | PTE_PWT;
 /// Write-combining memory: PAT entry 1, which `arch::init_pat` sets to WC.
 pub const PTE_WC: u64 = PTE_PWT;
 const PTE_PS: u64 = 0x80;
@@ -54,6 +70,12 @@ struct Frames {
     total: u64,
 }
 static FRAMES: KCell<Frames> = KCell::new(Frames { head: 0, free: 0, total: 0 });
+/// Physical base of the DMA pool (0: none).
+static DMA_POOL: KCell<u64> = KCell::new(0);
+
+pub fn dma_pool() -> u64 {
+    *DMA_POOL.get()
+}
 static KERNEL_PML4: KCell<u64> = KCell::new(0);
 /// The no-execute bit (bit 63) when NX is enabled, else 0.
 static NX: KCell<u64> = KCell::new(0);
@@ -95,8 +117,22 @@ pub fn init(bi: &BootInfo) {
     if arch::nx_enabled() {
         *NX.get() = PTE_NX;
     }
+    let mem = &bi.mem[..bi.mem_count as usize];
+    // The DMA pool: the lowest usable run of DMA_POOL_PAGES above 1 MiB and
+    // below DMA_POOL_LIMIT, 2 MiB aligned (the regions aren't sorted).
+    let want = DMA_POOL_PAGES as u64 * PAGE;
+    let pool = mem
+        .iter()
+        .filter(|r| r.kind == MemKind::Usable)
+        .filter_map(|r| {
+            let start = r.start.max(0x10_0000).next_multiple_of(2 << 20);
+            (start + want <= (r.start + r.pages * PAGE).min(DMA_POOL_LIMIT)).then_some(start)
+        })
+        .min();
+    *DMA_POOL.get() = pool.unwrap_or(0);
+    let in_pool = |pa: u64| pool.is_some_and(|p| (p..p + want).contains(&pa));
     let mut regions = 0;
-    for r in &bi.mem[..bi.mem_count as usize] {
+    for r in mem {
         if r.kind != MemKind::Usable {
             continue;
         }
@@ -104,7 +140,7 @@ pub fn init(bi: &BootInfo) {
         for i in 0..r.pages {
             let pa = r.start + i * PAGE;
             // Leave the first MiB alone and stay inside the direct map.
-            if pa >= 0x10_0000 && pa + PAGE <= PHYS_MAP_SIZE {
+            if pa >= 0x10_0000 && pa + PAGE <= PHYS_MAP_SIZE && !in_pool(pa) {
                 free_frame(pa);
             }
         }
@@ -121,6 +157,10 @@ pub fn init(bi: &BootInfo) {
 
     let (free, _) = frame_stats();
     kprintln!("kiln: {} MiB free in {} regions, kernel page table at {:#x}", free / 256, regions, k);
+    match pool {
+        Some(p) => kprintln!("kiln: DMA pool: {} KiB at {:#x}", want / 1024, p),
+        None => kprintln!("kiln: no DMA pool: no {} KiB of free memory below {} MiB", want / 1024, DMA_POOL_LIMIT >> 20),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +187,31 @@ pub fn map(pml4: u64, va: u64, pa: u64, flags: u64) -> bool {
         t = *e & ADDR;
     }
     table(t)[((va >> 12) & 511) as usize] = (pa & ADDR) | flags | PTE_P;
+    true
+}
+
+/// Map `size` bytes of device memory at `pa` into the kernel's upper half at
+/// `va`, uncached, in 2 MiB pages (both 2 MiB aligned). Only before the
+/// first task starts: tasks copy the kernel's top-level entries when they
+/// are created. Returns false if out of memory.
+pub fn map_kernel_mmio(va: u64, pa: u64, size: u64) -> bool {
+    let big = 2u64 << 20;
+    let mut off = 0;
+    while off < size {
+        let v = va + off;
+        let mut t = kernel_pml4();
+        for shift in [39u64, 30] {
+            let e = &mut table(t)[((v >> shift) & 511) as usize];
+            if *e & PTE_P == 0 {
+                let Some(f) = alloc_frame() else { return false };
+                *table(f) = [0; 512];
+                *e = f | PTE_P | PTE_W;
+            }
+            t = *e & ADDR;
+        }
+        table(t)[((v >> 21) & 511) as usize] = ((pa + off) & ADDR) | PTE_P | PTE_W | PTE_PS | PTE_UC | nx();
+        off += big;
+    }
     true
 }
 

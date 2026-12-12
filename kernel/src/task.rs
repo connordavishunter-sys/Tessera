@@ -19,6 +19,7 @@ pub const TID_GLAZE: usize = 3;
 /// The filter servers, all running the `filter` program: (task, name).
 pub const TID_FILTERS: [(usize, &str); 4] = [(4, "upper"), (5, "rev"), (6, "grep"), (7, "wc")];
 pub const TID_WASM: usize = 8;
+pub const TID_EDU: usize = 9;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -49,6 +50,12 @@ pub struct Task {
     pub ksp: u64,
     /// Driver task: gets I/O ports, IRQs and the framebuffer.
     pub driver: bool,
+    /// PCI task: may claim PCI devices, map their BARs, get their MSI and
+    /// allocate DMA memory.
+    pub pci: bool,
+    /// Bytes used in its BAR and DMA windows (mm::MMIO_VADDR, DMA_VADDR).
+    pub mmio_used: u64,
+    pub dma_used: u64,
     /// Respawn automatically when it dies.
     pub restart: bool,
     pub image: &'static [u8],
@@ -99,6 +106,9 @@ impl Task {
         pml4: 0,
         ksp: 0,
         driver: false,
+        pci: false,
+        mmio_used: 0,
+        dma_used: 0,
         restart: false,
         image: &[],
         base: 0,
@@ -139,8 +149,9 @@ pub struct Kernel {
     pub ctx_switches: u64,
     pub ipc_messages: u64,
     pub syscalls: u64,
-    /// The endpoint each IRQ is bound to.
-    pub irq_ep: [Option<u16>; 16],
+    /// The endpoint each IRQ is bound to: ISA IRQs 0-15, then the MSI
+    /// slots (pci::MSI_IRQ_BASE).
+    pub irq_ep: [Option<u16>; 32],
     pub fb: Option<Framebuffer>,
 }
 
@@ -155,7 +166,7 @@ static K: KCell<Kernel> = KCell::new(Kernel {
     ctx_switches: 0,
     ipc_messages: 0,
     syscalls: 0,
-    irq_ep: [None; 16],
+    irq_ep: [None; 32],
     fb: None,
 });
 
@@ -343,6 +354,8 @@ fn load_user(tid: usize) -> bool {
     t.user_pages = 0;
     t.pml4 = 0;
     t.base = 0;
+    t.mmio_used = 0;
+    t.dma_used = 0;
     let Some(pml4) = mm::new_address_space() else { return false };
     let entry = match build_user_image(pml4, t.image, &mut t.user_pages) {
         Ok(l) => {
@@ -388,10 +401,15 @@ fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'
 }
 
 fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bool) {
+    spawn_with(tid, name, image, driver, false, restart);
+}
+
+fn spawn_with(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bool, restart: bool) {
     let t = &mut k().tasks[tid];
     set_name(t, name);
     t.image = image;
     t.driver = driver;
+    t.pci = pci;
     t.restart = restart;
     if !load_user(tid) {
         panic!("failed to start task '{}'", name);
@@ -423,6 +441,8 @@ pub fn init(bi: &BootInfo) {
         spawn(tid, name, filter, false, true);
     }
     spawn(TID_WASM, "wasm", module(bi, "wasm"), false, true);
+    // The edu driver: PCI only, no I/O ports or ISA IRQs.
+    spawn_with(TID_EDU, "edu", module(bi, "edu"), false, true, true);
 }
 
 /// Enter the first task (idle); interrupts take it from there.
@@ -614,6 +634,10 @@ fn reap() {
         if tid == kk.current || kk.tasks[tid].state != State::Zombie {
             continue;
         }
+        // Its devices first: once they can't write to memory any more, its
+        // DMA pages can go back to the pool.
+        crate::pci::release(tid);
+        crate::pci::dma_release(tid);
         mm::free_address_space(kk.tasks[tid].pml4);
         kk.tasks[tid].pml4 = 0;
         cap::clear(tid); // reloaded from the boot manifest on restart

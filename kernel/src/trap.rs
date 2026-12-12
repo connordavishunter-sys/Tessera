@@ -50,6 +50,11 @@ extern "C" fn trap_handler(f: &mut TrapFrame) {
     match f.vector {
         0..=31 => exception(f),
         v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => irq((v - IRQ_BASE) as u8),
+        v if (crate::pci::MSI_VECTOR_BASE..crate::pci::MSI_VECTOR_BASE + crate::pci::MSI_SLOTS as u64).contains(&v) => {
+            // MSI is edge triggered and always through the local APIC.
+            arch::lapic_eoi();
+            task::deliver_irq((crate::pci::MSI_IRQ_BASE as u64 + v - crate::pci::MSI_VECTOR_BASE) as u8);
+        }
         TIMER_VECTOR => {
             arch::lapic_eoi();
             task::timer_interrupt();

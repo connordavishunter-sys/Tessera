@@ -161,7 +161,7 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
-BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm")
+BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu")
 
 
 def test_boot(m, st):
@@ -192,6 +192,15 @@ def test_boot(m, st):
     m.expect(r"kiln: task load addresses are random, from (RDRAND|the TSC)")
     m.expect(r"kiln: I/O APIC 0 at 0xfec00000: GSI 0-23\n")
     m.expect(r"kiln: GDT/TSS/IDT loaded, syscall/sysret on, device IRQs through the I/O APIC\n")
+    # The DMA pool, low enough for edu's 28-bit DMA, and the PCI devices
+    # QEMU's q35 has with the two the harness adds.
+    f = m.expect(r"kiln: DMA pool: 4096 KiB at (0x[0-9a-f]+)\n")
+    check(int(f[1], 16) + (4 << 20) <= 256 << 20, f"DMA pool at {f[1]} reaches past 256 MiB")
+    m.expect(r"kiln: PCI 00:00\.0 8086:29c0 Intel host bridge\n")
+    m.expect(r"kiln: PCI 00:02\.0 1234:11e8 QEMU unclassified device, MSI\n")
+    m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI-X\n")
+    m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
+    m.expect(r"kiln: PCI: 7 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
     st.boot_bases = {}
     for task in ("console", "ping", "glaze"):
@@ -215,6 +224,62 @@ def test_boot_log_on_screen(m, st):
     order = [row("kiln: microkernel booting"), row("kiln: ACPI MADT:"), row("kiln: starting scheduler"),
              row("kiln - a tiny x86_64 microkernel"), row("kiln> ")]
     check(order == sorted(order), f"boot log and banner out of order on screen: rows {order}")
+
+
+def test_pci(m, st):
+    """`pci` lists the devices with their memory BARs (the xHCI's 64-bit BAR
+    is above 4 GiB) and who claimed them; glaze, not a PCI task, can't
+    claim one."""
+    out = m.run("pci")
+    check(re.search(r"^ *\d+ 00:02\.0 1234:11e8 QEMU unclassified device  bar0 0x[0-9a-f]+ 1M  MSI  \[edu\]$", out, re.M),
+          "edu not listed as claimed by the edu driver", out)
+    f = re.search(r"^ *\d+ 00:03\.0 1b36:000d Red Hat USB xHCI controller  bar0 (0x[0-9a-f]+) 16K  MSI-X$", out, re.M)
+    check(f, "xHCI not listed with its BAR", out)
+    check(int(f[1], 16) >= 1 << 32, f"xHCI BAR at {f[1]}, expected above 4 GiB (OVMF puts 64-bit BARs there)")
+    check("7 devices" in out, "not 7 devices", out)
+    # Refused because glaze isn't a PCI task, whether or not someone else
+    # has the device.
+    for n in (0, 2):
+        out = m.run(f"pci claim {n}")
+        check(f"pci claim {n}: E_PERM" in out, f"glaze could claim device {n}", out)
+    out = m.run("pci")
+    check(not re.search(r"^ *0 .*\[", out, re.M), "the host bridge got an owner", out)
+
+
+def test_edu(m, st):
+    """The edu driver, a user task: its device's registers through a mapped
+    BAR, a factorial finished by an MSI delivered as a message, DMA from and
+    back into memory it got from the kernel, and the config writes the
+    kernel refuses."""
+    out = m.run("edu", timeout=15)
+    check(re.search(r"edu: ok: id 1\.0; registers ok; 10! = 3628800 by MSI \(irq 16\); "
+                    r"DMA 4096 bytes there and back at 0x[0-9a-f]+; BAR write E_PERM, MSI write E_PERM", out),
+          "edu self-test failed", out)
+
+
+def dma_in_use(m):
+    out = m.run("stats")
+    f = re.search(r"dma pool +(\d+) of 1024 pages in use", out)
+    check(f, "no DMA line in stats", out)
+    return int(f[1])
+
+
+def test_edu_restart(m, st):
+    """A driver that dies loses its device: the kernel turns bus mastering
+    and MSI off, frees its MSI slot and DMA pages, and the restarted driver
+    claims the device again and passes its self-test, with the same MSI
+    slot and no DMA pages lost."""
+    before = dma_in_use(m)
+    start = m.pos
+    out = m.run("edu crash", timeout=15)
+    check("edu crash: E_DEAD" in out, "the crash call didn't fail with E_DEAD", out)
+    m.pos = start  # the kernel's lines may come before or after the prompt
+    m.expect(r"kiln: PCI 00:02\.0 released: its driver died \(bus mastering off, MSI off\)", 10)
+    m.expect(r"kiln: restarted task 9 'edu'", 10)
+    m.expect(r"kiln: PCI 00:02\.0 claimed by 'edu'", 10)
+    test_edu(m, st)
+    after = dma_in_use(m)
+    check(after == before, f"DMA pages in use went from {before} to {after} across the restart")
 
 
 def test_echo(m, st):
@@ -304,7 +369,7 @@ def expect_new_glaze_base(m, st, why, restart):
 
 
 def test_handles(m, st):
-    """glaze boots holding exactly the boot manifest's three handles."""
+    """glaze boots holding exactly the handles the boot manifest gives it."""
     out = m.run("handles")
     rows = {}
     for line in out.splitlines():
@@ -321,6 +386,7 @@ def test_handles(m, st):
     for slot, name in ((4, "upper"), (5, "rev"), (6, "grep"), (7, "wc")):
         want[slot] = ("client", "'glaze'", "pipe", "idle", restarts[name], ["call", "grant", "trace", "WIRE"])
     want[8] = ("client", "'glaze'", "wasm", getattr(st, "wasm_state", "empty"), restarts["wasm"], ["call", "grant", "trace"])
+    want[9] = ("client", "'glaze'", "edu", "ready", restarts["edu"], ["call", "trace"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1198,6 +1264,9 @@ TESTS = [
     test_trace,
     test_pipelines,
     test_wasm,
+    test_pci,
+    test_edu,
+    test_edu_restart,
     test_kernel_log_off_screen,  # restarts glaze: after the restart-counting tests
     test_poweroff,
 ]
@@ -1225,6 +1294,9 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         "-drive", f"format=raw,file=fat:rw:{esp}",
         "-display", "none", "-monitor", mon, "-serial", "stdio" if serial else "none",
         *(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"] if debug_exit else []),
+        # PCI devices for the drivers: edu (MSI and DMA, for the edu driver's
+        # self-test) and an xHCI controller (USB, for the laptop's keyboard).
+        "-device", "edu", "-device", "qemu-xhci",
         "-no-reboot",  # a triple fault ends the run instead of rebooting forever
     ]
 

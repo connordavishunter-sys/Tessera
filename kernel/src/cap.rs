@@ -18,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,8 +56,8 @@ pub struct Endpoint {
     /// Bumped each time the owner is restarted.
     pub epoch: u32,
     /// Interrupts bound here that arrived while the owner wasn't receiving
-    /// on this endpoint (bit n: IRQ n).
-    pub irq_pending: u16,
+    /// on this endpoint (bit n: IRQ n; MSI slots from bit 16).
+    pub irq_pending: u32,
     /// Its messages are recorded in the trace ring (see trace.rs).
     pub traced: bool,
 }
@@ -72,8 +72,9 @@ pub const EP_GLAZE: usize = 2;
 /// The filters' endpoints, in `TID_FILTERS` order.
 pub const EP_FILTERS: usize = 3;
 pub const EP_WASM: usize = 7;
+pub const EP_EDU: usize = 8;
 
-static ENDPOINTS: KCell<[Endpoint; 8]> = KCell::new([
+static ENDPOINTS: KCell<[Endpoint; 9]> = KCell::new([
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
@@ -82,6 +83,7 @@ static ENDPOINTS: KCell<[Endpoint; 8]> = KCell::new([
     ep(TID_FILTERS[2].0, &PROTO_PIPE),
     ep(TID_FILTERS[3].0, &PROTO_PIPE),
     ep(TID_WASM, &PROTO_WASM),
+    ep(TID_EDU, &PROTO_EDU),
 ]);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
@@ -149,6 +151,10 @@ const MANIFEST: &[Grant] = &[
         rights: R_CALL | R_GRANT | R_TRACE,
         badge: BADGE_GLAZE,
     },
+    // The edu driver owns its endpoint (its MSI arrives there too); glaze
+    // may run its self-test.
+    Grant { tid: TID_EDU, slot: H_SERVICE, kind: Kind::Owner, ep: EP_EDU, rights: R_RECV | R_MINT, badge: 0 },
+    Grant { tid: TID_GLAZE, slot: H_EDU, kind: Kind::Client, ep: EP_EDU, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
 ];
 
 const fn filter_owner(i: usize) -> Grant {

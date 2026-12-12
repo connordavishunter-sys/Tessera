@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 
-from qemu_test import PROMPT, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
+from qemu_test import BOOT_PROGRAMS, PROMPT, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
 
 KILN = "kiln"
 
@@ -155,7 +155,7 @@ def extra_files(esp):
 
     def check(m, t):
         m.expect(r"kiln-boot: module extra \(\d+ bytes\)", t)
-        m.expect(r"kiln: kernel image at .*, 6 boot modules", t)
+        m.expect(rf"kiln: kernel image at .*, {len(BOOT_PROGRAMS) + 1} boot modules", t)
         expect_prompt(m, t)
         for bad in ("module notes", "module sub"):
             if bad in m.text():
@@ -239,16 +239,37 @@ def no_pit(esp):
 
 
 def no_acpi(esp):
-    """`acpi=off`: OVMF's own minimal tables, without a MADT or FADT. The
-    kernel falls back to the 8259 PIC for device IRQs (typing on serial
-    needs COM1's IRQ 4)."""
+    """`acpi=off`: OVMF's own minimal tables, without a MADT, FADT or MCFG.
+    The kernel falls back to the 8259 PIC for device IRQs (typing on serial
+    needs COM1's IRQ 4), and reaches PCI configuration space through ports
+    0xCF8/0xCFC: the edu driver's self-test, MSI and DMA included, still
+    passes."""
     def check(m, t):
         m.expect(r"kiln: ACPI: no MADT; interrupts go through the 8259 PIC", t)
         m.expect(r"device IRQs through the 8259 PIC", t)
+        m.expect(r"kiln: PCI: no MCFG, configuration space through ports 0xCF8/0xCFC", t)
+        m.expect(r"kiln: PCI 00:02\.0 1234:11e8 QEMU unclassified device, MSI\n", t)
         expect_prompt(m, t)
         m.type("echo via-the-pic\r")
         m.expect(r"\nvia-the-pic\n", 10)
+        m.type("edu\r")
+        m.expect(r"edu: ok: .*10! = 3628800 by MSI.*DMA 4096 bytes there and back", 15)
     return Boot(check, args=["-machine", "acpi=off"])
+
+
+def pci_bridges(esp):
+    """Two PCIe root ports, one empty and one with a USB controller behind
+    it (the laptop's GPU sits behind such a port): the kernel finds devices
+    on the buses behind bridges, and says which bridge has nothing behind."""
+    def check(m, t):
+        m.expect(r"kiln: PCI 00:0\d\.0 1b36:000c Red Hat PCI bridge to buses 01-01\n", t)
+        m.expect(r"kiln: PCI 02:00\.0 1b36:000d Red Hat USB xHCI controller, MSI-X\n", t)
+        m.expect(r"kiln: PCI: nothing answers on buses 01-01, behind bridge 00:0\d\.0\n", t)
+        expect_prompt(m, t)
+        if "nothing answers on buses 02" in m.text():
+            raise TestFailure("bus 2 reported empty\n" + m.tail())
+    return Boot(check, args=["-device", "pcie-root-port,id=rp1,chassis=1", "-device", "pcie-root-port,id=rp2,chassis=2",
+                             "-device", "qemu-xhci,bus=rp2"])
 
 
 def reboot(esp):
@@ -278,7 +299,7 @@ def loader_above_4gib(esp):
 
 
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, loader_above_4gib]
+             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, loader_above_4gib]
 
 
 def main():

@@ -48,6 +48,13 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_TRACE_READ => trace_read(a, b, c),
         SYS_POWER => power(a),
         SYS_KLOG_READ => klog_read(a, b, c),
+        SYS_PCI_INFO => pci_info(a, b),
+        SYS_PCI_CLAIM => pci_call(|t| crate::pci::claim(t, a as usize)),
+        SYS_PCI_CONFIG_READ => pci_call(|t| crate::pci::config_read(t, a as usize, b, c)),
+        SYS_PCI_CONFIG_WRITE => pci_call(|t| crate::pci::config_write(t, a as usize, b, c)),
+        SYS_PCI_MAP_BAR => pci_call(|t| crate::pci::map_bar(t, a as usize, b)),
+        SYS_PCI_MSI => pci_call(|t| pci_msi(t, a as usize, b)),
+        SYS_DMA_ALLOC => pci_call(|t| dma_alloc(t, a, b)),
         _ => E_INVAL,
     };
 }
@@ -458,6 +465,49 @@ fn power(op: u64) -> u64 {
     }
 }
 
+/// Anyone may list the PCI devices.
+fn pci_info(index: u64, uptr: u64) -> u64 {
+    match crate::pci::info(index as usize) {
+        Some(i) => {
+            if write_user(uptr, i) { 0 } else { E_FAULT }
+        }
+        None => E_INVAL,
+    }
+}
+
+/// The rest of the PCI calls are for PCI tasks only.
+fn pci_call(f: impl FnOnce(usize) -> u64) -> u64 {
+    let cur = task::current();
+    if !task::k().tasks[cur].pci {
+        return E_PERM;
+    }
+    f(cur)
+}
+
+fn pci_msi(cur: usize, index: usize, h: u64) -> u64 {
+    let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Owner {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & R_RECV == 0 {
+        return E_PERM;
+    }
+    crate::pci::msi(cur, index, hd.object)
+}
+
+fn dma_alloc(cur: usize, pages: u64, uptr: u64) -> u64 {
+    // Check the destination first, so a bad pointer doesn't leak pages.
+    if !mm::user_range_ok(cur_pml4(), uptr, size_of::<abi::pci::DmaBuf>() as u64, true) {
+        return E_FAULT;
+    }
+    match crate::pci::dma_alloc(cur, pages) {
+        Ok(b) => {
+            if write_user(uptr, b) { 0 } else { E_FAULT }
+        }
+        Err(e) => e,
+    }
+}
+
 /// Copy the kernel log into user memory, a page-sized chunk at a time.
 fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
     if !task::k().tasks[task::current()].driver {
@@ -602,6 +652,8 @@ fn sysinfo(uptr: u64) -> u64 {
         syscalls: k.syscalls,
         max_tasks: MAX_TASKS as u64,
         table_frames: k.tasks[1..].iter().filter(|t| t.pml4 != 0).map(|t| mm::table_frames(t.pml4)).sum(),
+        dma_used: crate::pci::dma_used() as u64,
+        dma_pages: if mm::dma_pool() != 0 { mm::DMA_POOL_PAGES as u64 } else { 0 },
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
