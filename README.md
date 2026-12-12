@@ -128,9 +128,10 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - no serial port and a full-speed (USB 1.1) keyboard on the xHCI controller,
   the development laptop's situation: the test types on the USB keyboard
   and reads the answer off the screen;
-- an xHCI controller without MSI (QEMU's default offers only MSI-X, which
-  the kernel doesn't do yet): the driver polls it every 8 ms, and typing
-  still works;
+- an xHCI controller with MSI and no MSI-X, like the development
+  laptop's: the kernel uses MSI, and typing works;
+- an xHCI controller with neither: the driver polls it every 8 ms, and
+  typing still works;
 - the power button (QEMU's `system_powerdown`): an ACPI fixed event, so the
   SCI, which the ACPI server handles by powering off through `\_S5`, and
   QEMU exits;
@@ -145,13 +146,20 @@ tables, and `boot_log_on_screen` that the console starts by reprinting the
 kernel's log.
 
 The PCI decoding (`abi::pci`) has host tests on the development laptop's
-xHCI configuration space (`tools/kx/tests/pci/`) and on made-up BARs and
-broken capability lists (loops, pointers into the header, a device that
-reads all ones). In QEMU, `pci`, `edu` and `edu_restart` check the device
+xHCI and NVMe configuration space (`tools/kx/tests/pci/`; the NVMe's
+first 256 bytes only, so no serial number from its extended capabilities)
+and on made-up BARs, MSI-X tables and broken capability lists (loops,
+pointers into the header, a device that reads all ones). The NVMe drive's
+MSI-X table and pending bits are on two pages of their own, which the test
+checks are the ones a driver would get read-only. In QEMU, `pci`, `edu` and `edu_restart` check the device
 list, the edu driver's self-test, and that a driver's death turns its
 device's bus mastering and MSI off and returns its MSI slot and DMA pages.
-The main suite runs with a USB keyboard on QEMU's xHCI controller (MSI);
-`usb`, `usb_keyboard` and `usb_long_line` check the device list, typing
+The main suite runs with a USB keyboard on QEMU's xHCI controller, which
+offers only MSI-X (QEMU's default). `usb_poke` has the driver write to its
+MSI-X table: the kernel maps it read-only, so the driver dies of a page
+fault, the controller is released with MSI-X off, and the restarted driver
+binds MSI-X again and still types. `usb` checks the controller's entry 0 holds an
+MSI vector, and with `usb_keyboard` and `usb_long_line` the device list, typing
 (shift, Ctrl-C, a key held down repeating), and hundreds of reports in a
 row, so the transfer and event rings wrap around. `console_input_right`
 checks that glaze can't type into the console itself.
@@ -240,7 +248,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
-| `usb` | the xHCI controllers and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent |
+| `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -260,7 +268,7 @@ kernel/  the microkernel
   src/arch.rs     GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC clock
   src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
   src/power.rs    reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
-  src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI, the DMA pool
+  src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
   src/firmware.rs the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
@@ -428,7 +436,7 @@ struct definitions. It does the following:
 | 22 | `pci_config_read(index, offset, size)` | 1, 2 or 4 bytes of a claimed device's configuration space |
 | 23 | `pci_config_write(index, offset \| size << 16, value)` | the same, written; `E_PERM` for the BARs, ROM and MSI/MSI-X registers |
 | 24 | `pci_map_bar(index, bar)` | maps a claimed device's memory BAR, uncached; returns its address |
-| 25 | `pci_msi(index, h)` | delivers the claimed device's MSI to the endpoint owned through `h`; returns the IRQ number in its messages |
+| 25 | `pci_msi(index, h)` | delivers the claimed device's MSI (without MSI, MSI-X entry 0) to the endpoint owned through `h`; returns the IRQ number in its messages |
 | 26 | `dma_alloc(pages, out)` | contiguous, zeroed DMA memory from the pool: its address and physical address; freed when the task dies |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
@@ -658,14 +666,20 @@ IRQs) may also:
 - read its configuration space and write it, except for the BARs, the
   expansion ROM and the MSI and MSI-X capabilities, which stay the
   kernel's (`E_PERM`);
-- map a memory BAR into its address space, uncached;
+- map a memory BAR into its address space, uncached; the pages holding the
+  device's MSI-X table or pending bits map read-only;
 - have its MSI delivered to an endpoint it owns, as messages like the
-  console's IRQs (vectors 64-79, IRQ numbers 16-31);
+  console's IRQs (vectors 64-79, IRQ numbers 16-31). A device without MSI
+  gets MSI-X instead: entry 0 aimed at the vector, every other entry
+  masked. The kernel maps each MSI-X table into its own half at boot
+  (`MSIX_VIRT`), so it alone writes it: a driver that could would be able
+  to aim its device's interrupts at any vector;
 - allocate DMA memory: physically contiguous, zeroed pages from a 4 MiB pool
   the kernel sets aside at boot below 256 MiB (QEMU's edu device can only
   address 28 bits).
 
-When the owner dies, the kernel turns the device's bus mastering and MSI off
+When the owner dies, the kernel turns the device's bus mastering and MSI
+(or MSI-X) off
 before it frees the task's DMA pages, so the device can't write into pages
 that go to someone else; the log says what the device reports afterwards.
 The restarted driver claims the device again. QEMU's `edu` device (`make
@@ -691,7 +705,7 @@ lock, Ctrl-letter as control codes, the keypad), a key held repeats after
 500 ms every 33 ms, and the bytes go to the console as `CON_INPUT`, so
 glaze reads them like PS/2 or serial input. Only a handle with the INPUT
 right may send that, and only the driver has one. Interrupts arrive as MSI
-messages; a controller without MSI is polled every 8 ms. Devices plugged in
+or MSI-X messages; a controller with neither is polled every 8 ms. Devices plugged in
 later are brought up on their port-change event, and unplugged ones are
 dropped. Hubs, mice and storage are only listed.
 
@@ -778,9 +792,9 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 ## Limits (by design, to stay small)
 
 - It is single-CPU. Device interrupts are ISA IRQs (edge triggered),
-  through the I/O APIC, the SCI (level triggered), and MSI (one vector per
-  device); other level-triggered lines, legacy PCI interrupts and MSI-X
-  aren't supported yet.
+  through the I/O APIC, the SCI (level triggered), and MSI or MSI-X (one
+  vector per device: MSI-X entry 0 only); other level-triggered lines and
+  legacy PCI interrupts aren't supported yet.
 - There is no IOMMU support: a PCI driver can point its device's DMA at any
   physical memory, so PCI tasks are trusted. A memory BAR smaller than a
   page is mapped with the rest of its page, which may hold another

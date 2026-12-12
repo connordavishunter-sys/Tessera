@@ -1,6 +1,8 @@
-//! abi::pci: BAR decoding and the capability walk, on the configuration
-//! space of the development laptop's xHCI controller (tests/pci/: Intel
-//! 8086:51ed at 00:14.0, as Linux left it) and on made-up devices.
+//! abi::pci: BAR decoding, the capability walk and MSI-X, on the
+//! configuration space of the development laptop's xHCI controller
+//! (tests/pci/: Intel 8086:51ed at 00:14.0, as Linux left it) and NVMe
+//! drive (Samsung 144d:a80a; only the first 256 bytes, so no serial number
+//! from the extended capabilities), and on made-up devices.
 
 use abi::pci::*;
 
@@ -111,4 +113,38 @@ fn bdf_packing() {
     assert_eq!(bdf(0, 0x14, 0), 0x00A0);
     assert_eq!(bdf(0x07, 0, 0), 0x0700);
     assert_eq!(bdf(0xFF, 31, 7), 0xFFFF);
+}
+
+#[test]
+fn samsung_nvme_msix() {
+    let c = config("samsung-nvme.bin");
+    assert_eq!(c.len(), 256);
+    assert_eq!((u16_at(&c, 0), u16_at(&c, 2)), (0x144D, 0xA80A));
+    let status = u16_at(&c, STATUS as usize);
+    let x = find_capability(|o: u16| c[o as usize], status, CAP_MSIX).expect("MSI-X") as usize;
+    assert_eq!(x, 0xB0);
+    // What Linux's lspci says: Count=130, table BAR 0 at 0x3000, PBA BAR 0 at 0x2000.
+    let m = Msix::decode(u16_at(&c, x + 2), u32_at(&c, x + 4), u32_at(&c, x + 8));
+    assert_eq!(m, Msix { entries: 130, table_bar: 0, table_offset: 0x3000, pba_bar: 0, pba_offset: 0x2000 });
+    assert_eq!(m.table_len(), 2080);
+    assert_eq!(m.pba_len(), 24);
+    // Of its 16 KiB BAR 0: registers, doorbells, PBA, table.
+    let pages: Vec<bool> = (0..4).map(|p| m.on_page(0, p * 4096)).collect();
+    assert_eq!(pages, [false, false, true, true]);
+    assert!(!m.on_page(1, 0x3000), "another BAR");
+}
+
+#[test]
+fn msix_edges() {
+    // One entry; the table ends exactly at a page boundary, the PBA in
+    // another BAR.
+    let m = Msix::decode(0, 0x0FF0 | 2, 0x10 | 4);
+    assert_eq!((m.entries, m.table_bar, m.table_offset, m.pba_bar, m.pba_offset), (1, 2, 0xFF0, 4, 0x10));
+    assert!(m.on_page(2, 0) && !m.on_page(2, 0x1000));
+    assert!(m.on_page(4, 0) && !m.on_page(2, 0x2000));
+    // 2048 entries: 32 KiB of table spans eight pages; the enable and mask
+    // bits don't count as size.
+    let m = Msix::decode(0x7FF | MSIX_ENABLE | MSIX_MASK_ALL, 0x8000, 0x1_0000);
+    assert_eq!((m.entries, m.table_len(), m.pba_len()), (2048, 32 * 1024, 256));
+    assert!((8..16).all(|p| m.on_page(0, p * 4096)) && m.on_page(0, 0x1_0000) && !m.on_page(0, 0x1_1000));
 }

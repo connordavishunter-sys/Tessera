@@ -6,7 +6,8 @@
 //! At boot it lists every function and sizes its BARs. A task with the PCI
 //! privilege may then claim a device; only the owner may read and write its
 //! configuration space (never its BARs or MSI registers, which stay the
-//! kernel's), map its memory BARs, have its MSI delivered as messages, and
+//! kernel's), map its memory BARs (the pages holding an MSI-X table or
+//! PBA read-only), have its MSI or MSI-X delivered as messages, and
 //! allocate DMA memory. When the owner dies the kernel turns the device's
 //! bus mastering and MSI off before the DMA memory is freed, so the device
 //! can't write into pages that go to someone else.
@@ -44,6 +45,12 @@ pub struct Device {
     pub owner: usize,
     /// Its MSI slot (vector MSI_VECTOR_BASE + slot), if bound.
     pub msi_slot: Option<u8>,
+    /// Where its MSI-X table and PBA are (entries 0: no usable MSI-X).
+    pub msix_info: Msix,
+    /// The kernel's mapping of its MSI-X table (0: none).
+    pub msix_va: u64,
+    /// The bound slot is MSI-X entry 0, not MSI.
+    pub msix_on: bool,
 }
 
 const NO_DEVICE: Device = Device {
@@ -60,6 +67,9 @@ const NO_DEVICE: Device = Device {
     msix: 0,
     owner: 0,
     msi_slot: None,
+    msix_info: Msix { entries: 0, table_bar: 0, table_offset: 0, pba_bar: 0, pba_offset: 0 },
+    msix_va: 0,
+    msix_on: false,
 };
 
 struct Pci {
@@ -209,6 +219,9 @@ pub fn init() {
     if skipped > 0 {
         kprintln!("kiln: PCI: {} more functions not listed (at most {})", skipped, MAX_DEVICES);
     }
+    for (i, d) in devices().iter_mut().enumerate() {
+        map_msix_table(i, d);
+    }
     // A bridge whose bus has nothing on it: a slot that is empty, or a
     // device that is powered off (the firmware or ACPI may do that).
     for d in devices().iter().filter(|d| d.header == 1) {
@@ -249,6 +262,34 @@ fn probe(b: u16) -> Device {
         size_bars(&mut d);
     }
     d
+}
+
+/// Find device `i`'s MSI-X table and map it into the kernel half, where
+/// only the kernel can write it.
+fn map_msix_table(i: usize, d: &mut Device) {
+    if d.msix == 0 || d.header != 0 {
+        return;
+    }
+    let (b, c) = (d.bdf, d.msix);
+    let m = Msix::decode(read16(b, c + 2), read(b, c + 4, 4), read(b, c + 8, 4));
+    let bar = d.bars[m.table_bar as usize];
+    if bar.kind != BAR_MEM || bar.base == 0 || m.table_offset as u64 + m.table_len() > bar.size {
+        kprintln!("kiln: PCI {:02x}:{:02x}.{}: MSI-X table outside its BAR; not used", b >> 8, (b >> 3) & 31, b & 7);
+        return;
+    }
+    let pa = bar.base + m.table_offset as u64;
+    let big = 2u64 << 20;
+    let va = mm::MSIX_VIRT + i as u64 * 2 * big;
+    // A table is at most 32 KiB, so two 2 MiB pages always cover it.
+    if !mm::map_kernel_mmio(va, pa & !(big - 1), 2 * big) {
+        return;
+    }
+    d.msix_info = m;
+    d.msix_va = va + (pa & (big - 1));
+}
+
+fn msix_entry(d: &Device, entry: u64, word: u64, v: u32) {
+    unsafe { core::ptr::write_volatile((d.msix_va + entry * MSIX_ENTRY + word * 4) as *mut u32, v) };
 }
 
 /// Size the six BARs of a type 0 function: write all ones to each and read
@@ -461,7 +502,10 @@ pub fn map_bar(tid: usize, index: usize, bar: u64) -> u64 {
     let va = mm::MMIO_VADDR + t.mmio_used;
     let base = b.base - offset;
     for i in 0..size / mm::PAGE {
-        let flags = mm::PTE_U | mm::PTE_W | mm::PTE_UC | mm::PTE_DEVICE | mm::nx();
+        // The MSI-X table and PBA: read-only (the table is the kernel's).
+        let in_bar = (i * mm::PAGE).saturating_sub(offset);
+        let w = if d.msix_va != 0 && d.msix_info.on_page(bar as u8, in_bar) { 0 } else { mm::PTE_W };
+        let flags = mm::PTE_U | w | mm::PTE_UC | mm::PTE_DEVICE | mm::nx();
         if !mm::map(t.pml4, va + i * mm::PAGE, base + i * mm::PAGE, flags) {
             return E_NOSPACE;
         }
@@ -470,13 +514,14 @@ pub fn map_bar(tid: usize, index: usize, bar: u64) -> u64 {
     va + offset
 }
 
-/// Deliver the claimed device's MSI to endpoint `ep`; returns the IRQ number.
+/// Deliver the claimed device's MSI (or, without MSI, MSI-X entry 0) to
+/// endpoint `ep`; returns the IRQ number.
 pub fn msi(tid: usize, index: usize, ep: u16) -> u64 {
     let d = match owned(tid, index) {
         Ok(d) => d,
         Err(e) => return e,
     };
-    if d.msi == 0 {
+    if d.msi == 0 && d.msix_va == 0 {
         return E_UNSUPPORTED;
     }
     let slot = match d.msi_slot {
@@ -492,12 +537,16 @@ pub fn msi(tid: usize, index: usize, ep: u16) -> u64 {
             s
         }
     };
-    let (b, c) = (d.bdf, d.msi);
     let vector = MSI_VECTOR_BASE as u32 + slot as u32;
+    // Message address: this CPU's local APIC; data: the vector, edge.
+    let address = 0xFEE0_0000 | (arch::lapic_id() << 12);
+    if d.msi == 0 {
+        return msix_bind(d, slot, vector, address, ep);
+    }
+    let (b, c) = (d.bdf, d.msi);
     let ctrl = read16(b, c + 2);
     let wide = ctrl & (1 << 7) != 0;
-    // Message address: this CPU's local APIC; data: the vector, edge.
-    write(b, c + 4, 4, 0xFEE0_0000 | (arch::lapic_id() << 12));
+    write(b, c + 4, 4, address);
     if wide {
         write(b, c + 8, 4, 0);
         write(b, c + 12, 2, vector);
@@ -520,6 +569,32 @@ pub fn msi(tid: usize, index: usize, ep: u16) -> u64 {
     irq as u64
 }
 
+/// MSI-X: entry 0 to `vector`, every other entry masked; MSI-X on.
+fn msix_bind(d: &mut Device, slot: u8, vector: u32, address: u32, ep: u16) -> u64 {
+    let (b, c) = (d.bdf, d.msix);
+    let ctrl = read16(b, c + 2);
+    // Masked as a whole while the table changes.
+    write(b, c + 2, 2, (ctrl | MSIX_ENABLE | MSIX_MASK_ALL) as u32);
+    for e in 1..d.msix_info.entries as u64 {
+        msix_entry(d, e, 3, 1);
+    }
+    msix_entry(d, 0, 3, 1);
+    msix_entry(d, 0, 0, address);
+    msix_entry(d, 0, 1, 0);
+    msix_entry(d, 0, 2, vector);
+    msix_entry(d, 0, 3, 0);
+    write(b, c + 2, 2, ((ctrl | MSIX_ENABLE) & !MSIX_MASK_ALL) as u32);
+    let cmd = read16(b, COMMAND);
+    write(b, COMMAND, 2, (cmd | CMD_INTX_DISABLE) as u32);
+    d.msix_on = true;
+    if read16(b, c + 2) & MSIX_ENABLE == 0 {
+        kprintln!("kiln: PCI {:02x}:{:02x}.{}: MSI-X wouldn't turn on", b >> 8, (b >> 3) & 31, b & 7);
+    }
+    let irq = MSI_IRQ_BASE + slot as usize;
+    task::k().irq_ep[irq] = Some(ep);
+    irq as u64
+}
+
 /// `tid` died: stop its devices from writing to memory or interrupting, and
 /// give them up.
 pub fn release(tid: usize) {
@@ -528,8 +603,15 @@ pub fn release(tid: usize) {
         let cmd = read16(b, COMMAND);
         write(b, COMMAND, 2, (cmd & !CMD_BUS_MASTER) as u32);
         if let Some(s) = d.msi_slot.take() {
-            let ctrl = read16(b, d.msi + 2);
-            write(b, d.msi + 2, 2, (ctrl & !1) as u32);
+            if d.msix_on {
+                msix_entry(d, 0, 3, 1);
+                let ctrl = read16(b, d.msix + 2);
+                write(b, d.msix + 2, 2, (ctrl & !MSIX_ENABLE) as u32);
+                d.msix_on = false;
+            } else {
+                let ctrl = read16(b, d.msi + 2);
+                write(b, d.msi + 2, 2, (ctrl & !1) as u32);
+            }
             p().slots &= !(1 << s);
             let irq = MSI_IRQ_BASE + s as usize;
             if let Some(ep) = task::k().irq_ep[irq].take() {
@@ -540,7 +622,8 @@ pub fn release(tid: usize) {
         // What the device now says, not what was meant.
         let on_off = |on: bool| if on { "on" } else { "off" };
         let master = read16(b, COMMAND) & CMD_BUS_MASTER != 0;
-        let msi = d.msi != 0 && read16(b, d.msi + 2) & 1 != 0;
+        let msi = (d.msi != 0 && read16(b, d.msi + 2) & 1 != 0)
+            || (d.msix != 0 && read16(b, d.msix + 2) & MSIX_ENABLE != 0);
         kprintln!(
             "kiln: PCI {:02x}:{:02x}.{} released: its driver died (bus mastering {}, MSI {})",
             b >> 8,

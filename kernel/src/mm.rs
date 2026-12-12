@@ -12,6 +12,7 @@
 //!   0x0000_0005_0000_0000 ..+4 GiB    firmware memory the ACPI server maps
 //!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
 //!   0xFFFF_D000_0000_0000 ..          PCI configuration space (ECAM, uncached)
+//!   0xFFFF_D040_0000_0000 ..          PCI devices' MSI-X tables, 4 MiB each
 //!   0xFFFF_FFFF_8000_0000 ..          kernel image
 //!
 //! The lower half (PML4 entries 0..256) belongs to the task; the upper half
@@ -35,6 +36,9 @@ pub const PHYS_VADDR: u64 = 0x5_0000_0000;
 /// Each window above is 4 GiB.
 pub const WINDOW_SIZE: u64 = 1 << 32;
 pub const ECAM_VIRT: u64 = 0xFFFF_D000_0000_0000;
+/// Device `i`'s MSI-X table is mapped in the 4 MiB at MSIX_VIRT + i * 4 MiB
+/// (the 2 MiB pages around it).
+pub const MSIX_VIRT: u64 = 0xFFFF_D040_0000_0000;
 
 /// The DMA pool: physically contiguous pages set aside at boot, low enough
 /// for devices that address only 28 bits (QEMU's edu) or 32.

@@ -47,6 +47,55 @@ pub struct Bar {
     pub _pad: [u8; 5],
 }
 
+/// Where a device's MSI-X table and pending-bit array (PBA) are: each in
+/// one of its memory BARs, at an offset. From the capability's message
+/// control (offset 2), table (4) and PBA (8) registers.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Msix {
+    /// Table entries (1 to 2048), 16 bytes each.
+    pub entries: u16,
+    pub table_bar: u8,
+    pub table_offset: u32,
+    pub pba_bar: u8,
+    pub pba_offset: u32,
+}
+
+/// MSI-X message control: function mask and enable.
+pub const MSIX_MASK_ALL: u16 = 1 << 14;
+pub const MSIX_ENABLE: u16 = 1 << 15;
+/// Bytes per MSI-X table entry: address low, high, data, vector control
+/// (bit 0: masked).
+pub const MSIX_ENTRY: u64 = 16;
+
+impl Msix {
+    pub fn decode(control: u16, table: u32, pba: u32) -> Msix {
+        Msix {
+            entries: (control & 0x7FF) + 1,
+            table_bar: (table & 7) as u8,
+            table_offset: table & !7,
+            pba_bar: (pba & 7) as u8,
+            pba_offset: pba & !7,
+        }
+    }
+
+    pub fn table_len(&self) -> u64 {
+        self.entries as u64 * MSIX_ENTRY
+    }
+
+    /// One bit per entry, in 64-bit words.
+    pub fn pba_len(&self) -> u64 {
+        (self.entries as u64).div_ceil(64) * 8
+    }
+
+    /// Does the page at `offset` (page aligned) into BAR `bar` hold any of
+    /// the table or the PBA? Drivers get those pages read-only: writing
+    /// the table would aim the device's interrupts anywhere.
+    pub fn on_page(&self, bar: u8, offset: u64) -> bool {
+        let hit = |b: u8, off: u32, len: u64| b == bar && (off as u64) < offset + 4096 && offset < off as u64 + len;
+        hit(self.table_bar, self.table_offset, self.table_len()) || hit(self.pba_bar, self.pba_offset, self.pba_len())
+    }
+}
+
 /// Decode a BAR from its value (`lo`, and `hi`, the next BAR's value) and
 /// what reads back after writing all ones to both (`mlo`, `mhi`). Returns
 /// the BAR and whether it took the next slot too (a 64-bit one).

@@ -198,7 +198,7 @@ def test_boot(m, st):
     check(int(f[1], 16) + (4 << 20) <= 256 << 20, f"DMA pool at {f[1]} reaches past 256 MiB")
     m.expect(r"kiln: PCI 00:00\.0 8086:29c0 Intel host bridge\n")
     m.expect(r"kiln: PCI 00:02\.0 1234:11e8 QEMU unclassified device, MSI\n")
-    m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI\n")
+    m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI-X\n")
     m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
     m.expect(r"kiln: PCI: 7 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
@@ -254,11 +254,32 @@ def spell(text):
 
 
 def test_usb(m, st):
-    """`usb` lists the controller (MSI) and the keyboard on its port."""
+    """`usb` lists the controller (MSI-X, entry 0 aimed at an MSI vector,
+    64-79, at the local APIC) and the keyboard on its port."""
     out = m.run("usb")
-    check(re.search(r"^usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, MSI, 1 device$", out, re.M), "no controller line", out)
+    f = re.search(r"^usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, MSI-X \(vector (\d+)\), 1 device$", out, re.M)
+    check(f, "no controller line", out)
+    check(64 <= int(f[1]) < 80, f"MSI-X entry 0 has vector {f[1]}", out)
     check(re.search(r"^usb: 00:0\d\.0 port \d: 0627:0001 \w+ speed, keyboard, typing into the console \(\d+ reports\)$",
                     out, re.M), "no keyboard line", out)
+
+
+def test_usb_poke(m, st):
+    """The kernel maps the xHCI controller's MSI-X table read-only into the
+    driver: writing it is a page fault. The kernel releases the controller
+    (MSI-X off), restarts the driver, which binds MSI-X again, and typing
+    on the USB keyboard still works."""
+    start = m.pos
+    out = m.run("usb poke", timeout=15)
+    check("usb poke: E_DEAD" in out, "the driver's write to its MSI-X table didn't kill it", out)
+    m.pos = start  # the kernel's lines may come before or after the prompt
+    m.expect(r"kiln: PCI 00:0\d\.0 released: its driver died \(bus mastering off, MSI off\)", 10)
+    m.expect(r"kiln: restarted task 10 'xhci'", 10)
+    m.expect(r"usb: ready, 1 controller, 1 keyboard", 15)
+    check("protection violation on write" in m.text(), "the kernel's log doesn't show a write fault", m.tail())
+    test_usb(m, st)
+    sendkeys(st, spell("echo after-poke\n"))
+    m.expect(r"\nafter-poke\n", 10)
 
 
 def test_usb_keyboard(m, st):
@@ -392,7 +413,7 @@ def test_pci(m, st):
     out = m.run("pci")
     check(re.search(r"^ *\d+ 00:02\.0 1234:11e8 QEMU unclassified device  bar0 0x[0-9a-f]+ 1M  MSI  \[edu\]$", out, re.M),
           "edu not listed as claimed by the edu driver", out)
-    f = re.search(r"^ *\d+ 00:03\.0 1b36:000d Red Hat USB xHCI controller  bar0 (0x[0-9a-f]+) 16K  MSI  \[xhci\]$", out, re.M)
+    f = re.search(r"^ *\d+ 00:03\.0 1b36:000d Red Hat USB xHCI controller  bar0 (0x[0-9a-f]+) 16K  MSI-X  \[xhci\]$", out, re.M)
     check(f, "xHCI not listed with its BAR", out)
     check(int(f[1], 16) >= 1 << 32, f"xHCI BAR at {f[1]}, expected above 4 GiB (OVMF puts 64-bit BARs there)")
     check("7 devices" in out, "not 7 devices", out)
@@ -1434,6 +1455,7 @@ TESTS = [
     test_edu_restart,
     test_usb,
     test_usb_keyboard,
+    test_usb_poke,
     test_acpi,
     test_acpi_sci,
     test_acpi_check,
@@ -1454,7 +1476,8 @@ class State:
 
 # QEMU's xHCI with plain MSI (the kernel doesn't do MSI-X yet; with
 # msix=off QEMU drops MSI too unless asked for it).
-XHCI = "qemu-xhci,id=xhci,msi=on,msix=off"
+# QEMU's xHCI offers MSI-X only (its default): the kernel binds entry 0.
+XHCI = "qemu-xhci,id=xhci,msi=off,msix=on"
 
 
 def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,

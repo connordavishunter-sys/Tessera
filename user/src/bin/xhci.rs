@@ -310,6 +310,8 @@ fn speed_name(s: u8) -> &'static str {
 
 struct Ctrl {
     info: PciInfo,
+    /// Its MSI-X table entry 0 as mapped (read-only), 0 if not on MSI-X.
+    msix_entry: u64,
     op: u64,
     rt: u64,
     db: u64,
@@ -918,6 +920,15 @@ fn start(index: u64, info: PciInfo) -> Res<Ctrl> {
     wr(ir + 0x04, 4000); // at most one interrupt per ms (250 ns units)
     let irq = pci_msi(index, H_SERVICE);
     let irq = (!is_err(irq)).then_some(irq);
+    // Without MSI the kernel used MSI-X: find its table (in BAR 0 here, as
+    // in QEMU's controller) to show the kernel's entry and for USB_POKE.
+    let mut msix_entry = 0;
+    if irq.is_some() && info.msi == 0 && info.msix != 0 {
+        let table = pci_config_read(index, info.msix as u64 + 4, 4);
+        if !is_err(table) && table & 7 == 0 {
+            msix_entry = base + (table & !7);
+        }
+    }
     wr(ir, 0b11); // IMAN: interrupts on
     wr(op + USBCMD, CMD_RUN | CMD_INTE);
     if !until(100, || rd(op + USBSTS) & STS_HALTED == 0) {
@@ -926,6 +937,7 @@ fn start(index: u64, info: PciInfo) -> Res<Ctrl> {
 
     let mut c = Ctrl {
         info,
+        msix_entry,
         op,
         rt,
         db,
@@ -970,8 +982,19 @@ fn summary(c: &Ctrl, out: &mut Line) {
         c.info.vendor,
         c.info.device,
         c.ports,
-        if c.irq.is_some() { "MSI" } else { "polled (no MSI)" }
+        if c.irq.is_none() {
+            "polled (no MSI)"
+        } else if c.info.msi != 0 {
+            "MSI"
+        } else {
+            "MSI-X"
+        }
     );
+    if c.msix_entry != 0 {
+        // What the kernel wrote: the local APIC's address, the vector.
+        let (addr, data) = (rd(c.msix_entry), rd(c.msix_entry + 8));
+        let _ = write!(out, " (vector {}{})", data & 0xFF, if addr >> 20 == 0xFEE { "" } else { ", BAD ADDRESS" });
+    }
     let n = c.devs.iter().flatten().count();
     let _ = write!(out, ", {} device{}", n, if n == 1 { "" } else { "s" });
 }
@@ -1035,6 +1058,14 @@ fn main() {
         // A call from glaze.
         m.handles = [0, 0];
         m.label = match m.label {
+            USB_POKE => match ctrls.iter().flatten().find(|c| c.msix_entry != 0) {
+                // Aim entry 0 elsewhere: the page is read-only, so this faults.
+                Some(c) => unsafe {
+                    core::ptr::write_volatile((c.msix_entry + 8) as *mut u32, 0x20);
+                    E_PERM // not reached unless the write went through
+                },
+                None => E_UNSUPPORTED,
+            },
             USB_LIST => {
                 let mut line = Line::new();
                 if report_line(&ctrls, &failed, m.args[0] as usize, &mut line) {

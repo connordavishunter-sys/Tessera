@@ -158,8 +158,10 @@ pub const SYS_PCI_CONFIG_WRITE: u64 = 23;
 /// `pci_map_bar(index, bar)`: map a claimed device's memory BAR, uncached.
 /// Returns its address.
 pub const SYS_PCI_MAP_BAR: u64 = 24;
-/// `pci_msi(index, h)`: deliver the claimed device's MSI to the endpoint
-/// owned through `h`. Returns the IRQ number its messages carry (16-31).
+/// `pci_msi(index, h)`: deliver the claimed device's message-signalled
+/// interrupts to the endpoint owned through `h`: MSI if it has it, else
+/// entry 0 of its MSI-X table. Returns the IRQ number they carry (16-31).
+/// The pages of a BAR holding the MSI-X table or PBA map read-only.
 pub const SYS_PCI_MSI: u64 = 25;
 /// `dma_alloc(pages, out)`: physically contiguous, zeroed memory below
 /// 4 GiB for a device to read and write (`pci::DmaBuf`). PCI tasks only;
@@ -814,12 +816,16 @@ pub const PROTO_EDU: Protocol = Protocol {
 /// Line `args[0]` of its report on the controllers and devices, in `data`;
 /// E_INVAL past the last line.
 pub const USB_LIST: u64 = 1;
+/// Write to a controller's MSI-X table, which the kernel maps read-only:
+/// the driver dies of a page fault, and the kernel releases its devices and
+/// restarts it. `E_UNSUPPORTED` if no controller uses MSI-X.
+pub const USB_POKE: u64 = 2;
 
 pub const PROTO_USB: Protocol = Protocol {
     name: "usb",
     states: &["ready"],
-    labels: &[("LIST", USB_LIST)],
-    rules: &[rule(0, USB_LIST, OP_CALL | OP_REPLAY, 0, 0)],
+    labels: &[("LIST", USB_LIST), ("POKE", USB_POKE)],
+    rules: &[rule(0, USB_LIST, OP_CALL | OP_REPLAY, 0, 0), rule(0, USB_POKE, OP_CALL, 0, 0)],
 };
 
 // ACPI protocol, spoken by the ACPI server (uACPI).

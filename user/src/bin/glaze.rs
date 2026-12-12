@@ -110,7 +110,7 @@ fn run(cmdline: &str) {
         "crash" => crash(parts.next().unwrap_or("kernel")),
         "pci" => pci(parts),
         "edu" => edu(parts.next()),
-        "usb" => usb(),
+        "usb" => usb(parts.next()),
         "acpi" => acpi(parts.next()),
         "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(ms) => {
@@ -276,7 +276,8 @@ fn help() {
     println!("  pci             list the PCI devices, their memory BARs and who claimed them");
     println!("  pci claim <n>   try to claim device n (I'm not a PCI task: refused)");
     println!("  edu [crash]     run the edu driver's self-test (QEMU -device edu), or crash it");
-    println!("  usb             the USB controllers and devices the xhci driver found");
+    println!("  usb [poke]      the USB controllers and devices the xhci driver found;");
+    println!("                  poke: the driver writes its MSI-X table (it should die and restart)");
     println!("  acpi [check]    power: S5, power button, embedded controller, lid, AC, batteries;");
     println!("                  check: what the kernel refuses the ACPI server");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
@@ -901,7 +902,12 @@ fn acpi(what: Option<&str>) {
     }
 }
 
-fn usb() {
+fn usb(what: Option<&str>) {
+    if what == Some("poke") {
+        let mut m = Message::new(USB_POKE);
+        println!("usb poke: {}", err_name(call_timeout(H_USB, &mut m, 10_000)));
+        return;
+    }
     for n in 0.. {
         let mut m = Message::new(USB_LIST);
         m.args[0] = n;

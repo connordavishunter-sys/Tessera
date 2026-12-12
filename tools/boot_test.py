@@ -228,10 +228,25 @@ def usb_keyboard_only(esp):
     return Boot(check, monitor=True, serial=False, usb_keyboard="usb-kbd,bus=xhci.0,usb_version=1")
 
 
+def usb_msi(esp):
+    """An xHCI controller with MSI and no MSI-X (like the development
+    laptop's): the kernel uses MSI, and typing works."""
+    def check(m, t):
+        wait_serial(m, r"usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, MSI, 1 device", t)
+        wait_serial(m, r"usb: ready, 1 controller, 1 keyboard", t)
+        wait_serial(m, re.escape(PROMPT), t)
+        for key in "echo msi":
+            hmp(m.monitor, "sendkey " + {" ": "spc"}.get(key, key))
+            time.sleep(0.1)
+        hmp(m.monitor, "sendkey ret")
+        m.expect(r"\nmsi\n", 10)
+
+    return Boot(check, monitor=True, xhci="qemu-xhci,id=xhci,msi=on,msix=off", usb_keyboard=True)
+
+
 def usb_polled(esp):
-    """An xHCI controller without MSI (QEMU's offers only MSI-X by default,
-    which the kernel doesn't do yet): the driver polls it, and typing still
-    works."""
+    """An xHCI controller with neither MSI nor MSI-X: the driver polls it,
+    and typing still works."""
     def check(m, t):
         # The prompt and the driver's lines come in either order.
         wait_serial(m, r"usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, polled \(no MSI\), 1 device", t)
@@ -243,7 +258,7 @@ def usb_polled(esp):
         hmp(m.monitor, "sendkey ret")
         m.expect(r"\npolled\n", 10)
 
-    return Boot(check, monitor=True, xhci="qemu-xhci,id=xhci", usb_keyboard=True)
+    return Boot(check, monitor=True, xhci="qemu-xhci,id=xhci,msi=off,msix=off", usb_keyboard=True)
 
 
 def power_button(esp):
@@ -353,7 +368,7 @@ def loader_above_4gib(esp):
 
 
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_polled, power_button, loader_above_4gib]
+             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
 
 
 def main():
