@@ -785,16 +785,22 @@ fn spawn(uptr: u64) -> u64 {
     if !mm::user_range_ok(cur_pml4(), a.image, a.image_len, false) {
         return E_FAULT;
     }
+    let restart = a.flags & SPAWN_RESTART != 0;
     for (i, &h) in a.handles.iter().enumerate().filter(|(_, h)| **h != 0) {
         let Some(hd) = cap::get(cur, h as u64) else { return E_BADHANDLE };
         match hd.kind {
             Kind::Client if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
             Kind::Client => {}
             Kind::Memory if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
+            // The kernel would have to keep the object for the restarts.
+            Kind::Memory if restart => return E_INVAL,
             Kind::Memory => {}
             // Only a run-time endpoint changes hands: a boot endpoint's owner
-            // gets it back from the manifest when it restarts.
-            Kind::Owner if (hd.object as usize) < cap::BOOT_EPS => return E_PERM,
+            // gets it back from the manifest when it restarts, and a kept
+            // one's from what it was spawned with.
+            Kind::Owner if (hd.object as usize) < cap::BOOT_EPS || cap::endpoint(hd.object as usize).kept => {
+                return E_PERM;
+            }
             // Moved, so it can't go twice.
             Kind::Owner if a.handles[..i].contains(&h) => return E_INVAL,
             Kind::Owner => {}
@@ -807,7 +813,7 @@ fn spawn(uptr: u64) -> u64 {
     let img = unsafe { core::slice::from_raw_parts(a.image as *const u8, a.image_len as usize) };
     match task::spawn_task(cur, &a, img) {
         Ok(tid) => {
-            let serial = task::k().tasks[tid].serial;
+            let serial = task::k().tasks[tid].handle_serial;
             cap::put(cur, Handle { kind: Kind::Task, rights: 0, object: tid as u16, badge: serial, state: 0, via: 0 })
         }
         Err(e) => e,
@@ -858,6 +864,7 @@ fn task_kill(h: u64) -> u64 {
     }
     let tid = hd.object as usize;
     if tid == task::current() {
+        task::k().tasks[tid].restart = false; // killed, not crashed
         task::exit_current(EXIT_KILLED);
     }
     task::kill(tid);

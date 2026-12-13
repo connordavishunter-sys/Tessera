@@ -113,7 +113,7 @@ def kernel_truncated(esp):
 
 
 def kernel_not_elf(esp):
-    shutil.copy(os.path.join(esp, KILN, "ping.kx"), os.path.join(esp, KILN, "kernel.elf"))
+    shutil.copy(os.path.join(esp, KILN, "names.kx"), os.path.join(esp, KILN, "kernel.elf"))
     return lambda m, t: expect_halt(m, r"kiln-boot: error: \\kiln\\kernel\.elf: not an ELF file", t)
 
 
@@ -136,18 +136,18 @@ def kernel_entry_in_data(esp):
 
 
 def module_missing(esp):
-    os.remove(os.path.join(esp, KILN, "ping.kx"))
-    return lambda m, t: expect_panic(m, r"boot program 'ping' is missing: no \\kiln\\ping\.kx", t)
+    os.remove(os.path.join(esp, KILN, "names.kx"))
+    return lambda m, t: expect_panic(m, r"boot program 'names' is missing: no \\kiln\\names\.kx", t)
 
 
 def module_corrupt(esp):
-    path = os.path.join(esp, KILN, "glaze.kx")
+    path = os.path.join(esp, KILN, "init.kx")
     data = bytearray(open(path, "rb").read())
     data[len(data) // 2] ^= 0xFF  # inside a segment: the hash no longer matches
     open(path, "wb").write(data)
     def check(m, t):
-        m.expect(r"kiln: could not load 'glaze': SHA-256 mismatch", t)
-        expect_panic(m, r"failed to start task 'glaze'", t)
+        m.expect(r"kiln: could not load 'init': SHA-256 mismatch", t)
+        expect_panic(m, r"failed to start task 'init'", t)
     return check
 
 
@@ -156,7 +156,7 @@ def extra_files(esp):
     d = os.path.join(esp, KILN)
     open(os.path.join(d, "notes.txt"), "w").write("not a module\n")
     os.mkdir(os.path.join(d, "sub.kx"))  # a directory, not a file
-    shutil.copy(os.path.join(d, "ping.kx"), os.path.join(d, "extra.kx"))
+    shutil.copy(os.path.join(d, "names.kx"), os.path.join(d, "extra.kx"))
 
     def check(m, t):
         m.expect(r"kiln-boot: module extra \(\d+ bytes\)", t)
@@ -169,19 +169,20 @@ def extra_files(esp):
 
 
 def no_initrd(esp):
-    """Without an initial ramdisk the system still comes up: the fs server
-    makes a new volume, init has nothing to start, and there is nothing to
-    run."""
+    """Without an initial ramdisk the drivers and servers still come up: the
+    fs server makes a new volume, but init has nothing to start, glaze
+    among it."""
     os.remove(os.path.join(esp, KILN, "initrd.img"))
 
     def check(m, t):
         m.expect(rf"kiln: kernel image at .*, {BOOT_MODULES - 1} boot modules", t)
-        expect_prompt(m, t)
+        m.expect(r"kiln: starting scheduler", t)
         # 4 MiB holds the two checkpoint blocks and 31 whole segments.
         m.expect(r"fs: made a new volume on the ramdisk \(3976 KiB\)\n", t)
         m.expect(r"init: can't read /etc/init: E_NOENT\n", t)
-        m.type("run hello\r")
-        m.expect(r"\nrun: hello: E_NOENT\n", 10)
+        time.sleep(1)
+        if "spawned task" in m.text() or PROMPT in m.text():
+            raise TestFailure("init started something without /etc/init\n" + m.tail())
     return check
 
 
@@ -282,7 +283,7 @@ def no_ps2_controller(esp):
 def panic_on_screen(esp):
     """A panic is on screen, after the kernel's log, in red: a machine
     without a serial port shows it nowhere else."""
-    os.remove(os.path.join(esp, KILN, "ping.kx"))
+    os.remove(os.path.join(esp, KILN, "names.kx"))
 
     def check(m, t):
         wait_serial(m, r"\*\*\* KERNEL PANIC: .*\n", t)
@@ -295,7 +296,7 @@ def panic_on_screen(esp):
             raise TestFailure("the log and the panic are not on screen, log first:\n"
                               + "\n".join("    | " + r for r in text if r))
         whole = "".join(text[pan[0]:])  # the message wraps across rows
-        if "boot program 'ping' is missing" not in whole:
+        if "boot program 'names' is missing" not in whole:
             raise TestFailure(f"the panic on screen doesn't name the problem: {whole!r}")
         red, grey = bytes((0xF1, 0x4C, 0x4C)), bytes((0xC8, 0xC8, 0xC8))
         if {c for c in colors[pan[0]] if c} != {red} or {c for c in colors[log[0]] if c} != {grey}:

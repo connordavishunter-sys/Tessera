@@ -7,32 +7,29 @@ use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
 use crate::trace;
 use abi::kx;
-use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
+use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
 pub const MAX_TASKS: usize = 33;
 
 // Where the boot tasks go in the task table. Only the kernel knows these:
 // tasks reach each other through handles, never by task id.
+// The boot tasks are the drivers and servers, and init, which starts the
+// rest (glaze among them) from the initial ramdisk.
 pub const TID_CONSOLE: usize = 1;
-pub const TID_PING: usize = 2;
-pub const TID_GLAZE: usize = 3;
-/// The filter servers, all running the `filter` program: (task, name).
-pub const TID_FILTERS: [(usize, &str); 4] = [(4, "upper"), (5, "rev"), (6, "grep"), (7, "wc")];
-pub const TID_WASM: usize = 8;
-pub const TID_EDU: usize = 9;
-pub const TID_XHCI: usize = 10;
-pub const TID_ACPI: usize = 11;
-pub const TID_RAMDISK: usize = 12;
-pub const TID_FS: usize = 13;
-pub const TID_NVME: usize = 14;
-pub const TID_NAMES: usize = 15;
-pub const TID_INIT: usize = 16;
+pub const TID_EDU: usize = 2;
+pub const TID_XHCI: usize = 3;
+pub const TID_ACPI: usize = 4;
+pub const TID_RAMDISK: usize = 5;
+pub const TID_FS: usize = 6;
+pub const TID_NVME: usize = 7;
+pub const TID_NAMES: usize = 8;
+pub const TID_INIT: usize = 9;
 /// The disk fs: the fs program again, with its volume on the disk's kiln
 /// partition.
-pub const TID_DISKFS: usize = 17;
+pub const TID_DISKFS: usize = 10;
 /// Slots from here on are for spawned tasks. (A boot task's slot is never
 /// given to one, even if it couldn't be restarted: its endpoints name it.)
-pub const FIRST_SPAWNED: usize = 18;
+pub const FIRST_SPAWNED: usize = 11;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -84,9 +81,12 @@ pub struct Task {
     pub restart: bool,
     /// May spawn tasks.
     pub may_spawn: bool,
-    /// Numbers each load of a task (boot or spawned) uniquely, so a task
-    /// handle can't come to name whatever later runs in the same slot.
+    /// Numbers each load of a task (boot or spawned) uniquely.
     pub serial: u64,
+    /// The serial number of its first load: what its task handles name,
+    /// so they can't come to name whatever later runs in the same slot, and
+    /// still name it after a restart.
+    pub handle_serial: u64,
     /// How it ended (`exit`'s code, `EXIT_FAULT`, `EXIT_KILLED`).
     pub exit_code: u64,
     /// The serial number of the task this one waits for (`Waiting`).
@@ -95,6 +95,12 @@ pub struct Task {
     pub args: [u8; ARGS_MAX],
     pub args_len: usize,
     pub image: &'static [u8],
+    /// `image` is the kernel's copy (mm::image_alloc), of a task spawned
+    /// with `SPAWN_RESTART`: freed when the task ends for good.
+    pub own_image: bool,
+    /// What a spawned task was given (slot `i + 1`), to give it again when
+    /// it is restarted: so only for `SPAWN_RESTART` tasks, once started.
+    pub spawn_handles: [Handle; SPAWN_HANDLES],
     /// Where this load of the image went.
     pub base: u64,
 
@@ -152,11 +158,14 @@ impl Task {
         restart: false,
         may_spawn: false,
         serial: 0,
+        handle_serial: 0,
         exit_code: 0,
         wait_serial: 0,
         args: [0; ARGS_MAX],
         args_len: 0,
         image: &[],
+        own_image: false,
+        spawn_handles: [Handle::FREE; SPAWN_HANDLES],
         base: 0,
         handles: [Handle::FREE; MAX_HANDLES],
         msg: Message::new(0),
@@ -417,7 +426,8 @@ fn load_user(tid: usize) -> bool {
 
 /// Load task `tid` from KX image `img` (which may be in the current task's
 /// memory: the caller lifts SMAP) and make it ready, with the handles the
-/// boot manifest gives it. On failure nothing is left allocated.
+/// boot manifest gives it (or its spawner gave it: `spawn_handles`). On
+/// failure nothing is left allocated.
 fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     let kk = k();
     kk.serial += 1;
@@ -460,7 +470,7 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     t.ksp = init_kstack(tid, tf);
     t.fresh = true;
     t.state = State::Ready;
-    cap::install_boot_handles(tid);
+    cap::install_handles(tid);
     Ok(())
 }
 
@@ -504,44 +514,79 @@ fn load_task(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bo
 
 /// Spawn a task for `parent` from the image at `img` (in `parent`'s memory,
 /// checked to be mapped), as `a` describes. The caller has checked the
-/// handles `a` passes; this installs them in the new task. Returns its slot.
+/// handles `a` passes; this installs them in the new task (with the rights
+/// `a.strip` names taken away). Returns its slot.
 pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64> {
     let kk = k();
     let Some(tid) = (FIRST_SPAWNED..MAX_TASKS).find(|&i| kk.tasks[i].state == State::Free) else { return Err(E_NOSPACE) };
     let may_spawn = kk.tasks[parent].may_spawn && a.flags & abi::SPAWN_MAY_SPAWN != 0;
+    let restart = a.flags & abi::SPAWN_RESTART != 0;
+    // A restartable task is loaded from the kernel's own copy, kept for
+    // its restarts: the parent's may change or go.
+    let image: &'static [u8] = if restart {
+        let Some(copy) = mm::image_alloc(tid, img.len() as u64) else { return Err(E_FULL) };
+        // The image is user memory: read it with SMAP lifted (interrupts
+        // are off in a system call, so nothing changes it meanwhile).
+        arch::user_access(|| copy.copy_from_slice(img));
+        copy
+    } else {
+        &[] // never restarted
+    };
     let t = &mut kk.tasks[tid];
     t.name = a.name;
     t.name[15] = 0;
-    t.image = &[]; // never restarted
+    t.image = image;
+    t.own_image = restart;
     t.driver = false;
     t.pci = false;
     t.acpi = false;
-    t.restart = false;
+    t.restart = restart;
     t.may_spawn = may_spawn;
     t.args_len = (a.args_len as usize).min(ARGS_MAX);
     t.args = a.args;
     t.restarts = 0;
-    // The image is user memory: read it with SMAP lifted (interrupts are
-    // off in a system call, so nothing changes it meanwhile).
-    if let Err(why) = arch::user_access(|| load_image(tid, img)) {
+    for (i, &h) in a.handles.iter().enumerate() {
+        let given = match h {
+            0 => Handle::FREE,
+            h => {
+                let hd = k().tasks[parent].handles[h as usize];
+                Handle { state: 0, rights: hd.rights & !a.strip[i], ..hd }
+            }
+        };
+        k().tasks[tid].spawn_handles[i] = given;
+    }
+    let r = if restart { load_image(tid, image) } else { arch::user_access(|| load_image(tid, img)) };
+    if let Err(why) = r {
         kprintln!("kiln: task {} '{}' could not spawn '{}': {}", parent, name(parent), name(tid), why);
-        k().tasks[tid].state = State::Free;
+        let t = &mut k().tasks[tid];
+        t.state = State::Free;
+        t.spawn_handles = [Handle::FREE; SPAWN_HANDLES];
+        if t.own_image {
+            mm::image_free(tid, image.len() as u64);
+            t.own_image = false;
+        }
+        t.image = &[];
         return Err(if why == "out of memory" { E_FULL } else { E_INVAL });
     }
+    let kk = k();
+    kk.tasks[tid].handle_serial = kk.tasks[tid].serial;
+    // Owner handles move: the child receives on the endpoint now (and a
+    // restartable child's endpoint outlives its instances).
     for (i, &h) in a.handles.iter().enumerate().filter(|(_, h)| **h != 0) {
-        let hd = k().tasks[parent].handles[h as usize];
-        k().tasks[tid].handles[i + 1] = cap::Handle { state: 0, ..hd };
-        if hd.kind == cap::Kind::Memory {
-            crate::shm::hold(hd.object as usize); // a copy, like a passed handle
-        }
+        let hd = kk.tasks[tid].spawn_handles[i];
         if hd.kind == cap::Kind::Owner {
-            // Moved: the child receives on it now.
             cap::free(parent, h as u64);
-            cap::endpoint(hd.object as usize).owner = tid;
+            let e = cap::endpoint(hd.object as usize);
+            e.owner = tid;
+            e.kept = restart;
         }
     }
-    k().spawned += 1;
-    let t = &k().tasks[tid];
+    if !restart {
+        // Given once (`install_handles` took the references it needs).
+        kk.tasks[tid].spawn_handles = [Handle::FREE; SPAWN_HANDLES];
+    }
+    kk.spawned += 1;
+    let t = &kk.tasks[tid];
     kinfo!("kiln: task {} '{}' spawned task {} '{}' ({} pages) at {:#x}", parent, name(parent), tid, name(tid), t.user_pages, t.base);
     Ok(tid)
 }
@@ -573,23 +618,10 @@ pub fn init(bi: &BootInfo) {
     k().initrd = initrd(bi);
     spawn_idle();
     spawn(TID_CONSOLE, "console", module(bi, "console"), true, true);
-    spawn(TID_PING, "ping", module(bi, "ping"), false, true);
-    spawn(TID_GLAZE, "glaze", module(bi, "glaze"), false, true);
-    let filter = module(bi, "filter");
-    // The filters share a program: one line for the four (the boot log
-    // must fit a small screen).
-    for (tid, name) in TID_FILTERS {
-        load_task(tid, name, filter, false, false, true);
-    }
-    let (first, last) = (TID_FILTERS[0].0, TID_FILTERS[TID_FILTERS.len() - 1].0);
-    announce(first, last);
-    // The rest start two lines' worth at a time (`ps` has the details).
+    // The rest start a few lines' worth at a time (`ps` has the details).
     // Those kiln.kconfig turns off aren't loaded (or looked for): calls to
     // their endpoints get E_DEAD.
-    use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_WASM, PROG_XHCI};
-    if PROG_WASM {
-        load_task(TID_WASM, "wasm", module(bi, "wasm"), false, false, true);
-    }
+    use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_XHCI};
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
     if PROG_EDU {
         load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
@@ -602,7 +634,7 @@ pub fn init(bi: &BootInfo) {
         k().tasks[TID_ACPI].acpi = true;
         load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
     }
-    announce(TID_WASM, TID_ACPI);
+    announce(TID_EDU, TID_ACPI);
     // The file system: a ramdisk holding the bytes, and the fs server,
     // which keeps its log there. Neither is a driver.
     load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
@@ -612,9 +644,9 @@ pub fn init(bi: &BootInfo) {
         load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
     }
     // The name server, and init, which starts the services the initial
-    // ramdisk lists (and may spawn tasks, as glaze may).
+    // ramdisk lists, glaze among them (so it may spawn tasks, and may let
+    // what it starts spawn).
     load_task(TID_NAMES, "names", module(bi, "names"), false, false, true);
-    k().tasks[TID_GLAZE].may_spawn = true;
     k().tasks[TID_INIT].may_spawn = true;
     load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
     // The disk fs: the same program as the fs server, on the NVMe driver's
@@ -810,8 +842,10 @@ pub fn exit_current(status: u64) -> ! {
 
 /// End task `tid`, which is not the current one, with `EXIT_KILLED`. It is
 /// parked inside `schedule` (only the current task runs), so it holds
-/// nothing: its kernel stack is just abandoned.
+/// nothing: its kernel stack is just abandoned. A killed task is not
+/// restarted.
 pub fn kill(tid: usize) {
+    k().tasks[tid].restart = false;
     died(tid, abi::EXIT_KILLED);
 }
 
@@ -821,18 +855,28 @@ pub fn kill(tid: usize) {
 /// instance (as do tasks that send to it from now on; see `send`). If it
 /// won't be, they get E_DEAD too, and so does anyone who sends to one of
 /// its endpoints from now on; its task handles record the status, and
-/// whoever waits for it wakes up with it.
+/// whoever waits for it wakes up with it. A restartable spawned task that
+/// exits with 0 is done: it is not restarted.
 fn died(tid: usize, status: u64) {
-    let kk = k();
-    let t = &mut kk.tasks[tid];
+    let t = &mut k().tasks[tid];
     t.state = State::Zombie;
     t.exit_code = status;
-    let serial = t.serial;
+    if t.own_image && status == 0 {
+        t.restart = false;
+    }
     if t.restart {
         wake_blocked_on(tid, false);
-        cap::owner_gone(tid, false); // its run-time endpoints don't come back
+        cap::owner_gone(tid, false); // its other run-time endpoints don't come back
         return;
     }
+    gone_for_good(tid);
+}
+
+/// Task `tid` (a zombie) won't run again: fail what waits on it, and let
+/// its task handles, and whoever waits on one, know how it ended.
+fn gone_for_good(tid: usize) {
+    let kk = k();
+    let (serial, status) = (kk.tasks[tid].handle_serial, kk.tasks[tid].exit_code);
     wake_blocked_on(tid, true);
     release_irqs(tid);
     cap::owner_gone(tid, true);
@@ -859,7 +903,7 @@ fn reap() {
         crate::shm::task_gone(tid);
         mm::free_address_space(kk.tasks[tid].pml4);
         kk.tasks[tid].pml4 = 0;
-        cap::clear(tid); // reloaded from the boot manifest on restart
+        cap::clear(tid); // reinstalled on restart
         if kk.tasks[tid].restart {
             kk.tasks[tid].restarts += 1;
             if load_user(tid) {
@@ -869,11 +913,17 @@ fn reap() {
             }
             kprintln!("kiln: could not restart task {} '{}'", tid, name(tid));
             // Senders that were waiting for the restart won't get one.
-            wake_blocked_on(tid, true);
-            release_irqs(tid);
-            cap::owner_gone(tid, true);
+            kk.tasks[tid].restart = false;
+            gone_for_good(tid);
         }
-        kk.tasks[tid].state = State::Free;
+        let t = &mut kk.tasks[tid];
+        t.spawn_handles = [Handle::FREE; SPAWN_HANDLES];
+        if t.own_image {
+            mm::image_free(tid, t.image.len() as u64);
+            t.own_image = false;
+            t.image = &[];
+        }
+        t.state = State::Free;
     }
 }
 

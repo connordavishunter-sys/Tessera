@@ -74,14 +74,14 @@ KX_TOOLS   := tools/kx/target/release
 # kernel starts those, and doesn't look for the others).
 PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init
 optional    = $(if $(filter y,$(KILN_$(1))),$(2))
-BOOT_PROGRAMS := console ping glaze filter $(call optional,PROG_WASM,wasm) $(call optional,PROG_EDU,edu) \
-  $(call optional,PROG_XHCI,xhci) $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init
-# Programs that only run when spawned: they live in the initial ramdisk.
+BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI,xhci) \
+  $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init
+# Programs only spawned (by glaze), not started by init.
 SPAWNED    := hello
 # The initial ramdisk: a kiln volume with these programs in /bin and the
 # files under initrd/ (such as /etc/init), made for the configured size.
 INITRD     := build/initrd.img
-INITRD_BIN := $(call optional,INITRD_HELLO,hello) $(call optional,INITRD_FILTER,filter)
+INITRD_BIN := glaze ping filter $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello)
 RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),4) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
@@ -164,7 +164,7 @@ kx-test: user
 
 # The tests check the default configuration: say so if this isn't it.
 config-note: kconfig-tool
-	@$(KCONFIG) diff >/dev/null || { echo "note: .config isn't the defaults (make defconfig resets it); the tests expect them, and it sets:"; $(KCONFIG) diff; }
+	@$(KCONFIG) diff >/dev/null || { echo "note: .config isn't the defaults (make defconfig resets it); the tests expect them, and it sets:"; $(KCONFIG) diff || true; }
 
 # A fresh copy of the UEFI variable store each run, so tests start the same way.
 # TEST_ARGS goes to the runner, e.g. make test TEST_ARGS="-k crash".

@@ -15,6 +15,8 @@
 //!   the second word of each page; without: anywhere, which faults if the
 //!   handle lacks `R_MEM_WRITE`; with `unmap`: unmap it and read it, which
 //!   faults);
+//! - `probe <a> <ms>`: say what handle a reaches, close it, and crash
+//!   after ms (started with -r, each restart probes it again);
 //! - `lookup <name> <text>`: look a service up in the name server and send
 //!   it the text (a pipe is connected to this task's console and gets
 //!   OPEN, DATA, END; a console gets WRITE);
@@ -68,6 +70,16 @@ fn main() {
         Some("spin") => loop {
             core::hint::spin_loop();
         },
+        Some("probe") => {
+            // Say what handle A reaches, close my copy of it, and crash
+            // after `ms`: started with -r, the restarts probe A again.
+            let (a, ms) = (num(words.next()), num(words.next()));
+            let r = call(a, &mut Message::new(PIPE_OPEN));
+            println!("hello: probe {}: {}", a, err_name(r));
+            handle_close(a);
+            sleep(ms);
+            unsafe { core::ptr::read_volatile(0x10 as *const u8) };
+        }
         Some("handles") => handles(),
         Some("shm") => shm(words.next()),
         Some("power") => {

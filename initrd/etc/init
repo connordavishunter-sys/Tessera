@@ -1,3 +1,23 @@
-# Services init starts at boot (see user/src/bin/init.rs):
-# name    protocol  program  arguments
-shout     pipe      filter   upper
+# Services init starts at boot (see user/src/bin/init.rs for the format).
+# name   protocol  program  options, then arguments
+#
+# The servers only glaze talks to: each gets its own endpoint and nothing
+# else, and the kernel restarts it if it crashes.
+ping     ping      ping     restart private 1=self
+upper    pipe      filter   restart private 1=self  upper
+rev      pipe      filter   restart private 1=self  rev
+grep     pipe      filter   restart private 1=self  grep
+wc       pipe      filter   restart private 1=self  wc
+wasm     wasm      wasm     restart private 1=self
+# A service anyone can look up.
+shout    pipe      filter   upper
+# The shell: the operator's handles, from init's (@...) and to the servers
+# above. It may spawn tasks, and its console handle may reboot and power off.
+glaze    glaze     glaze    restart private spawn
+         1=@console/call,grant,trace,POWER  2=ping/send,call,grant,trace  3=self
+         4=upper/call,grant,trace,WIRE  5=rev/call,grant,trace,WIRE
+         6=grep/call,grant,trace,WIRE  7=wc/call,grant,trace,WIRE
+         8=wasm/call,grant,trace  9=@edu/call,trace  10=@usb/call,trace
+         11=@acpi/call,trace,POWER  12=@fs/call,grant,trace,WRITE
+         13=@block/call,trace  14=@disk/call,trace
+         15=@names/call,grant,trace,REGISTER  16=@diskfs/call,grant,trace,WRITE

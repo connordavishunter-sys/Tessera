@@ -126,6 +126,39 @@ pub fn ep_create(protocol: u64) -> u64 {
     syscall(SYS_EP_CREATE, protocol, 0)
 }
 
+// Rights by name (glaze's `dup`/`mint` and `handles`, and `/etc/init`).
+
+/// Generic rights, then protocol rights by protocol (bit 8 is the console's
+/// POWER and the pipe's WIRE).
+pub const RIGHT_NAMES: [(u64, &str); 6] =
+    [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
+pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 8] = [
+    ("console", R_CON_POWER, "POWER"),
+    ("console", R_CON_INPUT, "INPUT"),
+    ("pipe", R_PIPE_WIRE, "WIRE"),
+    ("acpi", R_ACPI_POWER, "POWER"),
+    ("fs", R_FS_WRITE, "WRITE"),
+    ("block", R_BLK_WRITE, "WRITE"),
+    ("disk", R_DISK_WRITE, "WRITE"),
+    ("names", R_NAMES_REGISTER, "REGISTER"),
+];
+
+/// Rights by name ("call grant POWER"); "none" for no rights.
+pub fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
+    let mut rights = 0;
+    for n in names {
+        if n == "none" {
+            continue;
+        }
+        rights |= RIGHT_NAMES
+            .iter()
+            .find(|(_, s)| s.eq_ignore_ascii_case(n))
+            .map(|r| r.0)
+            .or_else(|| PROTOCOL_RIGHTS.iter().find(|(_, _, s)| s.eq_ignore_ascii_case(n)).map(|r| r.1))?;
+    }
+    Some(rights)
+}
+
 /// Start a task (see `SpawnArgs`); returns a task handle.
 pub fn spawn(a: &SpawnArgs) -> u64 {
     syscall(SYS_SPAWN, a as *const _ as u64, 0)

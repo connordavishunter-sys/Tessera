@@ -203,7 +203,10 @@ pub const SYS_PCI_ADDR_CONFIG: u64 = 30;
 pub const SYS_IRQ_DONE: u64 = 31;
 /// `spawn(&SpawnArgs)`: start a task from a KX image in the caller's
 /// memory. Returns a task handle (`HANDLE_TASK`) for `task_wait` and
-/// `task_kill`. Only tasks given the right may spawn.
+/// `task_kill`. Only tasks given the right may spawn. With
+/// `SPAWN_RESTART` the kernel keeps a copy of the image and of the handles
+/// it was given, and restarts the task from them when it crashes, as it
+/// does a boot task.
 pub const SYS_SPAWN: u64 = 32;
 /// `task_wait(h, ms)`: wait (at most `ms` milliseconds; 0: don't block)
 /// for the task behind task handle `h` to end. Returns its exit status:
@@ -316,13 +319,20 @@ pub fn err_name(v: u64) -> &'static str {
 
 /// Handles a spawner can give a new task: `SpawnArgs::handles[i]` goes to
 /// the child's slot `i + 1`.
-pub const SPAWN_HANDLES: usize = 8;
+pub const SPAWN_HANDLES: usize = 16;
 /// Longest argument string.
 pub const ARGS_MAX: usize = 128;
 /// Largest KX image `spawn` takes.
 pub const SPAWN_MAX_IMAGE: u64 = 1 << 20;
 /// The child may spawn tasks too (only if the spawner may).
 pub const SPAWN_MAY_SPAWN: u64 = 1;
+/// Restart the child when it crashes (a fault, or `exit` with a nonzero
+/// code): from the same image, with the same handles and arguments, at a
+/// new random base. Its endpoints, the ones it was given an owner handle
+/// to, live on, and calls the dead instance took are replayed to the new
+/// one. It ends for good only when it exits with 0 or is killed. A
+/// restarted task may not be given memory handles (`E_INVAL`).
+pub const SPAWN_RESTART: u64 = 2;
 
 /// What `spawn` reads.
 #[repr(C)]
@@ -339,12 +349,24 @@ pub struct SpawnArgs {
     /// needs `R_GRANT` and is copied; an owner handle of an endpoint made with
     /// `ep_create` is moved, so the child receives on it.
     pub handles: [u32; SPAWN_HANDLES],
+    /// Rights the child's copy of `handles[i]` goes without (0: it gets
+    /// the rights the caller's handle has).
+    pub strip: [u16; SPAWN_HANDLES],
     pub flags: u64,
 }
 
 impl SpawnArgs {
     pub const fn new() -> Self {
-        SpawnArgs { image: 0, image_len: 0, name: [0; 16], args_len: 0, args: [0; ARGS_MAX], handles: [0; SPAWN_HANDLES], flags: 0 }
+        SpawnArgs {
+            image: 0,
+            image_len: 0,
+            name: [0; 16],
+            args_len: 0,
+            args: [0; ARGS_MAX],
+            handles: [0; SPAWN_HANDLES],
+            strip: [0; SPAWN_HANDLES],
+            flags: 0,
+        }
     }
 }
 
@@ -678,9 +700,9 @@ pub fn trace_kind_name(k: u8) -> &'static str {
     }
 }
 
-/// Handles the boot manifest gives each server.
+/// The slot of each server's own endpoint (from the boot manifest, or `/etc/init`).
 pub const H_SERVICE: u64 = 1;
-/// Handles the boot manifest gives glaze.
+/// The handles glaze is given (by init, as `/etc/init` says).
 pub const H_CONSOLE: u64 = 1;
 pub const H_PING: u64 = 2;
 /// glaze's own endpoint (nobody holds a client handle to it yet).
@@ -726,10 +748,26 @@ pub const H_NAMES_CONSOLE: u64 = 2;
 pub const H_INIT_CONSOLE: u64 = 1;
 pub const H_INIT_NAMES: u64 = 2;
 pub const H_INIT_FS: u64 = 3;
+/// Then the shell's handles, which init holds only to pass on: copies of
+/// what glaze gets (with its badge), each with `R_GRANT` added. `/etc/init`
+/// names them with an `@`, as `INIT_GRANTS` lists them.
+pub const H_INIT_SHELL: u64 = 4;
+/// The shell's handles in init's table, from `H_INIT_SHELL` on, by name.
+pub const INIT_GRANTS: [&str; 9] = ["console", "edu", "usb", "acpi", "fs", "block", "disk", "names", "diskfs"];
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
-/// glaze's badge on the handles the manifest gives it ("glaze").
+/// A badge spelling `name` (its first 8 bytes), as the ones below do.
+pub const fn name_badge(name: &str) -> u64 {
+    let (b, mut a, mut i) = (name.as_bytes(), [0u8; 8], 0);
+    while i < b.len() && i < 8 {
+        a[i] = b[i];
+        i += 1;
+    }
+    u64::from_le_bytes(a)
+}
+
+/// glaze's badge on the handles it is given ("glaze").
 pub const BADGE_GLAZE: u64 = u64::from_le_bytes(*b"glaze\0\0\0");
 /// The USB driver's badge on its console handle ("usb").
 pub const BADGE_USB: u64 = u64::from_le_bytes(*b"usb\0\0\0\0\0");

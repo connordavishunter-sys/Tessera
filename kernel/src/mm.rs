@@ -39,6 +39,10 @@ pub const ECAM_VIRT: u64 = 0xFFFF_D000_0000_0000;
 /// Device `i`'s MSI-X table is mapped in the 4 MiB at MSIX_VIRT + i * 4 MiB
 /// (the 2 MiB pages around it).
 pub const MSIX_VIRT: u64 = 0xFFFF_D040_0000_0000;
+/// The kernel's copy of the image of restartable spawned task `tid` is
+/// mapped at IMAGE_VIRT + tid * IMAGE_STRIDE (see `image_alloc`).
+pub const IMAGE_VIRT: u64 = 0xFFFF_D080_0000_0000;
+const IMAGE_STRIDE: u64 = 2 << 20;
 
 /// The DMA pool: physically contiguous pages set aside at boot, low enough
 /// for devices that address only 28 bits (QEMU's edu) or 32.
@@ -175,6 +179,16 @@ pub fn init(bi: &BootInfo) {
     table(k)[256..].copy_from_slice(&table(boot)[256..]);
     *KERNEL_PML4.get() = k;
     arch::write_cr3(k);
+    // The image windows' top-level entry, now: every address space copies
+    // the kernel's top-level entries when it is made, and the tables below
+    // it are shared. The tables below it too, so the frames a task's image
+    // copy takes are all it takes (free memory says what spawning leaks).
+    let e = &mut table(k)[((IMAGE_VIRT >> 39) & 511) as usize];
+    assert!(*e & PTE_P == 0, "image windows overlap another kernel mapping");
+    *e = alloc_frame().expect("out of memory") | PTE_P | PTE_W;
+    for tid in 0..crate::task::MAX_TASKS as u64 {
+        assert!(map_kernel_tables(IMAGE_VIRT + tid * IMAGE_STRIDE), "out of memory");
+    }
 
     let (free, _) = frame_stats();
     kinfo!("kiln: {} MiB free in {} regions, kernel page table at {:#x}", free / 256, regions, k);
@@ -265,6 +279,80 @@ pub fn unmap_kernel_page(va: u64) {
     }
     table(t)[((va >> 12) & 511) as usize] = 0;
     arch::invlpg(va);
+}
+
+/// Kernel memory for a copy of the `len`-byte image of task `tid` (at most
+/// `abi::SPAWN_MAX_IMAGE`), in its image window; None if out of memory
+/// (nothing is left mapped). Released by `image_free(tid, len)`.
+pub fn image_alloc(tid: usize, len: u64) -> Option<&'static mut [u8]> {
+    debug_assert!(len <= abi::SPAWN_MAX_IMAGE && abi::SPAWN_MAX_IMAGE <= IMAGE_STRIDE);
+    let va = IMAGE_VIRT + tid as u64 * IMAGE_STRIDE;
+    for i in 0..len.div_ceil(PAGE) {
+        let Some(f) = alloc_frame() else {
+            image_free(tid, i * PAGE);
+            return None;
+        };
+        if !map_kernel_page(va + i * PAGE, f) {
+            free_frame(f);
+            image_free(tid, i * PAGE);
+            return None;
+        }
+    }
+    Some(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len as usize) })
+}
+
+/// Give back the frames of task `tid`'s image copy (`len` bytes). The
+/// window's page tables stay, for the next task in the slot.
+pub fn image_free(tid: usize, len: u64) {
+    let va = IMAGE_VIRT + tid as u64 * IMAGE_STRIDE;
+    for i in 0..len.div_ceil(PAGE) {
+        let v = va + i * PAGE;
+        if let Some(pte) = lookup(kernel_pml4(), v) {
+            unmap_kernel_page(v);
+            free_frame(pte & ADDR);
+        }
+    }
+}
+
+/// Map one 4 KiB page of kernel data (not executable) in the image
+/// windows (whose tables `init` made).
+fn map_kernel_page(va: u64, pa: u64) -> bool {
+    match kernel_table(va) {
+        Some(t) => {
+            table(t)[((va >> 12) & 511) as usize] = (pa & ADDR) | PTE_P | PTE_W | nx();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Make the page tables for the kernel address `va` below its top-level
+/// entry (which must be there). False if out of memory.
+fn map_kernel_tables(va: u64) -> bool {
+    let mut t = kernel_pml4();
+    for shift in [39u64, 30, 21] {
+        let e = &mut table(t)[((va >> shift) & 511) as usize];
+        if *e & PTE_P == 0 {
+            assert!(shift != 39, "no top-level entry for {va:#x}");
+            let Some(f) = alloc_frame() else { return false };
+            *e = f | PTE_P | PTE_W;
+        }
+        t = *e & ADDR;
+    }
+    true
+}
+
+/// The last-level table for kernel address `va`, if there is one.
+fn kernel_table(va: u64) -> Option<u64> {
+    let mut t = kernel_pml4();
+    for shift in [39u64, 30, 21] {
+        let e = table(t)[((va >> shift) & 511) as usize];
+        if e & PTE_P == 0 {
+            return None;
+        }
+        t = e & ADDR;
+    }
+    Some(t)
 }
 
 /// Unmap one 4 KiB page of a user address space (the current one: the TLB

@@ -60,14 +60,7 @@ endmenu
 
 menu "Programs"
 
-comment "Boot programs: the kernel starts these at boot"
-
-config PROG_WASM
-    bool "WebAssembly runtime (wasm)"
-    default y
-    help
-      The wasm server, which runs WebAssembly modules for glaze's
-      `wasm` command. Without it, `wasm run` answers E_DEAD.
+comment "Boot programs: the kernel starts these drivers and servers at boot"
 
 config PROG_EDU
     bool "edu device driver (edu)"
@@ -98,19 +91,19 @@ config PROG_NVME
       The NVMe driver and the second fs server on the disk's kiln data
       partition (/disk). Without them there is no /disk.
 
-comment "The initial ramdisk's /bin: programs run and spawn load"
+comment "The initial ramdisk's /bin: init starts glaze, ping and the filters from here"
+
+config PROG_WASM
+    bool "WebAssembly runtime (wasm)"
+    default y
+    help
+      The wasm server, which runs WebAssembly modules for glaze's
+      `wasm` command. Without it, init can't start it, glaze has no
+      handle to it, and `wasm run` answers E_BADHANDLE.
 
 config INITRD_HELLO
     bool "hello (the test program)"
     default y
-
-config INITRD_FILTER
-    bool "filter (upper, rev, grep, wc; init's 'shout' service)"
-    default y
-    help
-      The filter program, for pipelines started at run time and for
-      the 'shout' service /etc/init starts. Without it init says it
-      can't start it.
 
 endmenu
 

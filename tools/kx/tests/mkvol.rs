@@ -139,5 +139,5 @@ fn service_names_and_protocols() {
     }
     assert_eq!(abi::protocol_index("nope"), None);
     assert!(abi::protocol_index("names").is_some() && abi::protocol_index("pipe").is_some());
-    assert_eq!(core::mem::size_of::<abi::SpawnArgs>(), 8 + 8 + 16 + 8 + abi::ARGS_MAX + 4 * abi::SPAWN_HANDLES + 8);
+    assert_eq!(core::mem::size_of::<abi::SpawnArgs>(), 8 + 8 + 16 + 8 + abi::ARGS_MAX + 6 * abi::SPAWN_HANDLES + 8);
 }

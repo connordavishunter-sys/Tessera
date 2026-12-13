@@ -20,7 +20,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,42 +76,34 @@ pub struct Endpoint {
     /// It has an owner. A run-time endpoint dies with its owner; its slot
     /// is reused once no handle names it any more.
     pub alive: bool,
+    /// A run-time endpoint that, like a boot endpoint, outlives instances
+    /// of its owner: it was given to a task spawned with `SPAWN_RESTART`.
+    pub kept: bool,
 }
 
 const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
-    Endpoint { owner, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true }
+    Endpoint { owner, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true, kept: false }
 }
 
 /// An endpoint slot nobody has used yet.
-const UNUSED: Endpoint = Endpoint { owner: 0, protocol: &PROTO_GLAZE, epoch: 0, irq_pending: 0, traced: false, alive: false };
+const UNUSED: Endpoint =
+    Endpoint { owner: 0, protocol: &PROTO_GLAZE, epoch: 0, irq_pending: 0, traced: false, alive: false, kept: false };
 
 pub const EP_CONSOLE: usize = 0;
-pub const EP_PING: usize = 1;
-pub const EP_GLAZE: usize = 2;
-/// The filters' endpoints, in `TID_FILTERS` order.
-pub const EP_FILTERS: usize = 3;
-pub const EP_WASM: usize = 7;
-pub const EP_EDU: usize = 8;
-pub const EP_XHCI: usize = 9;
-pub const EP_ACPI: usize = 10;
-pub const EP_RAMDISK: usize = 11;
-pub const EP_FS: usize = 12;
-pub const EP_DISK: usize = 13;
-pub const EP_NAMES: usize = 14;
-pub const EP_DISKFS: usize = 15;
+pub const EP_EDU: usize = 1;
+pub const EP_XHCI: usize = 2;
+pub const EP_ACPI: usize = 3;
+pub const EP_RAMDISK: usize = 4;
+pub const EP_FS: usize = 5;
+pub const EP_DISK: usize = 6;
+pub const EP_NAMES: usize = 7;
+pub const EP_DISKFS: usize = 8;
 /// Endpoints from here on are made at run time (`ep_create`).
-pub const BOOT_EPS: usize = 16;
+pub const BOOT_EPS: usize = 9;
 pub const MAX_ENDPOINTS: usize = 64;
 
 const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_CONSOLE, &PROTO_CONSOLE),
-    ep(TID_PING, &PROTO_PING),
-    ep(TID_GLAZE, &PROTO_GLAZE),
-    ep(TID_FILTERS[0].0, &PROTO_PIPE),
-    ep(TID_FILTERS[1].0, &PROTO_PIPE),
-    ep(TID_FILTERS[2].0, &PROTO_PIPE),
-    ep(TID_FILTERS[3].0, &PROTO_PIPE),
-    ep(TID_WASM, &PROTO_WASM),
     ep(TID_EDU, &PROTO_EDU),
     ep(TID_XHCI, &PROTO_USB),
     ep(TID_ACPI, &PROTO_ACPI),
@@ -140,23 +132,25 @@ pub fn endpoint(ep: usize) -> &'static mut Endpoint {
     &mut ENDPOINTS.get()[ep]
 }
 
-/// `tid` was restarted: its boot endpoints carry on under a new epoch.
-/// (Its run-time endpoints died with the old instance: `owner_gone`.)
+/// `tid` was restarted: its boot endpoints, and the kept ones it was
+/// spawned with, carry on under a new epoch. (Its other run-time endpoints
+/// died with the old instance: `owner_gone`.)
 pub fn owner_restarted(tid: usize) {
     for e in ENDPOINTS.get().iter_mut().filter(|e| e.alive && e.owner == tid) {
         e.epoch = e.epoch.wrapping_add(1);
     }
 }
 
-/// `tid` is gone: its run-time endpoints die, and with `all`, its boot
-/// endpoints too (it won't be restarted). Whoever is blocked sending to
-/// one, or waiting for an answer through one, gets `E_DEAD`.
+/// `tid` is gone: its run-time endpoints die, and with `all`, its boot and
+/// kept endpoints too (it won't be restarted). Whoever is blocked sending
+/// to one, or waiting for an answer through one, gets `E_DEAD`.
 pub fn owner_gone(tid: usize, all: bool) {
     for (i, e) in ENDPOINTS.get().iter_mut().enumerate() {
-        if !e.alive || e.owner != tid || (i < BOOT_EPS && !all) {
+        if !e.alive || e.owner != tid || ((i < BOOT_EPS || e.kept) && !all) {
             continue;
         }
         e.alive = false;
+        e.kept = false;
         e.irq_pending = 0;
         for t in task::k().tasks.iter_mut() {
             if t.blocked_ep as usize == i && t.target == tid as u64 && matches!(t.state, State::Sending | State::WaitReply) {
@@ -167,11 +161,11 @@ pub fn owner_gone(tid: usize, all: bool) {
     }
 }
 
-/// Does any handle, or interrupt binding, still name endpoint `ep`?
+/// Does any handle (or a handle the kernel keeps to give a restarted task),
+/// or interrupt binding, still name endpoint `ep`?
 fn referenced(ep: usize) -> bool {
-    let named = task::k().tasks.iter().any(|t| {
-        t.handles.iter().any(|h| matches!(h.kind, Kind::Owner | Kind::Client) && h.object as usize == ep)
-    });
+    let names = |h: &Handle| matches!(h.kind, Kind::Owner | Kind::Client) && h.object as usize == ep;
+    let named = task::k().tasks.iter().any(|t| t.handles.iter().chain(t.spawn_handles.iter()).any(names));
     named || task::k().irq_ep.iter().any(|b| *b == Some(ep as u16))
 }
 
@@ -189,7 +183,7 @@ pub fn ep_create(tid: usize, proto: u64) -> u64 {
         return E_NOSPACE;
     };
     *NEXT_EP.get() = BOOT_EPS + (i + 1 - BOOT_EPS) % n;
-    *endpoint(i) = Endpoint { owner: tid, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true };
+    *endpoint(i) = Endpoint { owner: tid, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true, kept: false };
     crate::trace::forget(i as u16); // events of an earlier endpoint in this slot
     put(tid, Handle { kind: Kind::Owner, rights: (R_RECV | R_MINT) as u16, object: i as u16, badge: 0, state: 0, via: 0 })
 }
@@ -219,52 +213,15 @@ struct Grant {
 
 const MANIFEST: &[Grant] = &[
     Grant { tid: TID_CONSOLE, slot: H_SERVICE, kind: Kind::Owner, ep: EP_CONSOLE, rights: R_RECV | R_MINT, badge: 0 },
-    Grant { tid: TID_PING, slot: H_SERVICE, kind: Kind::Owner, ep: EP_PING, rights: R_RECV | R_MINT, badge: 0 },
-    // glaze is the operator's shell, so it may reboot and power off, and
-    // trace the servers.
-    Grant {
-        tid: TID_GLAZE,
-        slot: H_CONSOLE,
-        kind: Kind::Client,
-        ep: EP_CONSOLE,
-        rights: R_CALL | R_GRANT | R_TRACE | R_CON_POWER,
-        badge: BADGE_GLAZE,
-    },
-    Grant {
-        tid: TID_GLAZE,
-        slot: H_PING,
-        kind: Kind::Client,
-        ep: EP_PING,
-        rights: R_CALL | R_SEND | R_GRANT | R_TRACE,
-        badge: BADGE_GLAZE,
-    },
-    Grant { tid: TID_GLAZE, slot: H_SELF, kind: Kind::Owner, ep: EP_GLAZE, rights: R_RECV | R_MINT, badge: 0 },
-    // The filters: each owns its endpoint, and glaze, which builds the
-    // pipelines, may wire them. They get nothing else: a filter reaches its
-    // downstream only through the handle glaze passes it.
-    filter_owner(0),
-    filter_owner(1),
-    filter_owner(2),
-    filter_owner(3),
-    filter_client(0, H_UPPER),
-    filter_client(1, H_REV),
-    filter_client(2, H_GREP),
-    filter_client(3, H_WC),
-    // The wasm runtime owns its endpoint and nothing else: what a module
-    // prints goes through the handle each RUN passes it.
-    Grant { tid: TID_WASM, slot: H_SERVICE, kind: Kind::Owner, ep: EP_WASM, rights: R_RECV | R_MINT, badge: 0 },
-    Grant {
-        tid: TID_GLAZE,
-        slot: H_WASM,
-        kind: Kind::Client,
-        ep: EP_WASM,
-        rights: R_CALL | R_GRANT | R_TRACE,
-        badge: BADGE_GLAZE,
-    },
+    // glaze, the operator's shell, is not a boot task: init starts it (and
+    // the servers only it talks to: ping, the filters, the wasm runtime),
+    // with handles it holds for the purpose, `shell(..)` below. Its console
+    // handle lets it reboot and power off, and trace the servers.
+    shell(0, EP_CONSOLE, R_CALL | R_GRANT | R_TRACE | R_CON_POWER, BADGE_GLAZE),
     // The edu driver owns its endpoint (its MSI arrives there too); glaze
     // may run its self-test.
     Grant { tid: TID_EDU, slot: H_SERVICE, kind: Kind::Owner, ep: EP_EDU, rights: R_RECV | R_MINT, badge: 0 },
-    Grant { tid: TID_GLAZE, slot: H_EDU, kind: Kind::Client, ep: EP_EDU, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    shell(1, EP_EDU, R_CALL | R_TRACE, BADGE_GLAZE),
     // The USB driver owns its endpoint (MSI arrives there) and may write to
     // the console and type into it; glaze may ask it what it found.
     Grant { tid: TID_XHCI, slot: H_SERVICE, kind: Kind::Owner, ep: EP_XHCI, rights: R_RECV | R_MINT, badge: 0 },
@@ -276,19 +233,12 @@ const MANIFEST: &[Grant] = &[
         rights: R_CALL | R_CON_INPUT,
         badge: BADGE_USB,
     },
-    Grant { tid: TID_GLAZE, slot: H_USB, kind: Kind::Client, ep: EP_XHCI, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    shell(2, EP_XHCI, R_CALL | R_TRACE, BADGE_GLAZE),
     // The ACPI server owns its endpoint (the SCI arrives there) and may
     // write to the console; glaze may ask it for its report, and to power off.
     Grant { tid: TID_ACPI, slot: H_SERVICE, kind: Kind::Owner, ep: EP_ACPI, rights: R_RECV | R_MINT, badge: 0 },
     Grant { tid: TID_ACPI, slot: H_ACPI_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_ACPI },
-    Grant {
-        tid: TID_GLAZE,
-        slot: H_ACPI,
-        kind: Kind::Client,
-        ep: EP_ACPI,
-        rights: R_CALL | R_TRACE | R_ACPI_POWER,
-        badge: BADGE_GLAZE,
-    },
+    shell(3, EP_ACPI, R_CALL | R_TRACE | R_ACPI_POWER, BADGE_GLAZE),
     // The file system. The ramdisk owns its endpoint and nothing else. The
     // fs server owns its endpoint, may read and write the ramdisk, and write
     // to the console. glaze gets the root directory (its badge is the
@@ -304,20 +254,13 @@ const MANIFEST: &[Grant] = &[
         badge: BADGE_FS,
     },
     Grant { tid: TID_FS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_FS },
-    Grant {
-        tid: TID_GLAZE,
-        slot: H_FS,
-        kind: Kind::Client,
-        ep: EP_FS,
-        rights: R_CALL | R_GRANT | R_TRACE | R_FS_WRITE,
-        badge: fs::ROOT as u64,
-    },
-    Grant { tid: TID_GLAZE, slot: H_BLOCK, kind: Kind::Client, ep: EP_RAMDISK, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    shell(4, EP_FS, R_CALL | R_GRANT | R_TRACE | R_FS_WRITE, fs::ROOT as u64),
+    shell(5, EP_RAMDISK, R_CALL | R_TRACE, BADGE_GLAZE),
     // The NVMe driver owns its endpoint (its interrupt arrives there) and
     // may write to the console; glaze may read the disk through it.
     Grant { tid: TID_NVME, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISK, rights: R_RECV | R_MINT, badge: 0 },
     Grant { tid: TID_NVME, slot: H_NVME_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_NVME },
-    Grant { tid: TID_GLAZE, slot: H_DISK, kind: Kind::Client, ep: EP_DISK, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    shell(6, EP_DISK, R_CALL | R_TRACE, BADGE_GLAZE),
     // The name server owns its endpoint and may write to the console. glaze
     // and init may register names and look them up; init's handles carry
     // GRANT, so it can hand them to the tasks it starts (it narrows them
@@ -325,14 +268,7 @@ const MANIFEST: &[Grant] = &[
     // programs from.
     Grant { tid: TID_NAMES, slot: H_SERVICE, kind: Kind::Owner, ep: EP_NAMES, rights: R_RECV | R_MINT, badge: 0 },
     Grant { tid: TID_NAMES, slot: H_NAMES_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_NAMES },
-    Grant {
-        tid: TID_GLAZE,
-        slot: H_NAMES,
-        kind: Kind::Client,
-        ep: EP_NAMES,
-        rights: R_CALL | R_GRANT | R_TRACE | R_NAMES_REGISTER,
-        badge: BADGE_GLAZE,
-    },
+    shell(7, EP_NAMES, R_CALL | R_GRANT | R_TRACE | R_NAMES_REGISTER, BADGE_GLAZE),
     Grant { tid: TID_INIT, slot: H_INIT_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL | R_GRANT, badge: BADGE_INIT },
     Grant {
         tid: TID_INIT,
@@ -357,33 +293,30 @@ const MANIFEST: &[Grant] = &[
         badge: BADGE_DISKFS,
     },
     Grant { tid: TID_DISKFS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_DISKFS },
-    Grant {
-        tid: TID_GLAZE,
-        slot: H_DISKFS,
-        kind: Kind::Client,
-        ep: EP_DISKFS,
-        rights: R_CALL | R_GRANT | R_TRACE | R_FS_WRITE,
-        badge: fs::ROOT as u64,
-    },
+    shell(8, EP_DISKFS, R_CALL | R_GRANT | R_TRACE | R_FS_WRITE, fs::ROOT as u64),
 ];
 
-const fn filter_owner(i: usize) -> Grant {
-    Grant { tid: TID_FILTERS[i].0, slot: H_SERVICE, kind: Kind::Owner, ep: EP_FILTERS + i, rights: R_RECV | R_MINT, badge: 0 }
+/// Shell handle `i` (`INIT_GRANTS[i]`): what glaze gets, held by init with
+/// `R_GRANT` so it can pass it on (narrowed to `rights` in `/etc/init`).
+const fn shell(i: usize, ep: usize, rights: u64, badge: u64) -> Grant {
+    Grant { tid: TID_INIT, slot: H_INIT_SHELL + i as u64, kind: Kind::Client, ep, rights: rights | R_GRANT, badge }
 }
 
-const fn filter_client(i: usize, slot: u64) -> Grant {
-    let rights = R_CALL | R_GRANT | R_TRACE | R_PIPE_WIRE;
-    Grant { tid: TID_GLAZE, slot, kind: Kind::Client, ep: EP_FILTERS + i, rights, badge: BADGE_GLAZE }
-}
-
-/// Reset `tid`'s handle table to what the boot manifest gives it (nothing,
-/// for a spawned task).
-pub fn install_boot_handles(tid: usize) {
+/// Reset `tid`'s handle table to what it starts with: what the boot
+/// manifest gives it, or for a spawned task, what its spawner gave it
+/// (`spawn_handles[i]` in slot `i + 1`).
+pub fn install_handles(tid: usize) {
     clear(tid);
-    let table = &mut task::k().tasks[tid].handles;
+    let t = &mut task::k().tasks[tid];
     for g in MANIFEST.iter().filter(|g| g.tid == tid) {
-        table[g.slot as usize] =
+        t.handles[g.slot as usize] =
             Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge, state: 0, via: 0 };
+    }
+    for (i, h) in t.spawn_handles.iter().enumerate().filter(|(_, h)| h.kind != Kind::Free) {
+        t.handles[i + 1] = *h;
+        if h.kind == Kind::Memory {
+            crate::shm::hold(h.object as usize); // the copy is a reference
+        }
     }
 }
 

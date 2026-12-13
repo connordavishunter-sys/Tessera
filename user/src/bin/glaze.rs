@@ -129,17 +129,19 @@ fn run(cmdline: &str) {
         "fs" => fs_cmd(parts),
         "wasm" => wasm(parts),
         "ps" => ps(),
-        "run" => spawn_cmd(cmdline["run".len()..].trim(), Mode::Run),
-        "start" => spawn_cmd(cmdline["start".len()..].trim(), Mode::Start),
+        "run" | "start" => {
+            let (restart, rest) = restart_flag(cmdline[cmd.len()..].trim());
+            spawn_cmd(rest, if cmd == "run" { Mode::Run } else { Mode::Start }, restart);
+        }
         "serve" => {
-            let rest = cmdline["serve".len()..].trim();
+            let (restart, rest) = restart_flag(cmdline["serve".len()..].trim());
             let mut w = rest.split_whitespace();
             match (w.next(), w.next(), w.next()) {
                 (Some(name), Some(proto), Some(prog)) => {
                     let at = prog.as_ptr() as usize - rest.as_ptr() as usize;
-                    spawn_cmd(&rest[at..], Mode::Serve(name, proto));
+                    spawn_cmd(&rest[at..], Mode::Serve(name, proto), restart);
                 }
-                _ => println!("usage: serve <name> <protocol> <program> [args]"),
+                _ => println!("usage: serve [-r] <name> <protocol> <program> [args]"),
             }
         }
         "jobs" => jobs(),
@@ -200,8 +202,10 @@ fn run(cmdline: &str) {
         "trace" => trace_cmd(cmdline["trace".len()..].trim()),
         "regs" => regs(parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000)),
         "exit" => {
+            // Not 0: init starts glaze restartable, and a restartable task
+            // that exits with 0 is done.
             println!("bye (the kernel will restart me)");
-            exit();
+            exit_with(1);
         }
         "reboot" => {
             let r = console::reboot();
@@ -386,8 +390,9 @@ fn help() {
     println!("                  n times; write a file of that size and read it back;");
     println!("                  with disk, the disk's volume (/disk), which survives a reboot");
     println!("  ps              list tasks");
-    println!("  run [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait for it to end;");
-    println!("                  it gets my output and the name server, and my handle h for each +h");
+    println!("  run [-r] [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait for it");
+    println!("                  to end; it gets my output and the name server, and my handle h for");
+    println!("                  each +h; with -r the kernel restarts it if it crashes (all three)");
     println!("  start [+h...] <prog> [args]  the same, without waiting: it becomes a job");
     println!("  serve <name> <protocol> <prog> [args]  start it as a service: on an endpoint of");
     println!("                  its own, registered with the name server (it dies with the job)");
@@ -656,37 +661,6 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     for h in m.handles.iter().filter(|&&h| r == 0 && is_call && h != 0) {
         println!("reply handle in slot {h}");
     }
-}
-
-/// Generic rights, then protocol rights by protocol (bit 8 is the console's
-/// POWER and the pipe's WIRE).
-const RIGHT_NAMES: [(u64, &str); 6] =
-    [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-const PROTOCOL_RIGHTS: [(&str, u64, &str); 8] = [
-    ("console", R_CON_POWER, "POWER"),
-    ("console", R_CON_INPUT, "INPUT"),
-    ("pipe", R_PIPE_WIRE, "WIRE"),
-    ("acpi", R_ACPI_POWER, "POWER"),
-    ("fs", R_FS_WRITE, "WRITE"),
-    ("block", R_BLK_WRITE, "WRITE"),
-    ("disk", R_DISK_WRITE, "WRITE"),
-    ("names", R_NAMES_REGISTER, "REGISTER"),
-];
-
-/// Rights by name ("call grant POWER"); "none" for no rights.
-fn parse_rights<'a>(names: impl Iterator<Item = &'a str>) -> Option<u64> {
-    let mut rights = 0;
-    for n in names {
-        if n == "none" {
-            continue;
-        }
-        rights |= RIGHT_NAMES
-            .iter()
-            .find(|(_, s)| s.eq_ignore_ascii_case(n))
-            .map(|r| r.0)
-            .or_else(|| PROTOCOL_RIGHTS.iter().find(|(_, _, s)| s.eq_ignore_ascii_case(n)).map(|r| r.1))?;
-    }
-    Some(rights)
 }
 
 fn show_new(op: &str, r: u64) {
@@ -2059,13 +2033,22 @@ fn image_buf() -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(*va as *mut u8, IMAGE_MAX as usize) })
 }
 
-/// `run`/`start [+h...] <prog> [args]`: read the program
+/// A leading `-r` (spawn it restartable), and the rest.
+fn restart_flag(rest: &str) -> (bool, &str) {
+    match rest.strip_prefix("-r") {
+        Some(r) if r.is_empty() || r.starts_with(' ') => (true, r.trim_start()),
+        _ => (false, rest),
+    }
+}
+
+/// `run`/`start [-r] [+h...] <prog> [args]`: read the program
 /// (`/bin/<prog>.kx`, or a path with a `/`), spawn it with a copy of my
 /// output (so `run x | upper` and `run x > f` work), the name server
 /// without the right to register, and each handle `+h` names (from slot
 /// 4 on), and wait for it to end or keep it as a job. `serve` also gives it
-/// an endpoint of its own and registers a client handle to it.
-fn spawn_cmd(mut rest: &str, mode: Mode) {
+/// an endpoint of its own and registers a client handle to it. With `-r`
+/// the kernel restarts it when it crashes (`SPAWN_RESTART`).
+fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
     let wait = mode == Mode::Run;
     let cmd = match mode {
         Mode::Run => "run",
@@ -2090,7 +2073,7 @@ fn spawn_cmd(mut rest: &str, mode: Mode) {
     }
     let (prog, args) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
     if prog.is_empty() {
-        println!("usage: {} [+h...] <program> [args]", cmd);
+        println!("usage: {} [-r] [+h...] <program> [args]", cmd);
         return;
     }
     let slot = jobs_table().iter().position(|j| j.h == 0);
@@ -2136,6 +2119,9 @@ fn spawn_cmd(mut rest: &str, mode: Mode) {
         }
     }
     let mut a = spawn_args(&buf[..len], svc, args.as_bytes());
+    if restart {
+        a.flags |= SPAWN_RESTART;
+    }
     let out = output_copy();
     let names = handle_dup(H_NAMES, R_CALL | R_GRANT);
     a.handles[(H_ARG_SERVICE - 1) as usize] = ep as u32;
