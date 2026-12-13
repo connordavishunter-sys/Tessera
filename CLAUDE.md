@@ -1,0 +1,3 @@
+- Don't hand-edit `.config`; run `make` or `make defconfig` to update it from `kiln.kconfig`.
+- Tests expect default options; check `make test` output for options that differ from defaults.
+- Use `KVM=1` or `MEMORY=...` on the make command line to override the configured value for one run.
