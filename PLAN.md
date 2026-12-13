@@ -1,0 +1,71 @@
+# kiln: the road to a GUI
+
+kiln targets QEMU until it is fully featured. Real hardware waits. This is
+the order of work before a GUI, and then the GUI itself. Each step follows
+the usual routine: implement, fault-inject, run `make test KVM=1` three
+times, update the README.
+
+## Before the GUI
+
+1. **virtio library** (`user/`). Modern virtio-pci only (`disable-legacy=on`):
+   capability parsing, feature negotiation, split virtqueues in DMA memory,
+   and an MSI-X vector per queue. First device: virtio-rng (one queue).
+2. **virtio-blk, and programs on disk.** A block driver speaking the same
+   protocol as nvme, so fs and `/disk` run on either. It becomes the
+   default test disk. Then step 2 of the current work: init mounts `/disk`
+   and prefers `/disk/bin`, falling back to the initial ramdisk. Fonts and
+   icons will need more room than the ramdisk's ~2.5 MB.
+3. **FPU/SSE in user programs.** The kernel saves and restores FPU state
+   (XSAVE) on task switches. The user targets are no longer soft-float.
+   Blending, scaling and font rasterising need it.
+4. **A user heap.** A global allocator in ulib on top of `mem_alloc`, so
+   programs can use `alloc` (`Vec`, `Box`).
+5. **Shared memory for surfaces.** Objects far larger than 1 MiB (a
+   1920×1080 32-bit surface is 8 MiB, and double buffering doubles that),
+   more objects and mappings per task, mapping part of an object, and
+   taking a mapping back from a task (for a client that dies or a buffer
+   that is resized).
+6. **Waiting on several sources at once.** One wait across endpoints,
+   notifications and timers, or notifications a task can collect in one
+   call. A display server waits on input, clients and frame ticks
+   together.
+7. **Limits and accounting.** Grow, or make configurable, the tables:
+   tasks (22 spawned), run-time endpoints (55), handles per task (48),
+   shared-memory objects (64), and program size (1 MiB). Count each
+   spawned task's memory against a limit.
+8. **SMP** (QEMU `-smp`). Start the other CPUs, lock the kernel's tables,
+   flush TLBs across CPUs (shootdowns), and give each CPU its own run
+   queue or a shared one. This is the biggest kernel change, and it gets
+   harder with each feature.
+9. **Threads within a task.** Several schedulable contexts sharing one
+   address space and one handle table: a render thread beside the event
+   loop.
+10. **Lifecycle cleanup.**
+    - Task handles that can be passed, so a session manager can end apps.
+    - A restart backoff for crash loops.
+    - The name server keeping its registrations across a restart, or init
+      re-registering its services.
+11. **virtio-input.** Keyboard (all keys, layouts), mouse and tablet
+    events, through an input server that clients subscribe to.
+12. **virtio-gpu (2D).** Mode setting, resources backed by shared memory,
+    and a transfer and flush per damaged rectangle.
+13. **Frame timing and wall-clock time.** A reliable ~60 Hz tick (or the
+    device's vsync), and the date and time from the CMOS RTC.
+
+Helpful along the way, not blocking:
+- rename and timestamps in the file system;
+- 9p sharing with the host, to push in builds and assets without a new
+  image;
+- screenshot checks in the test harness (QEMU's `screendump`), so GUI
+  tests compare pixels rather than reading serial text.
+
+virtio-net isn't needed for the GUI; it can go before or after.
+
+## The GUI
+
+14. **Compositor / display server.** Owns virtio-gpu and the input server.
+    Clients draw into shared surfaces and send damage; it composes,
+    flushes, and routes input to the focused window.
+15. **Toolkit.** Font rendering (from the DejaVu font already used by the
+    console), basic widgets, and an event loop on top of step 6.
+16. **A terminal running glaze**, the first real app.
