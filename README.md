@@ -3,8 +3,9 @@
 kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
 glaze shell, the filter servers that glaze chains into pipelines, a
-WebAssembly runtime and a log-structured file system are ordinary user-mode
-tasks that talk over message passing.
+WebAssembly runtime, a log-structured file system and the drivers (USB
+keyboards, ACPI, a read-only NVMe driver) are ordinary user-mode tasks that
+talk over message passing.
 
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
@@ -90,7 +91,7 @@ make test                       # boot headless, drive glaze over serial, check 
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
 make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
-make kx-test                    # only the host tests (KX format, CPUID clock math, the file system...; see below)
+make kx-test                    # only the host tests (KX format, CPUID clock math, the file system, NVMe and GPT...; see below)
 ```
 
 `make test` runs the host tests, then `tools/boot_test.py`, then the
@@ -201,6 +202,26 @@ restart, that glaze can read but not write the ramdisk, that the volume
 outlives a ramdisk restart (written back from the fs server's memory) and
 then an fs restart too, and the trace of a file write.
 
+The NVMe driver's command building and GPT parsing (`abi::nvme`,
+`abi::gpt`) have host tests (`tools/kx/tests/nvme.rs`): command and
+completion encoding, Identify data, and the read-only rule, which is tried
+against every opcode on both queues (only Identify, the number of queues,
+creating and deleting I/O queues, and Read get through, so Write, Flush,
+Write Zeroes, Dataset Management, Format, Sanitize, firmware and namespace
+commands can't). The GPT tests use a table made by sfdisk
+(`tools/kx/tests/gpt/`): partitions, names, GUIDs, and the free space
+between and after them as `sfdisk -F` gives it, and both checksums
+refusing damage. The main suite gives QEMU an NVMe disk: an image laid out
+like the laptop's (two EFI system partitions, one named TESSERA, a Linux
+one, free space after), made fresh by sfdisk for each run. `nvme` checks
+the report (MSI-X, with interrupts arriving), `nvme_read` the protective
+MBR, marked blocks and a read past the end, `nvme_sum` that hundreds of
+blocks read in a row (so the 64-entry queues wrap around several times)
+checksum to what the image holds, `nvme_restart` that the
+driver's death releases the controller and the restarted driver resets it
+and reads the table again, and `nvme_unchanged` that the image, which QEMU
+would let the driver write, is byte for byte what the harness made.
+
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
 The main suite's `screen` test checks every text cell against a model of the
@@ -269,12 +290,13 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping, filter, wasm, fs and ramdisk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk and nvme endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
 | `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
+| `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace, the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits, and the kernel respawns it |
@@ -317,6 +339,7 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   acpi.rs     the ACPI server (task 11): uACPI's kernel API, events, the report
   ramdisk.rs  4 MiB of memory as a block device (task 12)
   fs.rs       the fs server (task 13): abi::fs over the fs protocol, its log on the ramdisk
+  nvme.rs     the NVMe driver, read-only (task 14): Identify, the GPT, reads
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
                    power button, lid, AC, batteries, power-off
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
@@ -340,7 +363,7 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi, ramdisk, fs
+build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi, ramdisk, fs, nvme
 ```
 
 To change a program, replace its `.kx` file; neither the loader nor the
@@ -829,6 +852,24 @@ restarts, its contents are gone, but the volume is still in the fs
 server's memory: it notices the ramdisk's endpoint epoch change and
 writes everything back before the next request.
 
+**Disks.** The `nvme` driver (task 14) is read-only, three times over:
+the disk protocol it speaks has no label that writes; every command it
+sends goes through one function that refuses anything `abi::nvme::allowed`
+doesn't let through (Identify, the number of queues, creating and deleting
+its I/O queue, Read); and it has no code that builds any other command.
+It resets the first NVMe controller, sets up an admin queue and one I/O
+queue pair of 64 entries, reads Identify for the controller (the serial
+number is left out) and the first active namespace, and then the GUID
+partition table: the header, with its checksum, and the entries, with
+theirs. It waits for a command by watching its completion queue; the
+controller also interrupts, by MSI or by MSI-X through the kernel's
+read-only table, and the report counts how many interrupts came. At start
+it prints one line (model, size, partitions, the largest free space);
+`nvme` shows the rest. A client reads any byte range through `DISK_READ`,
+a block at a time (blocks of 512 bytes to 4 KiB, no metadata). If the
+driver dies, the kernel turns the controller's bus mastering off and
+releases it, and the new driver resets it and starts again.
+
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
 reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
@@ -882,11 +923,15 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   uses, outside what the kernel keeps for itself.
 - Files: the volume lives in RAM twice (the fs server keeps it all in
   memory, and the log is on the ramdisk), so nothing survives a reboot
-  yet; it is meant to move to a disk partition once the NVMe driver can
-  write. At most 256 nodes, 64 KiB per file and 1 MiB of data in all;
+  yet; it is meant to move to a disk partition (the laptop has free space
+  for it) once the NVMe driver can write. At most 256 nodes, 64 KiB per file and 1 MiB of data in all;
   names up to 48 printable ASCII characters; no rename, links,
   timestamps or permissions beyond the handle's rights. A write larger
   than 512 bytes is several records, each atomic, not the whole.
+- NVMe: read-only; the first controller and its first active namespace
+  only; one block per command, one command at a time; blocks up to 4 KiB
+  without metadata. Partitions are listed, not mounted (no FAT or other
+  file systems).
 - There is no dynamic task creation or name server. The boot
   tasks, their endpoints and their handles are fixed in the boot manifest,
   so there is one server per filter, and a filter serves one stream at a

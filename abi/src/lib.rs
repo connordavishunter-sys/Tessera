@@ -9,6 +9,8 @@ pub mod pci;
 pub mod clock;
 pub mod kx;
 pub mod fs;
+pub mod gpt;
+pub mod nvme;
 
 // ---------------------------------------------------------------------------
 // Loader -> kernel hand-off
@@ -232,6 +234,9 @@ pub const E_NOTEMPTY: u64 = -14i64 as u64;
 /// The volume is full: no inodes or data blocks left, or a log region too
 /// small for what it holds.
 pub const E_FULL: u64 = -15i64 as u64;
+/// A device failed the request (an NVMe command came back with an error,
+/// or never came back).
+pub const E_IO: u64 = -16i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0
@@ -254,6 +259,7 @@ pub fn err_name(v: u64) -> &'static str {
         E_EXIST => "E_EXIST",
         E_NOTEMPTY => "E_NOTEMPTY",
         E_FULL => "E_FULL",
+        E_IO => "E_IO",
         _ if is_err(v) => "error",
         _ => "ok",
     }
@@ -578,6 +584,10 @@ pub const H_BLOCK: u64 = 13;
 /// The fs server's handles: its block device, and the console (WRITE).
 pub const H_FS_BLOCK: u64 = 2;
 pub const H_FS_CONSOLE: u64 = 3;
+/// glaze's handle to the NVMe driver (`PROTO_DISK`).
+pub const H_DISK: u64 = 14;
+/// The NVMe driver's handle to the console (WRITE).
+pub const H_NVME_CONSOLE: u64 = 2;
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
@@ -589,6 +599,8 @@ pub const BADGE_USB: u64 = u64::from_le_bytes(*b"usb\0\0\0\0\0");
 pub const BADGE_ACPI: u64 = u64::from_le_bytes(*b"acpi\0\0\0\0");
 /// The fs server's badge on its console and block handles ("fs").
 pub const BADGE_FS: u64 = u64::from_le_bytes(*b"fs\0\0\0\0\0\0");
+/// The NVMe driver's badge on its console handle ("nvme").
+pub const BADGE_NVME: u64 = u64::from_le_bytes(*b"nvme\0\0\0\0");
 
 // ---------------------------------------------------------------------------
 // Protocols
@@ -902,6 +914,32 @@ pub const PROTO_BLOCK: Protocol = Protocol {
     ],
 };
 
+// Disk protocol, spoken by the NVMe driver. Read-only: there is no label
+// that writes, and the driver itself can only build commands that read
+// (`nvme::allowed`).
+/// Line `args[0]` of its report (controller, namespace, partition table,
+/// free space) in `data`; E_INVAL past the last line.
+pub const DISK_LIST: u64 = 1;
+/// Up to `args[1]` bytes (at most `MSG_DATA`) at byte `args[0]` of the
+/// disk, in `data`. A read stops at the end of a logical block, so a
+/// client reads whole blocks in pieces. The reply's `args[0]` is the
+/// block size. E_INVAL past the end, E_IO if the controller failed it.
+pub const DISK_READ: u64 = 2;
+/// The driver faults on purpose: the kernel shuts the controller off and
+/// releases it, and the restarted driver resets it and starts again.
+pub const DISK_CRASH: u64 = 3;
+
+pub const PROTO_DISK: Protocol = Protocol {
+    name: "disk",
+    states: &["ready"],
+    labels: &[("LIST", DISK_LIST), ("READ", DISK_READ), ("CRASH", DISK_CRASH)],
+    rules: &[
+        rule(0, DISK_LIST, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, DISK_READ, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, DISK_CRASH, OP_CALL, 0, 0),
+    ],
+};
+
 // File system protocol, spoken by the fs server. A handle is a file or a
 // directory: its badge is the node's inode number, which is never reused,
 // so handles keep working across fs restarts. Writing needs `R_FS_WRITE`,
@@ -1019,7 +1057,7 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 10] = [
+pub const PROTOCOLS: [&Protocol; 11] = [
     &PROTO_CONSOLE,
     &PROTO_PING,
     &PROTO_GLAZE,
@@ -1030,6 +1068,7 @@ pub const PROTOCOLS: [&Protocol; 10] = [
     &PROTO_ACPI,
     &PROTO_BLOCK,
     &PROTO_FS,
+    &PROTO_DISK,
 ];
 
 pub fn protocol(name: &str) -> Option<&'static Protocol> {

@@ -24,6 +24,7 @@ pub const TID_XHCI: usize = 10;
 pub const TID_ACPI: usize = 11;
 pub const TID_RAMDISK: usize = 12;
 pub const TID_FS: usize = 13;
+pub const TID_NVME: usize = 14;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -424,6 +425,13 @@ fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bo
 }
 
 fn spawn_with(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bool, restart: bool) {
+    load_task(tid, name, image, driver, pci, restart);
+    let t = &k().tasks[tid];
+    kprintln!("kiln: started task {} '{}' ({} pages) at {:#x}", tid, name, t.user_pages, t.base);
+}
+
+/// Load a task without saying so (the caller does).
+fn load_task(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bool, restart: bool) {
     let t = &mut k().tasks[tid];
     set_name(t, name);
     t.image = image;
@@ -433,7 +441,6 @@ fn spawn_with(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: b
     if !load_user(tid) {
         panic!("failed to start task '{}'", name);
     }
-    kprintln!("kiln: started task {} '{}' ({} pages) at {:#x}", tid, name, t.user_pages, t.base);
 }
 
 /// A boot program's KX image: the module the loader read from
@@ -456,9 +463,17 @@ pub fn init(bi: &BootInfo) {
     spawn(TID_PING, "ping", module(bi, "ping"), false, true);
     spawn(TID_GLAZE, "glaze", module(bi, "glaze"), false, true);
     let filter = module(bi, "filter");
+    // The filters share a program: one line for the four (the boot log
+    // must fit a small screen).
     for (tid, name) in TID_FILTERS {
-        spawn(tid, name, filter, false, true);
+        load_task(tid, name, filter, false, false, true);
     }
+    let (first, last) = (TID_FILTERS[0].0, TID_FILTERS[TID_FILTERS.len() - 1].0);
+    kprint!("kiln: started tasks {}-{}", first, last);
+    for (tid, name) in TID_FILTERS {
+        kprint!(" '{}' at {:#x}", name, k().tasks[tid].base);
+    }
+    kprintln!(" ({} pages each)", k().tasks[first].user_pages);
     spawn(TID_WASM, "wasm", module(bi, "wasm"), false, true);
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
     spawn_with(TID_EDU, "edu", module(bi, "edu"), false, true, true);
@@ -470,6 +485,8 @@ pub fn init(bi: &BootInfo) {
     // which keeps its log there. Neither is a driver.
     spawn(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, true);
     spawn(TID_FS, "fs", module(bi, "fs"), false, true);
+    // The NVMe driver: PCI only, read-only.
+    spawn_with(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
 }
 
 /// Enter the first task (idle); interrupts take it from there.

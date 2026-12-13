@@ -18,7 +18,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,8 +77,9 @@ pub const EP_XHCI: usize = 9;
 pub const EP_ACPI: usize = 10;
 pub const EP_RAMDISK: usize = 11;
 pub const EP_FS: usize = 12;
+pub const EP_DISK: usize = 13;
 
-static ENDPOINTS: KCell<[Endpoint; 13]> = KCell::new([
+static ENDPOINTS: KCell<[Endpoint; 14]> = KCell::new([
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
@@ -92,6 +93,7 @@ static ENDPOINTS: KCell<[Endpoint; 13]> = KCell::new([
     ep(TID_ACPI, &PROTO_ACPI),
     ep(TID_RAMDISK, &PROTO_BLOCK),
     ep(TID_FS, &PROTO_FS),
+    ep(TID_NVME, &PROTO_DISK),
 ]);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
@@ -211,6 +213,11 @@ const MANIFEST: &[Grant] = &[
         badge: fs::ROOT as u64,
     },
     Grant { tid: TID_GLAZE, slot: H_BLOCK, kind: Kind::Client, ep: EP_RAMDISK, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    // The NVMe driver owns its endpoint (its interrupt arrives there) and
+    // may write to the console; glaze may read the disk through it.
+    Grant { tid: TID_NVME, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISK, rights: R_RECV | R_MINT, badge: 0 },
+    Grant { tid: TID_NVME, slot: H_NVME_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_NVME },
+    Grant { tid: TID_GLAZE, slot: H_DISK, kind: Kind::Client, ep: EP_DISK, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
 ];
 
 const fn filter_owner(i: usize) -> Grant {

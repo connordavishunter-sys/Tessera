@@ -14,6 +14,7 @@ Exit status: 0 if every test passed, 1 otherwise.
 """
 
 import argparse
+import hashlib
 import base64
 import os
 import re
@@ -161,7 +162,7 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
-BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci", "acpi", "ramdisk", "fs")
+BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme")
 
 
 def test_boot(m, st):
@@ -199,8 +200,9 @@ def test_boot(m, st):
     m.expect(r"kiln: PCI 00:00\.0 8086:29c0 Intel host bridge\n")
     m.expect(r"kiln: PCI 00:02\.0 1234:11e8 QEMU unclassified device, MSI\n")
     m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI-X\n")
+    m.expect(r"kiln: PCI 00:04\.0 1b36:0010 Red Hat NVMe controller, MSI-X\n")
     m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
-    m.expect(r"kiln: PCI: 7 functions\n")
+    m.expect(r"kiln: PCI: 8 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
     st.boot_bases = {}
     for task in ("console", "ping", "glaze"):
@@ -212,6 +214,7 @@ def test_boot(m, st):
     # The USB driver prints what it found when it is ready, before or after
     # glaze's prompt: wait for it, so it doesn't land in a later test's output.
     wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
+    wait_for(m, r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 3 partitions, largest free space 17\.9 MiB\n", 20)
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
     # The ramdisk starts empty, so the fs server makes a new volume.
     wait_for(m, r"fs: made a new volume on the ramdisk \(4096 KiB\)\n", 20)
@@ -253,6 +256,123 @@ def sendkeys(st, keys, gap=0.05, hold=None):
 def spell(text):
     names = {" ": "spc", "-": "minus", ".": "dot", "\n": "ret"}
     return " ".join(names.get(c, f"shift-{c.lower()}" if c.isupper() else c) for c in text)
+
+
+# The NVMe test disk: a GPT laid out like the laptop's (an EFI system
+# partition, a Linux one, a gap, a second ESP named TESSERA, free space to
+# the end), with marked blocks to read back. (Not the last block: that is
+# the backup GPT header, which the firmware repairs if it is damaged.)
+NVME_BLOCKS = 64 * 2048
+NVME_MARKS = {2048: b"kiln nvme test: first block of p1", 131000: b"kiln nvme test: in the free space at the end"}
+
+
+def nvme_image():
+    path = os.path.abspath("build/test-nvme.img")
+    with open(path, "wb") as f:
+        f.truncate(NVME_BLOCKS * 512)
+    table = "\n".join([
+        "label: gpt",
+        "label-id: 01234567-89AB-CDEF-0123-456789ABCDEF",
+        'start=2048, size=16384, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system"',
+        'start=18432, size=65536, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"',
+        'start=86016, size=8192, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=3C1E3DEA-64C4-4035-905C-8C422027DB3E, name="TESSERA"',
+    ]) + "\n"
+    subprocess.run(["sfdisk", "-q", path], input=table.encode(), check=True, capture_output=True)
+    with open(path, "r+b") as f:
+        for lba, mark in NVME_MARKS.items():
+            f.seek(lba * 512)
+            f.write(mark)
+    return path
+
+
+def file_hash(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def test_nvme(m, st):
+    """`nvme`: QEMU's controller (MSI-X, and its interrupts arrive), the
+    namespace, the partition table as sfdisk wrote it, and the free space."""
+    out = m.run("nvme")
+    f = re.search(r"^nvme: 00:04\.0 QEMU NVMe Ctrl, firmware \S+, NVMe 1\.4, MSI-X, (\d+) interrupts?$", out, re.M)
+    check(f, "no controller line", out)
+    check(int(f[1]) > 0, "no interrupts came", out)
+    check(re.search(r"^nvme: namespace 1: 131072 blocks of 512 bytes \(64\.0 MiB\); read-only, \d+ blocks? read$", out, re.M),
+          "no namespace line", out)
+    check(re.search(r"^nvme: GPT, disk 01234567-89ab-cdef-0123-456789abcdef: 3 partitions$", out, re.M), "no table line", out)
+    rows = re.findall(r"^nvme:   (p\d+|free) +(\d+)-(\d+) +([\d.]+ \w+)  (.*)$", out, re.M)
+    want = [
+        ("p1", "2048", "18431", "8.0 MiB", 'EFI system "EFI system"'),
+        ("p2", "18432", "83967", "32.0 MiB", 'Linux filesystem "root"'),
+        ("p3", "86016", "94207", "4.0 MiB", 'EFI system "TESSERA"'),
+        ("free", "83968", "86015", "1.0 MiB", "(not a partition)"),
+        ("free", "94208", "131038", "17.9 MiB", "(not a partition)"),
+    ]
+    check(rows == want, f"partitions and free space {rows}, expected {want}", out)
+
+
+def test_nvme_read(m, st):
+    """`nvme read`: the protective MBR's signature, the marked blocks, and
+    past the end refused."""
+    out = m.run("nvme read 0")
+    check(re.search(r"^01f0  (00 ){14}55 aa ", out, re.M), "block 0 has no MBR signature", out)
+    for lba, mark in NVME_MARKS.items():
+        out = m.run(f"nvme read {lba}")
+        data = bytes.fromhex("".join(re.findall(r"^[0-9a-f]{4}  ((?:[0-9a-f]{2} ){16})", out, re.M)).replace(" ", ""))
+        check(data == mark + bytes(512 - len(mark)), f"block {lba} isn't {mark!r} and zeroes", out)
+        check(len(re.findall(r"^[0-9a-f]{4}  ", out, re.M)) == 32, f"block {lba} isn't 32 rows", out)
+    out = m.run(f"nvme read {NVME_BLOCKS}")
+    check(f"nvme read {NVME_BLOCKS}: E_INVAL" in out, "a read past the end wasn't refused", out)
+    before = re.search(r"read-only, (\d+) blocks? read", m.run("nvme"))
+    m.run("nvme read 2048")
+    after = re.search(r"read-only, (\d+) blocks? read", m.run("nvme"))
+    check(before and after and int(after[1]) == int(before[1]) + 1, "reading a block didn't read it once")
+
+
+def fnv1a(data):
+    h = 0xcbf29ce484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def test_nvme_sum(m, st):
+    """Hundreds of blocks in a row (the I/O queue, 64 entries, wraps several
+    times) checksum to what the image holds: the partition entries, and a
+    stretch of p1 around its marked block."""
+    with open(st.nvme, "rb") as f:
+        image = f.read()
+    for lba, n in ((2, 32), (2000, 300)):
+        out = m.run(f"nvme sum {lba} {n}", timeout=30)
+        f = re.search(rf"^nvme sum: {n} blocks from {lba}: fnv1a ([0-9a-f]{{16}}) in (\d+) ms$", out, re.M)
+        check(f, "no checksum", out)
+        want = fnv1a(image[lba * 512:(lba + n) * 512])
+        check(int(f[1], 16) == want, f"blocks {lba}+{n} checksum {f[1]}, the image's is {want:016x}", out)
+    if not getattr(st, "nvme_timed", False):
+        st.info.append(f"nvme: 300 blocks (150 KiB, 900 messages) in {f[2]} ms")
+        st.nvme_timed = True
+
+
+def test_nvme_restart(m, st):
+    """The driver dies: the kernel shuts the controller off and releases it;
+    the restarted driver resets it and reads the table again."""
+    start = m.pos
+    out = m.run("nvme crash", timeout=15)
+    check("nvme crash: E_DEAD" in out, "the crash call didn't fail with E_DEAD", out)
+    m.pos = start
+    m.expect(r"kiln: PCI 00:04\.0 released: its driver died", 10)
+    m.expect(r"kiln: restarted task 14 'nvme'", 10)
+    m.expect(r"kiln: PCI 00:04\.0 claimed by 'nvme'", 10)
+    m.expect(r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 3 partitions", 15)
+    test_nvme(m, st)
+    test_nvme_read(m, st)
+    test_nvme_sum(m, st)
+
+
+def test_nvme_unchanged(m, st):
+    """The image QEMU served (writable, as far as QEMU is concerned) is
+    byte for byte what the harness made: the driver wrote nothing."""
+    check(file_hash(st.nvme) == st.nvme_hash, "the NVMe image changed")
 
 
 def test_usb(m, st):
@@ -418,7 +538,9 @@ def test_pci(m, st):
     f = re.search(r"^ *\d+ 00:03\.0 1b36:000d Red Hat USB xHCI controller  bar0 (0x[0-9a-f]+) 16K  MSI-X  \[xhci\]$", out, re.M)
     check(f, "xHCI not listed with its BAR", out)
     check(int(f[1], 16) >= 1 << 32, f"xHCI BAR at {f[1]}, expected above 4 GiB (OVMF puts 64-bit BARs there)")
-    check("7 devices" in out, "not 7 devices", out)
+    check(re.search(r"^ *\d+ 00:04\.0 1b36:0010 Red Hat NVMe controller  bar0 0x[0-9a-f]+ 16K  MSI-X  \[nvme\]$", out, re.M),
+          "NVMe not listed as claimed by the nvme driver", out)
+    check("8 devices" in out, "not 8 devices", out)
     # Refused because glaze isn't a PCI task, whether or not someone else
     # has the device.
     for n in (0, 2):
@@ -575,6 +697,8 @@ def test_handles(m, st):
     want[12] = ("client", "0x00000001", "fs", "ready", restarts["fs"], ["call", "grant", "trace", "WRITE"])
     # The ramdisk, read-only.
     want[13] = ("client", "'glaze'", "block", "ready", restarts["ramdisk"], ["call", "trace"])
+    # The NVMe disk, through a protocol that has no way to write.
+    want[14] = ("client", "'glaze'", "disk", "ready", restarts["nvme"], ["call", "trace"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1688,6 +1812,11 @@ TESTS = [
     test_pci,
     test_edu,
     test_edu_restart,
+    test_nvme,
+    test_nvme_read,
+    test_nvme_sum,
+    test_nvme_restart,
+    test_nvme_unchanged,
     test_usb,
     test_usb_keyboard,
     test_usb_poke,
@@ -1716,7 +1845,7 @@ XHCI = "qemu-xhci,id=xhci,msi=off,msix=on"
 
 
 def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,
-                 serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False, acpi_table=None):
+                 serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False, acpi_table=None, nvme=None):
     """`monitor`: a Unix socket path for the HMP monitor (screendump), or None.
     `serial=False` gives the machine no COM1 at all, like most laptops.
     `debug_exit=False` leaves out the exit device, so a kernel panic halts
@@ -1738,6 +1867,8 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         # A USB keyboard takes QEMU's key events (sendkey) from the PS/2 one.
         # `usb_keyboard` may also be the device's own option string.
         *(["-device", usb_keyboard if isinstance(usb_keyboard, str) else "usb-kbd,bus=xhci.0"] if usb_keyboard else []),
+        # An NVMe disk (an image file) for the NVMe driver.
+        *(["-drive", f"if=none,id=nvme0,format=raw,file={nvme}", "-device", "nvme,serial=kiln-test,drive=nvme0"] if nvme else []),
         # An extra SSDT (a battery, AC adapter and lid for the ACPI server).
         *(["-acpitable", f"file={acpi_table}"] if acpi_table else []),
         "-no-reboot",  # a triple fault ends the run instead of rebooting forever
@@ -1769,8 +1900,10 @@ def main():
     if os.path.exists(monitor):
         os.remove(monitor)
     cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp, monitor,
-                       usb_keyboard=True, acpi_table=test_devices_aml())
+                       usb_keyboard=True, acpi_table=test_devices_aml(), nvme=nvme_image())
     st = State(args.boot_timeout, args.esp)
+    st.nvme = os.path.abspath("build/test-nvme.img")
+    st.nvme_hash = file_hash(st.nvme)
     st.monitor = monitor
     m = Machine(cmd, args.log)
     passed = 0
