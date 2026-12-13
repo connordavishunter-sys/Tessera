@@ -20,7 +20,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,8 +95,9 @@ pub const EP_RAMDISK: usize = 11;
 pub const EP_FS: usize = 12;
 pub const EP_DISK: usize = 13;
 pub const EP_NAMES: usize = 14;
-/// Endpoints from here on are made at run time.
-pub const BOOT_EPS: usize = 15;
+pub const EP_DISKFS: usize = 15;
+/// Endpoints from here on are made at run time (`ep_create`).
+pub const BOOT_EPS: usize = 16;
 pub const MAX_ENDPOINTS: usize = 64;
 
 const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
@@ -115,6 +116,7 @@ const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_FS, &PROTO_FS),
     ep(TID_NVME, &PROTO_DISK),
     ep(TID_NAMES, &PROTO_NAMES),
+    ep(TID_DISKFS, &PROTO_FS),
 ];
 
 static ENDPOINTS: KCell<[Endpoint; MAX_ENDPOINTS]> = KCell::new({
@@ -338,6 +340,28 @@ const MANIFEST: &[Grant] = &[
         badge: BADGE_INIT,
     },
     Grant { tid: TID_INIT, slot: H_INIT_FS, kind: Kind::Client, ep: EP_FS, rights: R_CALL | R_GRANT, badge: fs::ROOT as u64 },
+    // The disk fs owns its endpoint, may read and write the disk's kiln
+    // partition (and only that: the right is for the PART labels, and the
+    // driver writes nowhere else), and write to the console. glaze gets
+    // its root directory, which it shows as /disk.
+    Grant { tid: TID_DISKFS, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISKFS, rights: R_RECV | R_MINT, badge: 0 },
+    Grant {
+        tid: TID_DISKFS,
+        slot: H_FS_BLOCK,
+        kind: Kind::Client,
+        ep: EP_DISK,
+        rights: R_CALL | R_DISK_WRITE,
+        badge: BADGE_DISKFS,
+    },
+    Grant { tid: TID_DISKFS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_DISKFS },
+    Grant {
+        tid: TID_GLAZE,
+        slot: H_DISKFS,
+        kind: Kind::Client,
+        ep: EP_DISKFS,
+        rights: R_CALL | R_GRANT | R_TRACE | R_FS_WRITE,
+        badge: fs::ROOT as u64,
+    },
 ];
 
 const fn filter_owner(i: usize) -> Grant {

@@ -120,6 +120,10 @@ fn run(cmdline: &str) {
             Some(path) => rm(path),
             None => println!("usage: rm <path>"),
         },
+        "cp" => match (parts.next(), parts.next()) {
+            (Some(from), Some(to)) => cp(from, to),
+            _ => println!("usage: cp <file> <new file>"),
+        },
         "cd" => cd(parts.next().unwrap_or("/")),
         "pwd" => pwd(),
         "fs" => fs_cmd(parts),
@@ -372,11 +376,13 @@ fn help() {
     println!("  stat <path>     a file's or directory's kind, size and inode number");
     println!("  mkdir <path>    make a directory");
     println!("  rm <path>       remove a file or an empty directory");
+    println!("  cp <file> <to>  copy a file (between volumes too: cp /bin/hello.kx /disk/hello.kx)");
     println!("  cd [path]       change directory: a handle to it; there is no .., so cd / goes back");
     println!("  cd +<slot>      use a directory handle I hold (say a read-only copy made with dup)");
     println!("  pwd             the current directory");
-    println!("  fs [compact|crash|churn <file> <n>]  the volume's report; compact its log;");
-    println!("                  crash the fs server (it replays the log); overwrite a file n times");
+    println!("  fs [disk] [compact|crash|churn <file> <n>]  the volume's report; compact its log;");
+    println!("                  crash the fs server (it replays the log); overwrite a file n times;");
+    println!("                  with disk, the disk's volume (/disk), which survives a reboot");
     println!("  ps              list tasks");
     println!("  run [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait for it to end;");
     println!("                  it gets my output and the name server, and my handle h for each +h");
@@ -643,13 +649,14 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
 /// POWER and the pipe's WIRE).
 const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-const PROTOCOL_RIGHTS: [(&str, u64, &str); 7] = [
+const PROTOCOL_RIGHTS: [(&str, u64, &str); 8] = [
     ("console", R_CON_POWER, "POWER"),
     ("console", R_CON_INPUT, "INPUT"),
     ("pipe", R_PIPE_WIRE, "WIRE"),
     ("acpi", R_ACPI_POWER, "POWER"),
     ("fs", R_FS_WRITE, "WRITE"),
     ("block", R_BLK_WRITE, "WRITE"),
+    ("disk", R_DISK_WRITE, "WRITE"),
     ("names", R_NAMES_REGISTER, "REGISTER"),
 ];
 
@@ -851,7 +858,7 @@ fn crash(what: &str) {
 // ---------------------------------------------------------------------------
 
 /// The handles glaze traces through, and each one's read cursor.
-const NT: usize = 10;
+const NT: usize = 11;
 const TRACED: [(u64, &str); NT] = [
     (H_CONSOLE, "console"),
     (H_PING, "ping"),
@@ -863,6 +870,7 @@ const TRACED: [(u64, &str); NT] = [
     (H_FS, "fs"),
     (H_BLOCK, "ramdisk"),
     (H_DISK, "nvme"),
+    (H_DISKFS, "diskfs"),
 ];
 static CURSORS: [core::sync::atomic::AtomicU64; NT] = [const { core::sync::atomic::AtomicU64::new(0) }; NT];
 
@@ -1516,6 +1524,7 @@ fn wasm_chunk(chunk: &mut Message) -> bool {
 // ---------------------------------------------------------------------------
 // Files: the fs server, through handles. My root directory handle is H_FS;
 // the current directory is another directory handle (or H_FS itself).
+// /disk is the disk fs's root, H_DISKFS: a second volume, a second server.
 // ---------------------------------------------------------------------------
 
 /// The current directory's handle, and whether `cd` opened it (and so
@@ -1531,11 +1540,18 @@ fn cwd() -> u64 {
     CWD.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Which handle a path starts from, and the rest of it: `/x` from the root,
-/// `x` from the current directory. Trailing slashes are dropped.
+/// Which handle a path starts from, and the rest of it: `/disk/x` from the
+/// disk volume's root, `/x` from the root, `x` from the current directory.
+/// Trailing slashes are dropped.
 fn resolve(path: &str) -> (u64, &str) {
     match path.strip_prefix('/') {
-        Some(rest) => (H_FS, rest.trim_matches('/')),
+        Some(rest) => {
+            let rest = rest.trim_matches('/');
+            match rest.strip_prefix("disk") {
+                Some(r) if r.is_empty() || r.starts_with('/') => (H_DISKFS, r.trim_start_matches('/')),
+                _ => (H_FS, rest),
+            }
+        }
         None => (cwd(), path.trim_end_matches('/')),
     }
 }
@@ -1671,6 +1687,44 @@ fn stat(path: &str) {
     }
 }
 
+/// `cp from to`: read one file, write another (made, or emptied first),
+/// a message at a time; either may be on either volume.
+fn cp(from: &str, to: &str) {
+    let (src, st) = match open(from, false, 0) {
+        Ok(x) => x,
+        Err(e) => return fs_err("cp", from, e),
+    };
+    if st.args[0] != abi::fs::KIND_FILE as u64 {
+        handle_close(src);
+        return fs_err("cp", from, E_INVAL);
+    }
+    let (dst, _) = match open(to, true, FS_CREATE | FS_TRUNC) {
+        Ok(x) => x,
+        Err(e) => {
+            handle_close(src);
+            return fs_err("cp", to, e);
+        }
+    };
+    let mut off = 0;
+    let r = loop {
+        let m = match fs_call(src, FS_READ, off, b"") {
+            Ok(m) if m.len == 0 => break Ok(()),
+            Ok(m) => m,
+            Err(e) => break Err((from, e)),
+        };
+        if let Err(e) = fs_call(dst, FS_WRITE, off, m.bytes()) {
+            break Err((to, e));
+        }
+        off += m.len;
+    };
+    handle_close(src);
+    handle_close(dst);
+    match r {
+        Ok(()) => println!("cp: {} bytes", off),
+        Err((path, e)) => fs_err("cp", path, e),
+    }
+}
+
 fn mkdir(path: &str) {
     match open(path, true, FS_CREATE | FS_DIR) {
         Ok((h, _)) => {
@@ -1772,30 +1826,37 @@ impl core::fmt::Write for Buf<'_> {
 }
 
 fn fs_cmd(mut parts: core::str::SplitWhitespace) {
-    match parts.next() {
+    let mut sub = parts.next();
+    let (root, name) = if sub == Some("disk") {
+        sub = parts.next();
+        (H_DISKFS, "fs disk")
+    } else {
+        (H_FS, "fs")
+    };
+    match sub {
         None => {
             for i in 0.. {
-                match fs_call(H_FS, FS_INFO, i, b"") {
+                match fs_call(root, FS_INFO, i, b"") {
                     Ok(m) => println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?")),
                     Err(E_NOENT) => break,
                     Err(e) => {
-                        println!("fs: {}", err_name(e));
+                        println!("{}: {}", name, err_name(e));
                         break;
                     }
                 }
             }
         }
-        Some("compact") => match fs_call(H_FS, FS_COMPACT, 0, b"") {
-            Ok(m) => println!("fs compact: {} records in {} pieces", m.args[0], m.args[1]),
-            Err(e) => println!("fs compact: {}", err_name(e)),
+        Some("compact") => match fs_call(root, FS_COMPACT, 0, b"") {
+            Ok(m) => println!("{} compact: {} records in {} pieces", name, m.args[0], m.args[1]),
+            Err(e) => println!("{} compact: {}", name, err_name(e)),
         },
         Some("crash") => {
-            let r = fs_call(H_FS, FS_CRASH, 0, b"");
-            println!("fs crash: {}", err_name(r.err().unwrap_or(0)));
+            let r = fs_call(root, FS_CRASH, 0, b"");
+            println!("{} crash: {}", name, err_name(r.err().unwrap_or(0)));
         }
         Some("churn") => {
             let (Some(path), Some(n)) = (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) else {
-                println!("usage: fs churn <file> <times>");
+                println!("usage: {} churn <file> <times>", name);
                 return;
             };
             let (h, _) = match open(path, true, FS_CREATE) {
@@ -1817,7 +1878,7 @@ fn fs_cmd(mut parts: core::str::SplitWhitespace) {
             handle_close(h);
             println!("fs churn: {} writes in {} ms", n, ms_since(t0));
         }
-        Some(other) => println!("fs: unknown subcommand '{}' (compact, crash, churn)", other),
+        Some(other) => println!("{}: unknown subcommand '{}' (compact, crash, churn)", name, other),
     }
 }
 

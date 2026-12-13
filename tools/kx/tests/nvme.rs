@@ -1,4 +1,4 @@
-//! abi::nvme (command encoding, the read-only whitelist, completions,
+//! abi::nvme (command encoding, the whitelist and its one writable range, completions,
 //! Identify parsing) and abi::gpt (against a table made by sfdisk).
 
 use abi::gpt::{self, Error, Header, Partition};
@@ -50,34 +50,89 @@ fn only_reads_are_allowed() {
         Command::delete_sq(1),
         Command::delete_cq(1),
     ] {
-        assert!(allowed(Admin, &c), "{c:?}");
-        assert!(!allowed(Io, &c) || c.opcode == IO_READ, "{c:?}");
+        assert!(allowed(Admin, &c, None), "{c:?}");
+        assert!(!allowed(Io, &c, None) || c.opcode == IO_READ, "{c:?}");
     }
-    assert!(allowed(Io, &Command::read(1, 0, 1, 0, 0)));
-    assert!(!allowed(Admin, &Command::read(1, 0, 1, 0, 0)), "0x02 on admin is Get Log Page");
+    assert!(allowed(Io, &Command::read(1, 0, 1, 0, 0), None));
+    assert!(!allowed(Admin, &Command::read(1, 0, 1, 0, 0), None), "0x02 on admin is Get Log Page");
     // Every I/O opcode but Read: write (1), flush (0), write zeroes (8),
     // dataset management (9), and the rest.
     for op in 0..=255u8 {
         let c = Command { opcode: op, ..Default::default() };
-        assert_eq!(allowed(Io, &c), op == IO_READ, "I/O opcode {op:#x}");
+        assert_eq!(allowed(Io, &c, None), op == IO_READ, "I/O opcode {op:#x}");
     }
     // Admin: format (0x80), sanitize (0x84), firmware (0x10, 0x11), namespace
     // management (0x0D, 0x15), security send (0x81), and anything unknown.
     for op in 0..=255u8 {
         let c = Command { opcode: op, cdw10: 1, ..Default::default() };
         let ok = matches!(op, 0x00 | 0x01 | 0x04 | 0x05 | 0x06);
-        assert_eq!(allowed(Admin, &c), ok, "admin opcode {op:#x}");
+        assert_eq!(allowed(Admin, &c, None), ok, "admin opcode {op:#x}");
     }
     // Set Features: only the number of queues, never saved.
     let mut f = Command::set_queues(1);
     f.cdw10 |= 1 << 31;
-    assert!(!allowed(Admin, &f), "saved");
+    assert!(!allowed(Admin, &f, None), "saved");
     f.cdw10 = 0x06; // volatile write cache
-    assert!(!allowed(Admin, &f));
+    assert!(!allowed(Admin, &f, None));
     // Not the admin queue itself, nor other Identify data.
-    assert!(!allowed(Admin, &Command::delete_sq(0)));
-    assert!(!allowed(Admin, &Command::create_cq(0, 2, 0, 0)));
-    assert!(!allowed(Admin, &Command::identify(0x10, 0, 0)));
+    assert!(!allowed(Admin, &Command::delete_sq(0), None));
+    assert!(!allowed(Admin, &Command::create_cq(0, 2, 0, 0), None));
+    assert!(!allowed(Admin, &Command::identify(0x10, 0, 0), None));
+}
+
+/// The test disk's kiln partition (blocks 94208-110591 of namespace 1).
+const KILN: Writable = Writable { nsid: 1, first: 94208, last: 110591 };
+
+#[test]
+fn writes_only_inside_the_kiln_partition() {
+    use Queue::*;
+    let w = Some(KILN);
+    // The builder: opcode, LBA split across CDW10/11, count - 1 with FUA.
+    let c = Command::write(1, 0x1_0000_0002, 3, 0x9000, 0);
+    assert_eq!((c.opcode, c.cdw10, c.cdw11, c.cdw12), (IO_WRITE, 2, 1, 2 | IO_FUA));
+    // Inside: the first block, the last, a run ending on the last.
+    for (lba, n) in [(94208, 1), (110591, 1), (110589, 3), (100000, 8)] {
+        assert!(allowed(Io, &Command::write(1, lba, n, 0, 0), w), "{lba}+{n}");
+    }
+    // Outside: just before, just after, straddling either edge, the GPT,
+    // TESSERA (p3, right before), the free space after, the backup header.
+    for (lba, n) in [(94207, 1), (110592, 1), (94207, 2), (110591, 2), (0, 1), (1, 1), (86016, 1), (120000, 1), (131071, 1)] {
+        assert!(!allowed(Io, &Command::write(1, lba, n, 0, 0), w), "{lba}+{n}");
+    }
+    // No writable range: no write at all, inside or not.
+    assert!(!allowed(Io, &Command::write(1, 94208, 1, 0, 0), None));
+    // Another namespace.
+    assert!(!allowed(Io, &Command::write(2, 94208, 1, 0, 0), w));
+    // A count that wraps the LBA past the end of the address space.
+    let mut c = Command::write(1, u64::MAX, 2, 0, 0);
+    assert!(!allowed(Io, &c, Some(Writable { nsid: 1, first: 0, last: u64::MAX })));
+    // Without FUA, or with any other option bit (limited retry, PRINFO,
+    // directives): refused.
+    c = Command::write(1, 94208, 1, 0, 0);
+    c.cdw12 &= !IO_FUA;
+    assert!(!allowed(Io, &c, w));
+    for bit in 16..32 {
+        if 1 << bit == IO_FUA {
+            continue;
+        }
+        let mut c = Command::write(1, 94208, 1, 0, 0);
+        c.cdw12 |= 1 << bit;
+        assert!(!allowed(Io, &c, w), "CDW12 bit {bit}");
+    }
+    // An empty or inverted range allows nothing.
+    assert!(!allowed(Io, &Command::write(1, 5, 1, 0, 0), Some(Writable { nsid: 1, first: 6, last: 5 })));
+    // The range opens no other opcode: every I/O opcode but Read and Write
+    // (flush, write zeroes, dataset management...) is still refused.
+    for op in 0..=255u8 {
+        let c = Command { opcode: op, nsid: 1, cdw10: 94208, cdw12: IO_FUA, ..Default::default() };
+        assert_eq!(allowed(Io, &c, w), op == IO_READ || op == IO_WRITE, "I/O opcode {op:#x}");
+    }
+    // Nor anything on the admin queue (0x01 there is Create I/O SQ, which
+    // stays allowed for its own reasons, not because of the range).
+    for op in 0..=255u8 {
+        let c = Command { opcode: op, cdw10: 1, ..Default::default() };
+        assert_eq!(allowed(Admin, &c, w), allowed(Admin, &c, None), "admin opcode {op:#x}");
+    }
 }
 
 #[test]
@@ -193,4 +248,17 @@ fn gpt_rejects_damage() {
     let mut e = DISK[at..at + h.entries_bytes()].to_vec();
     e[200] ^= 1;
     assert_eq!(h.check_entries(&e), Err(Error::EntriesCrc));
+}
+
+#[test]
+fn kiln_data_type() {
+    // The GUID as sfdisk and the test disk write it: the mixed-endian
+    // encoding must round-trip, or the driver would never find (or worse,
+    // mistake) the partition.
+    let mut g = [0u8; 36];
+    gpt::guid_text(&gpt::KILN_DATA, &mut g);
+    assert_eq!(std::str::from_utf8(&g).unwrap(), "c4105330-e0f2-495c-b98b-c2eb6660a105");
+    assert_eq!(gpt::kind_name(&gpt::KILN_DATA), "kiln data");
+    assert_ne!(gpt::KILN_DATA, gpt::EFI_SYSTEM);
+    assert_ne!(gpt::KILN_DATA, gpt::LINUX_FS);
 }

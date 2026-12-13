@@ -1,5 +1,8 @@
 //! The fs server: the kiln file system (`abi::fs`), served over `PROTO_FS`,
-//! with its log on the ramdisk (`PROTO_BLOCK`).
+//! with its log on the ramdisk (`PROTO_BLOCK`). The same program runs a
+//! second time as `diskfs`, with its log on the disk's kiln data partition
+//! (the NVMe driver's `PROTO_DISK` PART labels), where it survives a
+//! reboot.
 //!
 //! Handles are capabilities: each names one file or directory by its
 //! badge, the node's inode number. Opening a path mints a new handle for
@@ -12,28 +15,65 @@
 //!
 //! If the ramdisk restarts (its endpoint's epoch changes), its contents
 //! are gone; the volume is still here in memory, so the next request writes
-//! it all back first (a compaction).
+//! it all back first (a compaction). A disk keeps its contents when its
+//! driver restarts (it says so, `BLK_PERSISTENT`), so then nothing is
+//! written back: a write the driver died doing is replayed to the new one
+//! by the kernel.
 #![no_std]
 #![no_main]
 
 use abi::fs::{self, Disk, Info, Volume, KIND_DIR, KIND_FILE, PIECE};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use ulib::*;
 
 ulib::entry!(main);
 
-/// The ramdisk, through `H_FS_BLOCK`.
+/// Whether this is the disk fs (task `diskfs`) rather than the ramdisk's.
+static ON_DISK: AtomicBool = AtomicBool::new(false);
+
+fn on_disk() -> bool {
+    ON_DISK.load(Relaxed)
+}
+
+/// How I sign what I print.
+fn me() -> &'static str {
+    if on_disk() { "diskfs" } else { "fs" }
+}
+
+/// The most of a kiln partition the disk fs uses: the volume holds at most
+/// 1 MiB of data, so a log of 16 MiB in two regions is plenty, and a
+/// partition of any size (the laptop's free space is 127 GiB) mounts as
+/// quickly as a small one.
+const DISK_PIECES_MAX: u64 = (16 << 20) / PIECE as u64;
+
+/// The device, through `H_FS_BLOCK`: the ramdisk (block protocol), or the
+/// disk's kiln partition (the disk protocol's PART labels, which take the
+/// same messages).
 struct Blk;
+
+/// The labels for INFO, READ and WRITE.
+fn labels() -> (u64, u64, u64) {
+    if on_disk() { (DISK_PART_INFO, DISK_PART_READ, DISK_PART_WRITE) } else { (BLK_INFO, BLK_READ, BLK_WRITE) }
+}
+
+/// The device's INFO: size in pieces (as this server uses it), flags, and
+/// the partition number on a disk.
+fn dev_info() -> Result<(u64, u64, u64), u64> {
+    let mut m = Message::new(labels().0);
+    blk(&mut m)?;
+    if m.args[1] != PIECE as u64 {
+        return Err(E_INVAL);
+    }
+    let pieces = if on_disk() { m.args[0].min(DISK_PIECES_MAX) } else { m.args[0] };
+    Ok((pieces, m.args[2], m.args[3]))
+}
 
 impl Disk for Blk {
     fn pieces(&mut self) -> u64 {
-        let mut m = Message::new(BLK_INFO);
-        match blk(&mut m) {
-            Ok(()) if m.args[1] == PIECE as u64 => m.args[0],
-            _ => 0, // mount refuses a device this small
-        }
+        dev_info().map_or(0, |i| i.0) // mount refuses a device this small
     }
     fn read(&mut self, piece: u64, buf: &mut [u8; PIECE]) -> Result<(), u64> {
-        let mut m = Message::new(BLK_READ);
+        let mut m = Message::new(labels().1);
         m.args[0] = piece;
         blk(&mut m)?;
         if m.len != PIECE as u64 {
@@ -43,7 +83,7 @@ impl Disk for Blk {
         Ok(())
     }
     fn write(&mut self, piece: u64, buf: &[u8; PIECE]) -> Result<(), u64> {
-        let mut m = Message::new(BLK_WRITE);
+        let mut m = Message::new(labels().2);
         m.args[0] = piece;
         m.set_bytes(buf);
         blk(&mut m)
@@ -70,21 +110,32 @@ struct Fs {
     mount_us: u64,
     /// Times the ramdisk restarted and the volume was written back.
     rewrites: u64,
+    /// Times the device's server restarted (a disk: nothing to write back).
+    restarts: u64,
+    /// The device keeps its contents across its server's restarts.
+    persistent: bool,
+    /// The kiln partition's number, on a disk.
+    part: u64,
+    /// Why the last mount failed, so it is said once, not on every request.
+    failed: u64,
 }
 
 fn main() {
     console::set_output(H_FS_CONSOLE);
+    let mut ti = TaskInfo::default();
+    task_info(TASK_SELF, &mut ti);
+    ON_DISK.store(ti.name.starts_with(b"diskfs"), Relaxed);
     let pages = core::mem::size_of::<Volume>().div_ceil(4096) as u64;
     let va = mem_alloc(pages);
     if is_err(va) {
-        println!("fs: no memory for the volume ({})", err_name(va));
+        println!("{}: no memory for the volume ({})", me(), err_name(va));
         loop {
             sleep(TIMEOUT_NEVER);
         }
     }
     // All zeroes is an empty Volume, and mem_alloc's pages are zeroed.
     let vol = unsafe { &mut *(va as *mut Volume) };
-    let mut fs = Fs { vol, mounted: false, epoch: 0, mount_us: 0, rewrites: 0 };
+    let mut fs = Fs { vol, mounted: false, epoch: 0, mount_us: 0, rewrites: 0, restarts: 0, persistent: false, part: 0, failed: 0 };
     fs.mount();
     let mut m = Message::new(0);
     loop {
@@ -117,18 +168,42 @@ impl Fs {
     fn mount(&mut self) {
         self.epoch = blk_epoch();
         let t0 = now_ns();
-        if let Err(e) = self.vol.mount(&mut Blk) {
-            println!("fs: can't mount the ramdisk: {}", err_name(e));
+        let r = dev_info().and_then(|(_, flags, part)| {
+            self.persistent = flags & BLK_PERSISTENT != 0;
+            self.part = part;
+            self.vol.mount(&mut Blk)
+        });
+        if let Err(e) = r {
+            if e != self.failed {
+                self.failed = e;
+                match (on_disk(), e) {
+                    (true, E_NOENT) => println!("diskfs: the disk has no kiln data partition: nothing to mount"),
+                    (true, E_UNSUPPORTED) => println!("diskfs: no disk: nothing to mount"),
+                    (true, _) => println!("diskfs: can't mount the kiln partition: {}", err_name(e)),
+                    (false, _) => println!("fs: can't mount the ramdisk: {}", err_name(e)),
+                }
+            }
             return;
         }
         self.mount_us = (now_ns() - t0) / 1000;
         self.mounted = true;
+        self.failed = 0;
         let i = self.vol.info();
+        let mut place = Line::new();
+        let _ = if on_disk() {
+            core::fmt::Write::write_fmt(&mut place, format_args!("the disk's kiln partition (p{})", self.part))
+        } else {
+            core::fmt::Write::write_str(&mut place, "the ramdisk")
+        };
+        let place = core::str::from_utf8(place.bytes()).unwrap_or("?");
         if i.formatted {
-            println!("fs: made a new volume on the ramdisk ({} KiB)", i.pieces * PIECE as u64 / 1024);
+            println!("{}: made a new volume on {} ({} KiB)", me(), place, i.pieces * PIECE as u64 / 1024);
         } else {
             println!(
-                "fs: mounted: replayed {} records in {} us: {} file{}, {} director{}, {} bytes{}",
+                "{}: mounted{}{}: replayed {} records in {} us: {} file{}, {} director{}, {} bytes{}",
+                me(),
+                if on_disk() { " " } else { "" },
+                if on_disk() { place } else { "" },
                 i.replayed,
                 self.mount_us,
                 i.files,
@@ -142,6 +217,7 @@ impl Fs {
     }
 
     /// If the ramdisk restarted, it has lost the log: write the volume back.
+    /// (A disk hasn't: nothing to do.)
     fn check_disk(&mut self) {
         if !self.mounted {
             self.mount();
@@ -152,6 +228,10 @@ impl Fs {
             return;
         }
         self.epoch = epoch;
+        self.restarts += 1;
+        if self.persistent {
+            return;
+        }
         match self.vol.compact(&mut Blk) {
             Ok(()) => {
                 self.rewrites += 1;
@@ -245,7 +325,7 @@ impl Fs {
                 vol.stat(ino)?; // any live handle may ask
                 let mut w = Line::new();
                 let i = vol.info();
-                if !info_line(&mut w, &i, m.args[0], self.mount_us, self.rewrites) {
+                if !info_line(&mut w, &i, m.args[0], self.mount_us, self.rewrites, self.restarts, self.part) {
                     return Err(E_NOENT);
                 }
                 m.set_bytes(w.bytes());
@@ -309,9 +389,17 @@ fn stop_text(i: &Info) -> &'static str {
 }
 
 /// Line `n` of the volume report.
-fn info_line(w: &mut Line, i: &Info, n: u64, mount_us: u64, rewrites: u64) -> bool {
+fn info_line(w: &mut Line, i: &Info, n: u64, mount_us: u64, rewrites: u64, restarts: u64, part: u64) -> bool {
     use core::fmt::Write;
     let _ = match n {
+        0 if on_disk() => write!(
+            w,
+            "volume:   disk, kiln partition p{}: {} KiB in {}-byte pieces; epoch {}",
+            part,
+            i.pieces * PIECE as u64 / 1024,
+            PIECE,
+            i.seq
+        ),
         0 => write!(
             w,
             "volume:   ramdisk, {} KiB in {}-byte pieces; epoch {}",
@@ -342,6 +430,7 @@ fn info_line(w: &mut Line, i: &Info, n: u64, mount_us: u64, rewrites: u64) -> bo
         ),
         3 if i.formatted => write!(w, "mount:    made a new volume"),
         3 => write!(w, "mount:    replayed {} records in {} us{}", i.replayed, mount_us, stop_text(i)),
+        4 if on_disk() => write!(w, "since:    {} compactions, {} disk driver restarts (nothing lost)", i.compactions, restarts),
         4 => write!(w, "since:    {} compactions, {} ramdisk restarts written back", i.compactions, rewrites),
         _ => return false,
     };

@@ -1,13 +1,16 @@
-//! NVMe, as kiln's read-only driver uses it: register layout, command
-//! encoding, completions, and the Identify data it reads. Plain arithmetic,
-//! so the host tests check it.
+//! NVMe, as kiln's driver uses it: register layout, command encoding,
+//! completions, and the Identify data it reads. Plain arithmetic, so the
+//! host tests check it.
 //!
-//! The driver is read-only by construction: these builders are the only way
-//! it makes commands, and `allowed` (which the driver checks before every
-//! submission) lets through only Identify, Set Features (number of queues),
-//! creating and deleting I/O queues, and Read. Nothing that writes,
-//! flushes, trims, formats, sanitizes, updates firmware or changes
-//! namespaces can leave the driver, whatever else goes wrong in it.
+//! The driver writes only inside a kiln data partition, by construction:
+//! these builders are the only way it makes commands, and `allowed` (which
+//! the driver checks before every submission) lets through only Identify,
+//! Set Features (number of queues), creating and deleting I/O queues, Read,
+//! and Write with Force Unit Access to blocks wholly inside the one range
+//! the driver gives it, the kiln partition it found (with none, no Write at
+//! all). Nothing that flushes, trims, formats, sanitizes, updates firmware
+//! or changes namespaces can leave the driver, and no write can land
+//! outside that partition, whatever else goes wrong in it.
 
 // Controller registers (BAR 0).
 pub const REG_CAP: usize = 0x00;
@@ -81,7 +84,11 @@ pub const ADMIN_CREATE_CQ: u8 = 0x05;
 pub const ADMIN_IDENTIFY: u8 = 0x06;
 pub const ADMIN_SET_FEATURES: u8 = 0x09;
 // NVM opcodes.
+pub const IO_WRITE: u8 = 0x01;
 pub const IO_READ: u8 = 0x02;
+/// Force Unit Access (a Write's CDW12 bit 30): the data is on the medium
+/// when the command completes, not just in the drive's cache.
+pub const IO_FUA: u32 = 1 << 30;
 
 /// Set Features' feature: number of queues.
 pub const FEAT_QUEUES: u32 = 0x07;
@@ -168,6 +175,13 @@ impl Command {
         }
     }
 
+    /// Write `blocks` logical blocks to `lba` of namespace `nsid` from
+    /// `prp1` (and `prp2`), with Force Unit Access: when it completes, the
+    /// data is on the medium.
+    pub fn write(nsid: u32, lba: u64, blocks: u32, prp1: u64, prp2: u64) -> Command {
+        Command { opcode: IO_WRITE, cdw12: (blocks.clamp(1, 65536) - 1) | IO_FUA, ..Command::read(nsid, lba, blocks, prp1, prp2) }
+    }
+
     /// The 16 dwords the controller reads.
     pub fn dwords(&self) -> [u32; 16] {
         let mut d = [0u32; 16];
@@ -184,10 +198,21 @@ impl Command {
     }
 }
 
-/// May the driver send `c` on `queue`? Only commands that change no data.
-/// (The same opcode means different things on the two queues: 0x01 is
-/// Create I/O SQ on the admin queue and Write on an I/O queue.)
-pub fn allowed(queue: Queue, c: &Command) -> bool {
+/// The one place the driver may write: blocks `first` to `last` (a kiln
+/// data partition) of namespace `nsid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Writable {
+    pub nsid: u32,
+    pub first: u64,
+    pub last: u64,
+}
+
+/// May the driver send `c` on `queue`? Commands that change no data, and
+/// Writes (with Force Unit Access, and no other option) that lie wholly
+/// inside `writable`; with no `writable`, no Write at all. (The same opcode
+/// means different things on the two queues: 0x01 is Create I/O SQ on the
+/// admin queue and Write on an I/O queue.)
+pub fn allowed(queue: Queue, c: &Command, writable: Option<Writable>) -> bool {
     match queue {
         Queue::Admin => match c.opcode {
             ADMIN_IDENTIFY => matches!(c.cdw10 & 0xFF, CNS_NAMESPACE | CNS_CONTROLLER | CNS_ACTIVE_NS),
@@ -195,7 +220,20 @@ pub fn allowed(queue: Queue, c: &Command) -> bool {
             ADMIN_CREATE_SQ | ADMIN_CREATE_CQ | ADMIN_DELETE_SQ | ADMIN_DELETE_CQ => c.cdw10 & 0xFFFF != 0,
             _ => false,
         },
-        Queue::Io => c.opcode == IO_READ,
+        Queue::Io => match c.opcode {
+            IO_READ => true,
+            IO_WRITE => {
+                let Some(w) = writable else { return false };
+                let lba = c.cdw10 as u64 | (c.cdw11 as u64) << 32;
+                let blocks = (c.cdw12 & 0xFFFF) as u64 + 1;
+                c.nsid == w.nsid
+                    && c.cdw12 & !0xFFFF == IO_FUA // no other option bits
+                    && w.first <= w.last
+                    && lba >= w.first
+                    && lba.checked_add(blocks - 1).is_some_and(|end| end <= w.last)
+            }
+            _ => false,
+        },
     }
 }
 

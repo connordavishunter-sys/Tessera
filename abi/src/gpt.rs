@@ -183,6 +183,10 @@ pub const LINUX_SWAP: Guid = guid(0x0657FD6D, 0xA4AB, 0x43C4, [0x84, 0xE5, 0x09,
 pub const MS_BASIC_DATA: Guid = guid(0xEBD0A0A2, 0xB9E5, 0x4433, [0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]);
 pub const MS_RESERVED: Guid = guid(0xE3C9E316, 0x0B5C, 0x4DB8, [0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE]);
 pub const BIOS_BOOT: Guid = guid(0x21686148, 0x6449, 0x6E6F, [0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49]);
+/// kiln's own: a partition of this type holds a kiln volume, and it is the
+/// only place on a disk the NVMe driver will write. (A random GUID, made
+/// for kiln.)
+pub const KILN_DATA: Guid = guid(0xC4105330, 0xE0F2, 0x495C, [0xB9, 0x8B, 0xC2, 0xEB, 0x66, 0x60, 0xA1, 0x05]);
 
 pub fn kind_name(kind: &Guid) -> &'static str {
     match *kind {
@@ -193,6 +197,7 @@ pub fn kind_name(kind: &Guid) -> &'static str {
         MS_BASIC_DATA => "Microsoft basic data",
         MS_RESERVED => "Microsoft reserved",
         BIOS_BOOT => "BIOS boot",
+        KILN_DATA => "kiln data",
         _ => "other",
     }
 }

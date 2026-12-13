@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 
-from qemu_test import BOOT_MODULES, PROMPT, XHCI, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
+from qemu_test import BOOT_MODULES, KILN_FIRST, KILN_SIZE, PROMPT, XHCI, Machine, TestFailure, file_hash, hmp, nvme_image, outside_kiln_hash, qemu_command, read_screen, screendump
 
 KILN = "kiln"
 
@@ -51,20 +51,24 @@ class Boot:
     """How a scenario wants to be booted, when the defaults won't do."""
 
     def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True, accel=None, cpu=None,
-                 memory=None, xhci=XHCI, usb_keyboard=False):
+                 memory=None, xhci=XHCI, usb_keyboard=False, nvme=None, again=()):
+        """`nvme`: a disk image to attach; `again`: checks for further boots
+        of the same machine, disk and all, one after the other."""
         self.check, self.args, self.accel, self.cpu, self.memory = check, list(args), accel, cpu, memory
         self.monitor, self.serial, self.debug_exit = monitor, serial, debug_exit
         self.xhci, self.usb_keyboard = xhci, usb_keyboard
+        self.nvme, self.again = nvme, list(again)
 
 
 def wait_serial(m, pattern, timeout):
     """Wait for `pattern` on serial, panics included (Machine.expect treats a
     panic as a failure)."""
     deadline = time.monotonic() + timeout
-    while not re.search(pattern, m.text()):
+    while not (f := re.search(pattern, m.text())):
         if time.monotonic() > deadline:
             raise TestFailure(f"timed out waiting for {pattern!r}\n" + m.tail())
         time.sleep(0.1)
+    return f
 
 
 def screen(m):
@@ -178,6 +182,90 @@ def no_initrd(esp):
         m.type("run hello\r")
         m.expect(r"\nrun: hello: E_NOENT\n", 10)
     return check
+
+
+def run_cmd(m, cmd, pattern, timeout=10):
+    """Type `cmd` at the prompt and wait for `pattern` in what follows."""
+    start = len(m.text())
+    m.type(cmd + "\r")
+    deadline = time.monotonic() + timeout
+    while True:
+        f = re.search(pattern, m.text()[start:])
+        if f:
+            return f
+        if time.monotonic() > deadline:
+            raise TestFailure(f"{cmd!r}: timed out waiting for {pattern!r}\n" + m.tail())
+        time.sleep(0.05)
+
+
+def disk_persists(esp):
+    """Files on the disk survive a reboot, and a power cut in the middle of
+    writing: three boots of one disk image. The first makes the volume and
+    writes to it, then powers off; the second finds it all, runs a program
+    from it, and is killed while overwriting a file thousands of times; the
+    third mounts what the log holds, the last write whole or not at all.
+    Nothing outside the kiln partition ever changes."""
+    disk = nvme_image(os.path.join(os.path.dirname(esp), "disk.img"))
+    before = outside_kiln_hash(disk)
+    kiln = file_hash(disk, (0, KILN_FIRST))
+
+    def first(m, t):
+        expect_prompt(m, t)
+        wait_serial(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8192 KiB\)\n", t)
+        run_cmd(m, "echo kept across reboots > /disk/note", PROMPT)
+        run_cmd(m, "mkdir /disk/bin", PROMPT)
+        run_cmd(m, "cp /bin/hello.kx /disk/bin/hello.kx", r"cp: \d+ bytes\n")
+        m.type("poweroff\r")
+        if m.wait_exit(15) != 0:
+            raise TestFailure("poweroff didn't end QEMU\n" + m.tail())
+        if file_hash(disk, (0, KILN_FIRST)) == kiln:
+            raise TestFailure("nothing was written to the kiln partition")
+
+    def second(m, t):
+        expect_prompt(m, t)
+        wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: 2 files, 1 directory, \d+ bytes\n", t)
+        run_cmd(m, "cat /disk/note", r"kept across reboots\n")
+        run_cmd(m, "run /disk/bin/hello.kx exit 6", r"run: task \d+ 'hello' exited with 6\n")
+        # Overwrite a file 20000 times and pull the plug part way.
+        m.type("fs disk churn /disk/churn 20000\r")
+        time.sleep(0.3)
+        if "fs churn: 20000 writes" in m.text():
+            raise TestFailure("the churn finished before the plug was pulled: make it longer\n" + m.tail())
+        m.close()
+
+    def third(m, t):
+        expect_prompt(m, t)
+        f = wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: (\d+) files, 1 directory, \d+ bytes(.*)\n", t)
+        run_cmd(m, "cat /disk/note", r"kept across reboots\n")
+        if f[1] == "3":
+            # The file exists: it holds one whole pass, of the ones written.
+            run_cmd(m, "cat /disk/churn", r"pass +\d+ of +20000\.{100,}")
+        run_cmd(m, "run /disk/bin/hello.kx exit 7", r"exited with 7\n")
+        if outside_kiln_hash(disk) != before:
+            raise TestFailure("the disk changed outside the kiln partition")
+
+    return Boot(first, nvme=disk, again=[second, third])
+
+
+def disk_without_kiln_partition(esp):
+    """A disk without a kiln data partition, like the development laptop's,
+    is never written: the disk fs has nothing to mount, /disk refuses, and
+    the image is byte for byte what it was."""
+    disk = nvme_image(os.path.join(os.path.dirname(esp), "disk.img"), kiln=False)
+    before = file_hash(disk)
+
+    def check(m, t):
+        expect_prompt(m, t)
+        wait_serial(m, r"diskfs: the disk has no kiln data partition: nothing to mount\n", t)
+        run_cmd(m, "echo x > /disk/x", r">: /disk/x: E_DEAD\n")
+        run_cmd(m, "nvme", r"read-only \(no kiln data partition\)")
+        run_cmd(m, "call 14 PART_WRITE =0 xx", r"E_PERM")
+        m.type("poweroff\r")
+        m.wait_exit(15)
+        if file_hash(disk) != before:
+            raise TestFailure("a disk without a kiln partition was written")
+
+    return Boot(check, nvme=disk)
 
 
 def no_ps2_controller(esp):
@@ -383,7 +471,8 @@ def loader_above_4gib(esp):
     return Boot(check, memory="4G")
 
 
-SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_initrd, no_ps2_controller,
+SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_initrd,
+             disk_persists, disk_without_kiln_partition, no_ps2_controller,
              panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
 
 
@@ -418,24 +507,26 @@ def main():
         monitor = os.path.abspath(os.path.join(d, "monitor.sock")) if boot.monitor else None
         cmd = qemu_command(args.qemu, boot.accel or args.accel, boot.cpu or args.cpu, boot.memory or args.memory, args.ovmf_code, vars_copy, esp,
                            monitor, serial=boot.serial, debug_exit=boot.debug_exit, xhci=boot.xhci,
-                           usb_keyboard=boot.usb_keyboard) + boot.args
-        m = Machine(cmd, os.path.join(d, "serial.log"))
-        m.monitor = monitor
-        check = boot.check
-        if monitor:
-            deadline = time.monotonic() + 5
-            while not os.path.exists(monitor) and time.monotonic() < deadline:
-                time.sleep(0.05)
+                           usb_keyboard=boot.usb_keyboard, nvme=boot.nvme) + boot.args
         start = time.monotonic()
         try:
-            check(m, args.boot_timeout)
+            for i, check in enumerate([boot.check] + boot.again):
+                log = os.path.join(d, "serial.log" if i == 0 else f"serial-{i + 1}.log")
+                m = Machine(cmd, log)
+                m.monitor = monitor
+                if monitor:
+                    deadline = time.monotonic() + 5
+                    while not os.path.exists(monitor) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                try:
+                    check(m, args.boot_timeout)
+                finally:
+                    m.close()
         except TestFailure as e:
             print(f"FAIL  {name}\n  {e}")
         else:
             passed += 1
             print(f"ok    {name} ({time.monotonic() - start:.1f} s)")
-        finally:
-            m.close()
     print(f"\n{passed}/{len(scenarios)} boot scenarios passed in {time.monotonic() - t0:.1f} s (logs: {args.work}/*/serial.log)")
     sys.exit(0 if passed == len(scenarios) else 1)
 

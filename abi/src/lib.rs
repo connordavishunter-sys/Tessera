@@ -466,7 +466,7 @@ pub struct FbMapping {
 // ---------------------------------------------------------------------------
 
 /// Slots per task. Slot 0 is never used, so 0 means "no handle".
-pub const MAX_HANDLES: usize = 32;
+pub const MAX_HANDLES: usize = 48;
 
 pub const HANDLE_FREE: u64 = 0;
 /// May `recv` on an endpoint (and later mint client handles for it).
@@ -672,6 +672,8 @@ pub const H_FS: u64 = 12;
 /// glaze's handle to the ramdisk (`PROTO_BLOCK`), without the write right.
 pub const H_BLOCK: u64 = 13;
 /// The fs server's handles: its block device, and the console (WRITE).
+/// The disk fs (the same program, as task `diskfs`) has the same slots;
+/// its device is the NVMe driver's kiln partition (`PROTO_DISK`).
 pub const H_FS_BLOCK: u64 = 2;
 pub const H_FS_CONSOLE: u64 = 3;
 /// glaze's handle to the NVMe driver (`PROTO_DISK`).
@@ -680,6 +682,8 @@ pub const H_DISK: u64 = 14;
 pub const H_NVME_CONSOLE: u64 = 2;
 /// glaze's handle to the name server (`PROTO_NAMES`).
 pub const H_NAMES: u64 = 15;
+/// glaze's handle to the disk volume's root directory (`PROTO_FS`): `/disk`.
+pub const H_DISKFS: u64 = 16;
 /// The name server's handle to the console (WRITE).
 pub const H_NAMES_CONSOLE: u64 = 2;
 /// init's handles: the console and the name server (both to hand on to
@@ -698,6 +702,7 @@ pub const BADGE_USB: u64 = u64::from_le_bytes(*b"usb\0\0\0\0\0");
 pub const BADGE_ACPI: u64 = u64::from_le_bytes(*b"acpi\0\0\0\0");
 /// The fs server's badge on its console and block handles ("fs").
 pub const BADGE_FS: u64 = u64::from_le_bytes(*b"fs\0\0\0\0\0\0");
+pub const BADGE_DISKFS: u64 = u64::from_le_bytes(*b"diskfs\0\0");
 /// The NVMe driver's badge on its console handle ("nvme").
 pub const BADGE_NVME: u64 = u64::from_le_bytes(*b"nvme\0\0\0\0");
 /// The name server's and init's badges on their handles.
@@ -992,8 +997,11 @@ pub const PROTO_ACPI: Protocol = Protocol {
 // Block protocol, spoken by the ramdisk (and later by disk drivers): a
 // device of `fs::PIECE`-byte pieces, one piece per message.
 /// The reply's `args[0]` is the device's size in pieces, `args[1]` the
-/// piece size.
+/// piece size, `args[2]` flags (`BLK_PERSISTENT`).
 pub const BLK_INFO: u64 = 1;
+/// The device keeps its contents when its server restarts (a disk; the
+/// ramdisk doesn't).
+pub const BLK_PERSISTENT: u64 = 1;
 /// Piece `args[0]`, in `data`.
 pub const BLK_READ: u64 = 2;
 /// Write `data` (one whole piece) to piece `args[0]`. Needs `R_BLK_WRITE`.
@@ -1016,9 +1024,11 @@ pub const PROTO_BLOCK: Protocol = Protocol {
     ],
 };
 
-// Disk protocol, spoken by the NVMe driver. Read-only: there is no label
-// that writes, and the driver itself can only build commands that read
-// (`nvme::allowed`).
+// Disk protocol, spoken by the NVMe driver. The whole disk can be read;
+// only the kiln data partition (`gpt::KILN_DATA`) can be written, through
+// the PART labels, which address it in `fs::PIECE`-byte pieces like the
+// block protocol and can't reach past its end; and the driver itself can
+// only send writes inside it (`nvme::allowed`).
 /// Line `args[0]` of its report (controller, namespace, partition table,
 /// free space) in `data`; E_INVAL past the last line.
 pub const DISK_LIST: u64 = 1;
@@ -1030,15 +1040,37 @@ pub const DISK_READ: u64 = 2;
 /// The driver faults on purpose: the kernel shuts the controller off and
 /// releases it, and the restarted driver resets it and starts again.
 pub const DISK_CRASH: u64 = 3;
+/// The kiln partition as a block device: as `BLK_INFO` (`args[2]` has
+/// `BLK_PERSISTENT`), and `args[3]` its partition number. `E_NOENT` if the
+/// disk has none, `E_UNSUPPORTED` if there is no disk.
+pub const DISK_PART_INFO: u64 = 4;
+/// Piece `args[0]` of the kiln partition, in `data`.
+pub const DISK_PART_READ: u64 = 5;
+/// Write `data` (one whole piece) to piece `args[0]` of the kiln
+/// partition; on the medium when the reply comes. Needs `R_DISK_WRITE`.
+pub const DISK_PART_WRITE: u64 = 6;
+pub const R_DISK_WRITE: u64 = 1 << 8;
 
+/// Reads and writes are replayed after a restart (writing a piece twice is
+/// writing it once); CRASH is not.
 pub const PROTO_DISK: Protocol = Protocol {
     name: "disk",
     states: &["ready"],
-    labels: &[("LIST", DISK_LIST), ("READ", DISK_READ), ("CRASH", DISK_CRASH)],
+    labels: &[
+        ("LIST", DISK_LIST),
+        ("READ", DISK_READ),
+        ("CRASH", DISK_CRASH),
+        ("PART_INFO", DISK_PART_INFO),
+        ("PART_READ", DISK_PART_READ),
+        ("PART_WRITE", DISK_PART_WRITE),
+    ],
     rules: &[
         rule(0, DISK_LIST, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, DISK_READ, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, DISK_CRASH, OP_CALL, 0, 0),
+        rule(0, DISK_PART_INFO, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, DISK_PART_READ, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, DISK_PART_WRITE, OP_CALL | OP_REPLAY, R_DISK_WRITE, 0),
     ],
 };
 

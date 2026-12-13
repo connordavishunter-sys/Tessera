@@ -217,13 +217,16 @@ def test_boot(m, st):
     # The USB driver prints what it found when it is ready, before or after
     # glaze's prompt: wait for it, so it doesn't land in a later test's output.
     wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
-    wait_for(m, r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 3 partitions, largest free space 17\.9 MiB\n", 20)
+    wait_for(m, r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 4 partitions, largest free space 9\.9 MiB, kiln data on p4\n", 20)
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
     # The ramdisk starts with the initial ramdisk image, which the fs
     # server mounts; init starts the service /etc/init lists.
     wait_for(m, r"fs: mounted: replayed \d+ records in \d+ us: 3 files, 2 directories, \d+ bytes\n", 20)
-    wait_for(m, r"kiln: task 16 'init' spawned task 17 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
-    wait_for(m, r"init: started 'shout' \(filter upper\) as task 17, pipe registered\n", 20)
+    wait_for(m, r"kiln: task 16 'init' spawned task 18 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
+    wait_for(m, r"init: started 'shout' \(filter upper\) as task 18, pipe registered\n", 20)
+    # The disk fs (task 17) makes a new volume on the test disk's kiln
+    # partition: a fresh image every run.
+    wait_for(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8192 KiB\)\n", 20)
 
 
 def test_boot_log_on_screen(m, st):
@@ -266,14 +269,19 @@ def spell(text):
 
 # The NVMe test disk: a GPT laid out like the laptop's (an EFI system
 # partition, a Linux one, a gap, a second ESP named TESSERA, free space to
-# the end), with marked blocks to read back. (Not the last block: that is
-# the backup GPT header, which the firmware repairs if it is damaged.)
+# the end), with marked blocks to read back, and a kiln data partition
+# (8 MiB) in the free space after TESSERA: the one place the driver may
+# write. (Not the last block: that is the backup GPT header, which the
+# firmware repairs if it is damaged.)
 NVME_BLOCKS = 64 * 2048
 NVME_MARKS = {2048: b"kiln nvme test: first block of p1", 131000: b"kiln nvme test: in the free space at the end"}
+KILN_GUID = "C4105330-E0F2-495C-B98B-C2EB6660A105"
+KILN_FIRST, KILN_SIZE = 94208, 16384
 
 
-def nvme_image():
-    path = os.path.abspath("build/test-nvme.img")
+def nvme_image(path="build/test-nvme.img", kiln=True):
+    """A fresh test disk (with a kiln partition unless `kiln` is false)."""
+    path = os.path.abspath(path)
     with open(path, "wb") as f:
         f.truncate(NVME_BLOCKS * 512)
     table = "\n".join([
@@ -282,6 +290,7 @@ def nvme_image():
         'start=2048, size=16384, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system"',
         'start=18432, size=65536, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"',
         'start=86016, size=8192, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=3C1E3DEA-64C4-4035-905C-8C422027DB3E, name="TESSERA"',
+        *([f'start={KILN_FIRST}, size={KILN_SIZE}, type={KILN_GUID}, name="kiln"'] if kiln else []),
     ]) + "\n"
     subprocess.run(["sfdisk", "-q", path], input=table.encode(), check=True, capture_output=True)
     with open(path, "r+b") as f:
@@ -291,9 +300,19 @@ def nvme_image():
     return path
 
 
-def file_hash(path):
+def file_hash(path, skip=None):
+    """The file's SHA-256, leaving out blocks `skip` = (first, count)."""
     with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
+        data = f.read()
+    if skip:
+        data = data[: skip[0] * 512] + data[(skip[0] + skip[1]) * 512 :]
+    return hashlib.sha256(data).hexdigest()
+
+
+def outside_kiln_hash(path):
+    """The test disk's hash, all but the kiln partition: what the driver
+    may never change."""
+    return file_hash(path, (KILN_FIRST, KILN_SIZE))
 
 
 def test_nvme(m, st):
@@ -303,16 +322,17 @@ def test_nvme(m, st):
     f = re.search(r"^nvme: 00:04\.0 QEMU NVMe Ctrl, firmware \S+, NVMe 1\.4, MSI-X, (\d+) interrupts?$", out, re.M)
     check(f, "no controller line", out)
     check(int(f[1]) > 0, "no interrupts came", out)
-    check(re.search(r"^nvme: namespace 1: 131072 blocks of 512 bytes \(64\.0 MiB\); read-only, \d+ blocks? read$", out, re.M),
+    check(re.search(r"^nvme: namespace 1: 131072 blocks of 512 bytes \(64\.0 MiB\); \d+ blocks? read, \d+ written, all to p4 \(kiln data\)$", out, re.M),
           "no namespace line", out)
-    check(re.search(r"^nvme: GPT, disk 01234567-89ab-cdef-0123-456789abcdef: 3 partitions$", out, re.M), "no table line", out)
+    check(re.search(r"^nvme: GPT, disk 01234567-89ab-cdef-0123-456789abcdef: 4 partitions$", out, re.M), "no table line", out)
     rows = re.findall(r"^nvme:   (p\d+|free) +(\d+)-(\d+) +([\d.]+ \w+)  (.*)$", out, re.M)
     want = [
         ("p1", "2048", "18431", "8.0 MiB", 'EFI system "EFI system"'),
         ("p2", "18432", "83967", "32.0 MiB", 'Linux filesystem "root"'),
         ("p3", "86016", "94207", "4.0 MiB", 'EFI system "TESSERA"'),
+        ("p4", "94208", "110591", "8.0 MiB", 'kiln data "kiln"'),
         ("free", "83968", "86015", "1.0 MiB", "(not a partition)"),
-        ("free", "94208", "131038", "17.9 MiB", "(not a partition)"),
+        ("free", "110592", "131038", "9.9 MiB", "(not a partition)"),
     ]
     check(rows == want, f"partitions and free space {rows}, expected {want}", out)
 
@@ -329,9 +349,9 @@ def test_nvme_read(m, st):
         check(len(re.findall(r"^[0-9a-f]{4}  ", out, re.M)) == 32, f"block {lba} isn't 32 rows", out)
     out = m.run(f"nvme read {NVME_BLOCKS}")
     check(f"nvme read {NVME_BLOCKS}: E_INVAL" in out, "a read past the end wasn't refused", out)
-    before = re.search(r"read-only, (\d+) blocks? read", m.run("nvme"))
+    before = re.search(r"\); (\d+) blocks? read", m.run("nvme"))
     m.run("nvme read 2048")
-    after = re.search(r"read-only, (\d+) blocks? read", m.run("nvme"))
+    after = re.search(r"\); (\d+) blocks? read", m.run("nvme"))
     check(before and after and int(after[1]) == int(before[1]) + 1, "reading a block didn't read it once")
 
 
@@ -369,16 +389,80 @@ def test_nvme_restart(m, st):
     m.expect(r"kiln: PCI 00:04\.0 released: its driver died", 10)
     m.expect(r"kiln: restarted task 14 'nvme'", 10)
     m.expect(r"kiln: PCI 00:04\.0 claimed by 'nvme'", 10)
-    m.expect(r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 3 partitions", 15)
+    m.expect(r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 4 partitions", 15)
     test_nvme(m, st)
     test_nvme_read(m, st)
     test_nvme_sum(m, st)
 
 
+def test_disk_fs(m, st):
+    """/disk is a second volume, served by the disk fs (task 17) on the test
+    disk's kiln partition through the NVMe driver: files and directories
+    there, a program copied onto it and run from it, a path that only
+    starts like /disk staying on the ramdisk, and the driver counting its
+    writes. glaze's own handle to the driver can't write; the partition's
+    pieces end where it does."""
+    check(m.run("ls /disk") == "", "the new disk volume isn't empty")
+    m.run("echo on the disk > /disk/note")
+    check(m.run("cat /disk/note") == "on the disk\n", "cat /disk/note")
+    m.run("mkdir /disk/bin")
+    out = m.run("cp /bin/hello.kx /disk/bin/h.kx")
+    size = int(re.search(r"^ +(\d+)  hello\.kx$", m.run("ls /bin"), re.M)[1])
+    check(out == f"cp: {size} bytes\n", "cp", out)
+    out = m.run("run /disk/bin/h.kx exit 9")
+    check(re.search(r"run: task \d+ 'h' exited with 9\n$", out), "a program run from the disk", out)
+    check(m.run("ls /disk") == "      12  note\n     dir  bin/\n", "ls /disk")
+    # Only /disk and what is below it: /diskette is on the ramdisk.
+    m.run("echo ramdisk > /diskette")
+    check("diskette" not in m.run("ls /disk") and "diskette" in m.run("ls /"), "/diskette went to the disk")
+    m.run("rm /diskette")
+    m.run("cd /disk/bin")
+    check(m.run("pwd").startswith("/disk/bin (handle "), "pwd on the disk")
+    check(m.run("ls") == f"{size:>8}  h.kx\n", "ls in /disk/bin")
+    m.run("cd /")
+    out = m.run("fs disk")
+    check(re.search(r"^volume:   disk, kiln partition p4: 8192 KiB in 128-byte pieces; epoch 1$", out, re.M), "fs disk", out)
+    check(re.search(rf"^contents: 2 files \({size + 12} bytes\), 1 directory;", out, re.M), "fs disk contents", out)
+    out = m.run("nvme")
+    f = re.search(r"\); \d+ blocks? read, (\d+) written, all to p4 \(kiln data\)$", out, re.M)
+    check(f and int(f[1]) > 0, "the driver counted no writes", out)
+    # glaze's handle to the driver reads the partition but can't write it.
+    out = m.run("call 14 PART_INFO")
+    check("PART_INFO (4): ok" in out and "reply args[0] = 65536" in out, "PART_INFO", out)
+    check("E_PERM" in m.run("call 14 PART_WRITE =0 xx"), "glaze wrote the kiln partition")
+    check("E_INVAL" in m.run("call 14 PART_READ =65536"), "a piece past the partition's end")
+    check("PART_READ (5): ok" in m.run("call 14 PART_READ =65535"), "the partition's last piece")
+
+
+def test_disk_fs_restart(m, st):
+    """The disk fs restarts from what is on the disk; the NVMe driver's
+    restart (test_nvme_restart, before) lost nothing and needed no rewrite;
+    and a log that fills compacts onto the disk, which a restart replays."""
+    out = m.run("fs disk")
+    check(re.search(r"^since:    0 compactions, 1 disk driver restarts \(nothing lost\)$", out, re.M), "the nvme restart", out)
+    start = len(m.text())
+    check(m.run("fs disk crash").endswith("fs disk crash: E_DEAD\n"), "fs disk crash")
+    since(m, start, r"kiln: restarted task 17 'diskfs'")
+    since(m, start, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: 2 files, 1 directory, \d+ bytes\n")
+    check(m.run("cat /disk/note") == "on the disk\n", "the note after a restart")
+    # Two pieces a write, 32767 pieces a region: 17000 writes fill it.
+    out = m.run("fs disk churn /disk/churn 17000", timeout=120)
+    check(re.fullmatch(r"fs churn: 17000 writes in \d+ ms\n", out), "churn on the disk", out)
+    out = m.run("fs disk")
+    check(re.search(r"^since:    1 compactions", out, re.M) and re.search(r"epoch 2$", out, re.M), "no compaction", out)
+    start = len(m.text())
+    m.run("fs disk crash")
+    since(m, start, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: 3 files, 1 directory")
+    out = m.run("cat /disk/churn")
+    check(re.match(r"pass +17000 of +17000\.+\n$", out), "the last write after compaction and a restart", out)
+    m.run("rm /disk/churn")
+
+
 def test_nvme_unchanged(m, st):
     """The image QEMU served (writable, as far as QEMU is concerned) is
-    byte for byte what the harness made: the driver wrote nothing."""
-    check(file_hash(st.nvme) == st.nvme_hash, "the NVMe image changed")
+    byte for byte what the harness made, outside the kiln partition: the
+    driver wrote nowhere else."""
+    check(outside_kiln_hash(st.nvme) == st.nvme_hash, "the NVMe image changed outside the kiln partition")
 
 
 def test_usb(m, st):
@@ -552,7 +636,7 @@ def test_spawn(m, st):
     exit, or a fault."""
     out = m.run("run hello")
     tid = spawned(out, "hello")
-    check(tid >= 18, f"spawned into slot {tid}: 17 is init's shout, below are the boot tasks")
+    check(tid >= 19, f"spawned into slot {tid}: 18 is init's shout, below are the boot tasks")
     check(re.search(r"^hello: I am 'hello', spawned at 0x[0-9a-f]+ with \d+ pages, and no arguments$", out, re.M), "hello", out)
     check(out.endswith(f"run: task {tid} 'hello' exited with 0\n"), "exit status", out)
     out = m.run("run hello exit 7")
@@ -641,12 +725,12 @@ def test_jobs(m, st):
 
 
 def test_task_slots(m, st):
-    """Slots 17-31 are for spawned tasks: init's shout has one, so 14 more
+    """Slots 18-32 are for spawned tasks: init's shout has one, so 14 more
     fit, and the next spawn is refused. Killing them frees them all."""
     before = free_kib(m)
     for j in range(1, 15):
         out = m.run("start hello forever")
-        check(out.endswith(f"start: job {j}: task {17 + j} 'hello'\n"), f"start {j}", out)
+        check(out.endswith(f"start: job {j}: task {18 + j} 'hello'\n"), f"start {j}", out)
     out = m.run("start hello forever")
     check(out == "start: hello: E_NOSPACE\n", "a 15th spawned task", out)
     for j in range(1, 15):
@@ -689,7 +773,7 @@ def test_services(m, st):
 
 
 def test_endpoint_reuse(m, st):
-    """Endpoints made at run time take slots 15-63; a dead one's slot is
+    """Endpoints made at run time take slots 16-63; a dead one's slot is
     reused once no handle names it, so starting and killing services more
     times than there are slots keeps working."""
     before = free_kib(m)
@@ -821,8 +905,9 @@ def test_ps(m, st):
         "glaze": (3, "running"),
         "names": (15, "recv-blocked"),
         "init": (16, "sleeping"),
+        "diskfs": (17, "recv-blocked"),
         # Spawned by init, from the initial ramdisk.
-        "shout": (17, "recv-blocked"),
+        "shout": (18, "recv-blocked"),
     }
     for name, (tid, state) in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")
@@ -907,6 +992,8 @@ def test_handles(m, st):
     want[14] = ("client", "'glaze'", "disk", "ready", restarts["nvme"], ["call", "trace"])
     # The name server: glaze may register, and pass what it looks up on.
     want[15] = ("client", "'glaze'", "names", "ready", restarts["names"], ["call", "grant", "trace", "REGISTER"])
+    # The disk volume's root directory (/disk).
+    want[16] = ("client", "0x00000001", "fs", "ready", restarts["diskfs"], ["call", "grant", "trace", "WRITE"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1037,22 +1124,22 @@ def test_handle_passing(m, st):
     check(raw(m, "call 2 PRINT +31 empty")[0] == "E_BADHANDLE", "an empty slot was passed")
 
     # Fill ping's table, two passed handles at a time. Each call also needs a
-    # slot for its reply handle, so with 30 free slots 14 calls fit and the
-    # 15th fails as a whole.
+    # slot for its reply handle, so with 46 free slots (48, less slot 0 and
+    # ping's own endpoint) 22 calls fit and the 23rd fails as a whole.
     kept = 0
-    for i in range(20):
+    for i in range(30):
         out = m.run("call 2 KEEP +2 +2")
         if ": E_NOSPACE" in out:
             break
         f = re.search(r"reply args\[0\] = (\d+)", out)
         check(f and int(f[1]) == kept + 2, f"KEEP #{i + 1}", out)
         kept += 2
-    check(kept == 28, f"ping's table took {kept} passed handles before E_NOSPACE, expected 28")
+    check(kept == 44, f"ping's table took {kept} passed handles before E_NOSPACE, expected 44")
     # Nothing was half-passed: one handle (two slots with the reply) still fits.
     out = m.run("call 2 KEEP +2")
-    check("reply args[0] = 29" in out, "a failed message left a handle behind", out)
+    check("reply args[0] = 45" in out, "a failed message left a handle behind", out)
     out = m.run("call 2 FREE")
-    check("reply args[0] = 29" in out, "FREE", out)
+    check("reply args[0] = 45" in out, "FREE", out)
 
     # Minting: the owner of glaze's endpoint makes a badged client handle.
     visitor = new_handle(m, "mint 3 visitor call")
@@ -2041,6 +2128,8 @@ TESTS = [
     test_nvme_read,
     test_nvme_sum,
     test_nvme_restart,
+    test_disk_fs,
+    test_disk_fs_restart,
     test_nvme_unchanged,
     test_usb,
     test_usb_keyboard,
@@ -2128,7 +2217,7 @@ def main():
                        usb_keyboard=True, acpi_table=test_devices_aml(), nvme=nvme_image())
     st = State(args.boot_timeout, args.esp)
     st.nvme = os.path.abspath("build/test-nvme.img")
-    st.nvme_hash = file_hash(st.nvme)
+    st.nvme_hash = outside_kiln_hash(st.nvme)
     st.monitor = monitor
     m = Machine(cmd, args.log)
     passed = 0

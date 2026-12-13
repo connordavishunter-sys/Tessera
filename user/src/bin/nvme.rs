@@ -1,12 +1,16 @@
-//! The NVMe driver, read-only. It resets the first NVMe controller, reads
-//! what the controller and its first namespace say about themselves and the
-//! disk's GUID partition table, and serves reads (`PROTO_DISK`).
+//! The NVMe driver. It resets the first NVMe controller, reads what the
+//! controller and its first namespace say about themselves and the disk's
+//! GUID partition table, and serves reads of the whole disk (`PROTO_DISK`),
+//! and reads and writes of the kiln data partition, if the disk has one.
 //!
-//! Read-only three times over: the disk protocol has no label that writes;
-//! every command goes through `submit`, which refuses anything
-//! `abi::nvme::allowed` doesn't let through (Identify, the number of queues,
-//! creating and deleting I/O queues, Read); and this file has no code that
-//! builds any other command.
+//! It writes nowhere else, three times over: the only labels that write
+//! (`DISK_PART_WRITE`) address the kiln partition in pieces and are
+//! refused past its end; every command goes through `submit`, which refuses
+//! anything `abi::nvme::allowed` doesn't let through (Identify, the number
+//! of queues, creating and deleting I/O queues, Read, and Write inside the
+//! partition's blocks, which it is given as the only writable range); and
+//! the one place that builds a Write is `write_block`. A disk without a
+//! kiln partition is never written at all.
 //!
 //! Commands are waited for by watching the completion queue; the controller
 //! also interrupts (MSI, or MSI-X through the kernel's table), and the
@@ -14,6 +18,7 @@
 #![no_std]
 #![no_main]
 
+use abi::fs::PIECE;
 use abi::gpt::{self, Header, Partition};
 use abi::nvme::*;
 use abi::pci::*;
@@ -118,19 +123,24 @@ struct Ctrl {
     /// The block in `buf`, if any.
     cached: Option<u64>,
     reads: u64,
+    writes: u64,
     table: Result<(Header, [Option<Partition>; MAX_PARTS], usize), gpt::Error>,
+    /// The kiln data partition, the one range Writes may touch, and its
+    /// number.
+    kiln: Option<(Writable, u32)>,
 }
 
 /// Why a controller couldn't be used.
 struct Fail(&'static str, u64);
 
 impl Ctrl {
-    /// Send `c` on `q` and wait for its completion.
-    fn submit(regs: u64, stride: usize, q: &mut Pair, mut c: Command) -> Result<Completion, Fail> {
-        if !allowed(q.kind, &c) {
+    /// Send `c` on `q` and wait for its completion. Writes may land only
+    /// in `writable`.
+    fn submit(regs: u64, stride: usize, q: &mut Pair, mut c: Command, writable: Option<Writable>) -> Result<Completion, Fail> {
+        if !allowed(q.kind, &c, writable) {
             // Never reached by this driver's own commands; a bug here must
             // not become a write to someone's disk.
-            return Err(Fail("refused a command that isn't a read", c.opcode as u64));
+            return Err(Fail("refused a command that may only read, or write the kiln partition", c.opcode as u64));
         }
         q.cid = q.cid.wrapping_add(1);
         c.cid = q.cid;
@@ -170,7 +180,7 @@ impl Ctrl {
     }
 
     fn admin(&mut self, c: Command) -> Result<Completion, Fail> {
-        Self::submit(self.regs, self.stride, &mut self.admin, c)
+        Self::submit(self.regs, self.stride, &mut self.admin, c, None)
     }
 
     /// Read block `lba` into `buf`.
@@ -183,7 +193,7 @@ impl Ctrl {
             return E_INVAL;
         }
         let c = Command::read(self.nsid, lba, 1, self.buf.pa, 0);
-        match Self::submit(self.regs, self.stride, &mut self.io, c) {
+        match Self::submit(self.regs, self.stride, &mut self.io, c, None) {
             Ok(_) => {
                 self.reads += 1;
                 self.cached = Some(lba);
@@ -209,6 +219,72 @@ impl Ctrl {
             at += n as u64;
         }
         0
+    }
+
+    /// Write the block in `buf` to `lba`: the only Write this driver
+    /// builds, and `submit` sends it only inside the kiln partition.
+    fn write_block(&mut self, lba: u64) -> u64 {
+        let writable = self.kiln.map(|k| k.0);
+        let c = Command::write(self.nsid, lba, 1, self.buf.pa, 0);
+        match Self::submit(self.regs, self.stride, &mut self.io, c, writable) {
+            Ok(_) => {
+                self.writes += 1;
+                self.cached = Some(lba); // buf holds what is on the disk
+                0
+            }
+            Err(_) => {
+                self.cached = None; // who knows what the block holds now
+                E_IO
+            }
+        }
+    }
+
+    /// The kiln partition's size in pieces.
+    fn part_pieces(&self) -> u64 {
+        self.kiln.map_or(0, |(w, _)| (w.last - w.first + 1) * self.ns.block_size as u64 / PIECE as u64)
+    }
+
+    /// Where piece `piece` of the kiln partition is: its block, and its
+    /// offset in the block.
+    fn part_piece(&self, piece: u64) -> Result<(u64, usize), u64> {
+        let Some((w, _)) = self.kiln else { return Err(E_NOENT) };
+        if piece >= self.part_pieces() {
+            return Err(E_INVAL);
+        }
+        let bs = self.ns.block_size as u64;
+        let at = piece * PIECE as u64;
+        Ok((w.first + at / bs, (at % bs) as usize))
+    }
+
+    fn part_read(&mut self, piece: u64, out: &mut [u8; PIECE]) -> u64 {
+        let (lba, off) = match self.part_piece(piece) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+        let r = self.read_block(lba);
+        if r == 0 {
+            out.copy_from_slice(&self.buf.bytes()[off..off + PIECE]);
+        }
+        r
+    }
+
+    /// Write one piece: read its block (unless it is in `buf` already),
+    /// change the piece, write the block back. A block is written whole
+    /// or not at all, so the other pieces in it are never torn.
+    fn part_write(&mut self, piece: u64, data: &[u8]) -> u64 {
+        let (lba, off) = match self.part_piece(piece) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+        if data.len() != PIECE {
+            return E_INVAL;
+        }
+        let r = self.read_block(lba);
+        if r != 0 {
+            return r;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (self.buf.va as *mut u8).add(off), PIECE) };
+        self.write_block(lba)
     }
 
     fn read_table(&mut self) -> Result<(Header, [Option<Partition>; MAX_PARTS], usize), gpt::Error> {
@@ -321,7 +397,9 @@ fn start(index: u64, info: PciInfo) -> Result<Ctrl, Fail> {
         buf,
         cached: None,
         reads: 0,
+        writes: 0,
         table: Err(gpt::Error::NoSignature),
+        kiln: None,
     };
 
     c.admin(Command::identify(CNS_CONTROLLER, 0, buf.pa))?;
@@ -338,6 +416,14 @@ fn start(index: u64, info: PciInfo) -> Result<Ctrl, Fail> {
     c.admin(Command::create_cq(1, ENTRIES, c.io.cq.pa, 0))?;
     c.admin(Command::create_sq(1, ENTRIES, c.io.sq.pa, 1))?;
     c.table = c.read_table();
+    // The first kiln data partition, if there is one, is the only place
+    // this driver will write.
+    if let Ok((_, parts, count)) = &c.table {
+        let found = parts[..(*count).min(MAX_PARTS)].iter().flatten().find(|p| p.kind == gpt::KILN_DATA && p.first <= p.last);
+        if let Some(p) = found {
+            c.kiln = Some((Writable { nsid: c.nsid, first: p.first, last: p.last }, p.number));
+        }
+    }
     Ok(c)
 }
 
@@ -417,6 +503,9 @@ fn summary(state: &Result<Ctrl, (u16, Fail)>, out: &mut Line) {
             let mut free = 0;
             gpt::free_space(h, &list[..shown], FREE_MIN_BYTES.div_ceil(bs), |a, b| free = free.max(b - a + 1));
             let _ = write!(out, "GPT with {} partition{}, largest free space {}", count, if *count == 1 { "" } else { "s" }, Size(free * bs));
+            if let Some((_, n)) = c.kiln {
+                let _ = write!(out, ", kiln data on p{}", n);
+            }
         }
     }
 }
@@ -458,7 +547,7 @@ fn report(state: &Result<Ctrl, (u16, Fail)>, mut n: usize, out: &mut Line) -> bo
     if n == 1 {
         let _ = write!(
             out,
-            "nvme: namespace {}: {} blocks of {} bytes ({}); read-only, {} block{} read",
+            "nvme: namespace {}: {} blocks of {} bytes ({}); {} block{} read, ",
             c.nsid,
             c.ns.blocks,
             bs,
@@ -466,6 +555,10 @@ fn report(state: &Result<Ctrl, (u16, Fail)>, mut n: usize, out: &mut Line) -> bo
             c.reads,
             if c.reads == 1 { "" } else { "s" }
         );
+        let _ = match c.kiln {
+            Some((_, n)) => write!(out, "{} written, all to p{} (kiln data)", c.writes, n),
+            None => write!(out, "read-only (no kiln data partition)"),
+        };
         return true;
     }
     n -= 2;
@@ -577,6 +670,36 @@ fn main() {
                     E_INVAL
                 }
             }
+            DISK_PART_INFO => match state.as_mut() {
+                Err(_) => E_UNSUPPORTED,
+                Ok(c) => match c.kiln {
+                    None => E_NOENT,
+                    Some((_, n)) => {
+                        m.args = [c.part_pieces(), PIECE as u64, BLK_PERSISTENT, n as u64];
+                        0
+                    }
+                },
+            },
+            DISK_PART_READ => match state.as_mut() {
+                Err(_) => E_UNSUPPORTED,
+                Ok(c) => {
+                    let mut piece = [0u8; PIECE];
+                    let r = c.part_read(m.args[0], &mut piece);
+                    m.len = 0;
+                    if r == 0 {
+                        m.set_bytes(&piece);
+                    }
+                    r
+                }
+            },
+            DISK_PART_WRITE => match state.as_mut() {
+                Err(_) => E_UNSUPPORTED,
+                Ok(c) => {
+                    let r = c.part_write(m.args[0], m.bytes());
+                    m.len = 0;
+                    r
+                }
+            },
             DISK_READ => match state.as_mut() {
                 Err(_) => {
                     m.len = 0;

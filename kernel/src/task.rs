@@ -9,7 +9,7 @@ use crate::trace;
 use abi::kx;
 use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
 
-pub const MAX_TASKS: usize = 32;
+pub const MAX_TASKS: usize = 33;
 
 // Where the boot tasks go in the task table. Only the kernel knows these:
 // tasks reach each other through handles, never by task id.
@@ -27,9 +27,12 @@ pub const TID_FS: usize = 13;
 pub const TID_NVME: usize = 14;
 pub const TID_NAMES: usize = 15;
 pub const TID_INIT: usize = 16;
+/// The disk fs: the fs program again, with its volume on the disk's kiln
+/// partition.
+pub const TID_DISKFS: usize = 17;
 /// Slots from here on are for spawned tasks. (A boot task's slot is never
 /// given to one, even if it couldn't be restarted: its endpoints name it.)
-pub const FIRST_SPAWNED: usize = 17;
+pub const FIRST_SPAWNED: usize = 18;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -594,7 +597,10 @@ pub fn init(bi: &BootInfo) {
     k().tasks[TID_GLAZE].may_spawn = true;
     k().tasks[TID_INIT].may_spawn = true;
     load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
-    announce(TID_RAMDISK, TID_INIT);
+    // The disk fs: the same program as the fs server, on the NVMe driver's
+    // kiln partition.
+    load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
+    announce(TID_RAMDISK, TID_DISKFS);
 }
 
 /// One line for boot tasks `first` to `last`: the boot log must fit a
