@@ -136,7 +136,10 @@ pub const SYS_TASK_INFO: u64 = 7;
 pub const SYS_SYSINFO: u64 = 8;
 pub const SYS_MAP_FRAMEBUFFER: u64 = 9;
 pub const SYS_SLEEP: u64 = 10;
-// 11 is reserved for ep_create.
+/// `ep_create(protocol)`: a new endpoint speaking `PROTOCOLS[protocol]`;
+/// returns an owner handle to it (`R_RECV | R_MINT`). The endpoint dies
+/// with its owner (a restarted owner doesn't get it back).
+pub const SYS_EP_CREATE: u64 = 11;
 pub const SYS_HANDLE_MINT: u64 = 12;
 pub const SYS_HANDLE_DUP: u64 = 13;
 pub const SYS_HANDLE_CLOSE: u64 = 14;
@@ -193,6 +196,23 @@ pub const SYS_PCI_ADDR_CONFIG: u64 = 30;
 /// `irq_done(irq)`: a level-triggered IRQ (the ACPI SCI) has been dealt
 /// with: let it through again. The kernel masks such a line when it fires.
 pub const SYS_IRQ_DONE: u64 = 31;
+/// `spawn(&SpawnArgs)`: start a task from a KX image in the caller's
+/// memory. Returns a task handle (`HANDLE_TASK`) for `task_wait` and
+/// `task_kill`. Only tasks given the right may spawn.
+pub const SYS_SPAWN: u64 = 32;
+/// `task_wait(h, ms)`: wait (at most `ms` milliseconds; 0: don't block)
+/// for the task behind task handle `h` to end. Returns its exit status:
+/// the code it passed to `exit` (0-255), `EXIT_FAULT` or `EXIT_KILLED`.
+pub const SYS_TASK_WAIT: u64 = 33;
+/// `task_kill(h)`: end the task behind task handle `h` (`EXIT_KILLED`).
+pub const SYS_TASK_KILL: u64 = 34;
+/// `task_args(buf, len)`: copy the argument string this task was spawned
+/// with into `buf`; returns its length (0 for boot tasks).
+pub const SYS_TASK_ARGS: u64 = 35;
+/// `initrd_read(offset, buf, len)`: copy bytes of the initial ramdisk image
+/// the loader read (`\kiln\initrd.img`); returns how many (0 at the end, or
+/// without one). Anyone may read it: it holds only what the build put there.
+pub const SYS_INITRD_READ: u64 = 36;
 /// Most a task can get from `mem_alloc`.
 pub const HEAP_MAX: u64 = 64 << 20;
 pub const POWER_RESET: u64 = 0;
@@ -265,6 +285,64 @@ pub fn err_name(v: u64) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Spawning tasks
+// ---------------------------------------------------------------------------
+
+/// Handles a spawner can give a new task: `SpawnArgs::handles[i]` goes to
+/// the child's slot `i + 1`.
+pub const SPAWN_HANDLES: usize = 8;
+/// Longest argument string.
+pub const ARGS_MAX: usize = 128;
+/// Largest KX image `spawn` takes.
+pub const SPAWN_MAX_IMAGE: u64 = 1 << 20;
+/// The child may spawn tasks too (only if the spawner may).
+pub const SPAWN_MAY_SPAWN: u64 = 1;
+
+/// What `spawn` reads.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpawnArgs {
+    /// The KX image: address and length in the caller's memory.
+    pub image: u64,
+    pub image_len: u64,
+    /// The task's name (NUL-padded), as `ps` shows it.
+    pub name: [u8; 16],
+    pub args_len: u64,
+    pub args: [u8; ARGS_MAX],
+    /// Slots in the caller's table (0: none). A client handle needs
+    /// `R_GRANT` and is copied; an owner handle of an endpoint made with
+    /// `ep_create` is moved, so the child receives on it.
+    pub handles: [u32; SPAWN_HANDLES],
+    pub flags: u64,
+}
+
+impl SpawnArgs {
+    pub const fn new() -> Self {
+        SpawnArgs { image: 0, image_len: 0, name: [0; 16], args_len: 0, args: [0; ARGS_MAX], handles: [0; SPAWN_HANDLES], flags: 0 }
+    }
+}
+
+/// Exit status of a task killed by a fault.
+pub const EXIT_FAULT: u64 = 256;
+/// Exit status of a task ended by `task_kill`.
+pub const EXIT_KILLED: u64 = 257;
+
+pub fn exit_text(status: u64) -> &'static str {
+    match status {
+        EXIT_FAULT => "fault",
+        EXIT_KILLED => "killed",
+        _ => "exit",
+    }
+}
+
+/// Where a spawned program finds what its spawner gave it (a convention
+/// of glaze and init, not of the kernel): its own endpoint, a console, the
+/// name server.
+pub const H_ARG_SERVICE: u64 = 1;
+pub const H_ARG_CONSOLE: u64 = 2;
+pub const H_ARG_NAMES: u64 = 3;
+
 pub const MSG_DATA: usize = 192;
 
 /// An IPC message. The kernel copies the whole 256 bytes.
@@ -323,6 +401,7 @@ pub const TASK_RECEIVING: u64 = 4;
 pub const TASK_WAIT_REPLY: u64 = 5;
 pub const TASK_ZOMBIE: u64 = 6;
 pub const TASK_SLEEPING: u64 = 7;
+pub const TASK_WAITING: u64 = 8;
 
 pub fn task_state_name(s: u64) -> &'static str {
     match s {
@@ -334,6 +413,7 @@ pub fn task_state_name(s: u64) -> &'static str {
         TASK_WAIT_REPLY => "reply-blocked",
         TASK_ZOMBIE => "zombie",
         TASK_SLEEPING => "sleeping",
+        TASK_WAITING => "wait-blocked",
         _ => "?",
     }
 }
@@ -365,6 +445,8 @@ pub struct SysInfo {
     pub rsdp: u64,
     /// Interrupts the kernel has taken on the SCI's line.
     pub sci_irqs: u64,
+    /// Tasks spawned since boot.
+    pub spawned: u64,
 }
 
 /// Framebuffer mapping returned to the console driver.
@@ -393,6 +475,8 @@ pub const HANDLE_OWNER: u64 = 1;
 pub const HANDLE_CLIENT: u64 = 2;
 /// Answers one call; made by `recv`, used up by `reply` or `handle_close`.
 pub const HANDLE_REPLY: u64 = 3;
+/// Names a spawned task: wait for it to end, or end it.
+pub const HANDLE_TASK: u64 = 4;
 
 pub fn handle_kind_name(k: u64) -> &'static str {
     match k {
@@ -400,6 +484,7 @@ pub fn handle_kind_name(k: u64) -> &'static str {
         HANDLE_OWNER => "owner",
         HANDLE_CLIENT => "client",
         HANDLE_REPLY => "reply",
+        HANDLE_TASK => "task",
         _ => "?",
     }
 }
@@ -440,6 +525,11 @@ pub struct HandleInfo {
     /// (0 the first time it arrives). Lets a server skip repeating side
     /// effects a dead instance may already have had.
     pub replays: u64,
+    /// Owner, client: the endpoint's owner is gone for good. Task: the
+    /// task has ended.
+    pub dead: u64,
+    /// Task: its exit status, once it has ended.
+    pub exit: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +678,15 @@ pub const H_FS_CONSOLE: u64 = 3;
 pub const H_DISK: u64 = 14;
 /// The NVMe driver's handle to the console (WRITE).
 pub const H_NVME_CONSOLE: u64 = 2;
+/// glaze's handle to the name server (`PROTO_NAMES`).
+pub const H_NAMES: u64 = 15;
+/// The name server's handle to the console (WRITE).
+pub const H_NAMES_CONSOLE: u64 = 2;
+/// init's handles: the console and the name server (both to hand on to
+/// what it starts), and the root directory, read-only.
+pub const H_INIT_CONSOLE: u64 = 1;
+pub const H_INIT_NAMES: u64 = 2;
+pub const H_INIT_FS: u64 = 3;
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
@@ -601,6 +700,9 @@ pub const BADGE_ACPI: u64 = u64::from_le_bytes(*b"acpi\0\0\0\0");
 pub const BADGE_FS: u64 = u64::from_le_bytes(*b"fs\0\0\0\0\0\0");
 /// The NVMe driver's badge on its console handle ("nvme").
 pub const BADGE_NVME: u64 = u64::from_le_bytes(*b"nvme\0\0\0\0");
+/// The name server's and init's badges on their handles.
+pub const BADGE_NAMES: u64 = u64::from_le_bytes(*b"names\0\0\0");
+pub const BADGE_INIT: u64 = u64::from_le_bytes(*b"init\0\0\0\0");
 
 // ---------------------------------------------------------------------------
 // Protocols
@@ -940,6 +1042,44 @@ pub const PROTO_DISK: Protocol = Protocol {
     ],
 };
 
+// Names protocol, spoken by the name server: a directory of services. A
+// service registers a client handle to itself under a name; anyone who
+// asks gets a copy of it. A name whose endpoint has died is dropped.
+/// Register the client handle in `handles[0]` (it needs `R_GRANT`, so it
+/// can be handed on) under the name in `data` (1-15 characters: letters,
+/// digits, `-`, `_`). `E_EXIST` if the name is taken. Needs
+/// `R_NAMES_REGISTER`.
+pub const NAMES_REGISTER: u64 = 1;
+/// A copy of the handle registered under the name in `data`, in the
+/// reply's `handles[0]`; `args[0]` is the protocol's index in `PROTOCOLS`.
+/// `E_NOENT` if there is none.
+pub const NAMES_LOOKUP: u64 = 2;
+/// Entry `args[0]`: its name in `data`, its protocol's index in `args[1]`.
+/// `E_NOENT` past the last one.
+pub const NAMES_LIST: u64 = 3;
+/// Fault, to show what a restart loses (the registrations).
+pub const NAMES_CRASH: u64 = 4;
+/// Names protocol right: may register.
+pub const R_NAMES_REGISTER: u64 = 1 << 8;
+pub const NAME_LEN: usize = 15;
+
+pub const PROTO_NAMES: Protocol = Protocol {
+    name: "names",
+    states: &["ready"],
+    labels: &[("REGISTER", NAMES_REGISTER), ("LOOKUP", NAMES_LOOKUP), ("LIST", NAMES_LIST), ("CRASH", NAMES_CRASH)],
+    rules: &[
+        rule(0, NAMES_REGISTER, OP_CALL, R_NAMES_REGISTER, 0),
+        rule(0, NAMES_LOOKUP, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, NAMES_LIST, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, NAMES_CRASH, OP_CALL, 0, 0),
+    ],
+};
+
+/// A valid service name.
+pub fn valid_service_name(n: &[u8]) -> bool {
+    !n.is_empty() && n.len() <= NAME_LEN && n.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
 // File system protocol, spoken by the fs server. A handle is a file or a
 // directory: its badge is the node's inode number, which is never reused,
 // so handles keep working across fs restarts. Writing needs `R_FS_WRITE`,
@@ -1057,7 +1197,7 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 11] = [
+pub const PROTOCOLS: [&Protocol; 12] = [
     &PROTO_CONSOLE,
     &PROTO_PING,
     &PROTO_GLAZE,
@@ -1069,7 +1209,13 @@ pub const PROTOCOLS: [&Protocol; 11] = [
     &PROTO_BLOCK,
     &PROTO_FS,
     &PROTO_DISK,
+    &PROTO_NAMES,
 ];
+
+/// A protocol's index in `PROTOCOLS` (what `ep_create` takes).
+pub fn protocol_index(name: &str) -> Option<u64> {
+    PROTOCOLS.iter().position(|p| p.name == name).map(|i| i as u64)
+}
 
 pub fn protocol(name: &str) -> Option<&'static Protocol> {
     PROTOCOLS.iter().copied().find(|p| p.name == name)

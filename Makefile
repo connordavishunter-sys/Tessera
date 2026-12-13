@@ -42,7 +42,13 @@ OVMF_VARS ?= $(word 2,$(subst :, ,$(OVMF_PAIR)))
 
 USER_DIR   := user/target/x86_64-unknown-none/release
 KX_TOOLS   := tools/kx/target/release
-PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme
+PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init
+# Programs that only run when spawned: they live in the initial ramdisk.
+SPAWNED    := hello
+# The initial ramdisk: a kiln volume with these programs in /bin and the
+# files under initrd/ (such as /etc/init).
+INITRD     := build/initrd.img
+INITRD_BIN := $(SPAWNED) filter
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp
@@ -65,7 +71,9 @@ kx-tools:
 user: kx-tools
 	cd user && cargo build --release
 	mkdir -p build/kx
-	for p in $(PROGRAMS); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
+	for p in $(PROGRAMS) $(SPAWNED); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
+	$(KX_TOOLS)/mkvol -o $(INITRD) $(foreach p,$(INITRD_BIN),build/kx/$(p).kx=/bin/$(p).kx) \
+	  $(foreach f,$(shell cd initrd && find . -type f | sort),initrd/$(f:./%=%)=/$(f:./%=%))
 
 kernel:
 	cd kernel && cargo build --release
@@ -73,14 +81,15 @@ kernel:
 boot:
 	cd boot && cargo build --release
 
-# The ESP: the loader, plus the kernel and the boot programs as files it
-# reads at boot.
+# The ESP: the loader, plus the kernel, the boot programs and the initial
+# ramdisk as files it reads at boot.
 $(EFI): user kernel boot
 	mkdir -p $(dir $(EFI)) $(ESP)/kiln
 	cp $(BOOT_EFI) $(EFI)
 	cp $(KERNEL_ELF) $(ESP)/kiln/kernel.elf
 	rm -f $(ESP)/kiln/*.kx
 	for p in $(PROGRAMS); do cp build/kx/$$p.kx $(ESP)/kiln/ || exit 1; done
+	cp $(INITRD) $(ESP)/kiln/initrd.img
 
 build/OVMF_VARS.fd: | check-ovmf
 	mkdir -p build

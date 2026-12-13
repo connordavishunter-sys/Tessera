@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 
-from qemu_test import BOOT_PROGRAMS, PROMPT, XHCI, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
+from qemu_test import BOOT_MODULES, PROMPT, XHCI, Machine, TestFailure, hmp, qemu_command, read_screen, screendump
 
 KILN = "kiln"
 
@@ -156,11 +156,27 @@ def extra_files(esp):
 
     def check(m, t):
         m.expect(r"kiln-boot: module extra \(\d+ bytes\)", t)
-        m.expect(rf"kiln: kernel image at .*, {len(BOOT_PROGRAMS) + 1} boot modules", t)
+        m.expect(rf"kiln: kernel image at .*, {BOOT_MODULES + 1} boot modules", t)
         expect_prompt(m, t)
         for bad in ("module notes", "module sub"):
             if bad in m.text():
                 raise TestFailure(f"loader took {bad!r}\n" + m.tail())
+    return check
+
+
+def no_initrd(esp):
+    """Without an initial ramdisk the system still comes up: the fs server
+    makes a new volume, init has nothing to start, and there is nothing to
+    run."""
+    os.remove(os.path.join(esp, KILN, "initrd.img"))
+
+    def check(m, t):
+        m.expect(rf"kiln: kernel image at .*, {BOOT_MODULES - 1} boot modules", t)
+        expect_prompt(m, t)
+        m.expect(r"fs: made a new volume on the ramdisk \(4096 KiB\)\n", t)
+        m.expect(r"init: can't read /etc/init: E_NOENT\n", t)
+        m.type("run hello\r")
+        m.expect(r"\nrun: hello: E_NOENT\n", 10)
     return check
 
 
@@ -367,7 +383,7 @@ def loader_above_4gib(esp):
     return Boot(check, memory="4G")
 
 
-SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_ps2_controller,
+SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_initrd, no_ps2_controller,
              panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
 
 

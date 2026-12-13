@@ -61,7 +61,7 @@ pub fn call_timeout(h: u64, m: &mut Message, ms: u64) -> u64 {
     syscall3(SYS_CALL, h, m as *mut _ as u64, ms)
 }
 
-/// Block for at least `ms` milliseconds.
+/// Block for at least `ms` milliseconds (`TIMEOUT_NEVER`: for good).
 pub fn sleep(ms: u64) {
     syscall(SYS_SLEEP, ms, 0);
 }
@@ -112,8 +112,57 @@ pub fn yield_now() {
 }
 
 pub fn exit() -> ! {
-    syscall(SYS_EXIT, 0, 0);
+    exit_with(0)
+}
+
+/// End this task with exit status `code` (0-255), which `task_wait` returns.
+pub fn exit_with(code: u8) -> ! {
+    syscall(SYS_EXIT, code as u64, 0);
     unreachable!()
+}
+
+/// A new endpoint speaking `PROTOCOLS[protocol]`; returns an owner handle.
+pub fn ep_create(protocol: u64) -> u64 {
+    syscall(SYS_EP_CREATE, protocol, 0)
+}
+
+/// Start a task (see `SpawnArgs`); returns a task handle.
+pub fn spawn(a: &SpawnArgs) -> u64 {
+    syscall(SYS_SPAWN, a as *const _ as u64, 0)
+}
+
+/// Fill in `SpawnArgs` for `image`, named `name`, with argument string `args`.
+pub fn spawn_args(image: &[u8], name: &str, args: &[u8]) -> SpawnArgs {
+    let mut a = SpawnArgs::new();
+    a.image = image.as_ptr() as u64;
+    a.image_len = image.len() as u64;
+    let n = name.len().min(15);
+    a.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+    let n = args.len().min(ARGS_MAX);
+    a.args[..n].copy_from_slice(&args[..n]);
+    a.args_len = n as u64;
+    a
+}
+
+/// Wait up to `ms` milliseconds for the task behind `h` to end; returns its
+/// exit status (`E_TIMEOUT` if it is still running).
+pub fn task_wait(h: u64, ms: u64) -> u64 {
+    syscall(SYS_TASK_WAIT, h, ms)
+}
+
+pub fn task_kill(h: u64) -> u64 {
+    syscall(SYS_TASK_KILL, h, 0)
+}
+
+/// The argument string this task was spawned with (copied into `buf`).
+pub fn task_args(buf: &mut [u8]) -> &[u8] {
+    let n = syscall(SYS_TASK_ARGS, buf.as_mut_ptr() as u64, buf.len() as u64);
+    &buf[..(n as usize).min(buf.len())]
+}
+
+/// Bytes of the initial ramdisk from `offset` on; returns how many.
+pub fn initrd_read(offset: u64, buf: &mut [u8]) -> u64 {
+    syscall3(SYS_INITRD_READ, offset, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
 /// Bind IRQ `irq` to the endpoint behind owner handle `h`; it then arrives
@@ -264,4 +313,53 @@ macro_rules! entry {
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("panic: {}", info);
     exit()
+}
+
+/// Reading whole files from the fs server, for loading programs.
+pub mod files {
+    use crate::*;
+
+    /// How long one fs call may take.
+    const FS_MS: u64 = 10_000;
+
+    fn fs_call(h: u64, label: u64, arg: u64, data: &[u8]) -> Result<Message, u64> {
+        let mut m = Message::new(label);
+        m.args[0] = arg;
+        m.set_bytes(data);
+        let r = call_timeout(h, &mut m, FS_MS);
+        let r = if is_err(r) { r } else { m.label };
+        if is_err(r) { Err(r) } else { Ok(m) }
+    }
+
+    /// Read the file at `path` (relative to directory handle `dir`) into
+    /// `buf`; returns its length. `E_NOSPACE` if it doesn't fit, `E_INVAL`
+    /// for a directory.
+    pub fn read(dir: u64, path: &str, buf: &mut [u8]) -> Result<usize, u64> {
+        let m = fs_call(dir, FS_OPEN, 0, path.as_bytes())?;
+        let h = m.handles[0] as u64;
+        let r = read_open(h, &m, buf);
+        handle_close(h);
+        r
+    }
+
+    fn read_open(h: u64, st: &Message, buf: &mut [u8]) -> Result<usize, u64> {
+        if st.args[0] != abi::fs::KIND_FILE as u64 {
+            return Err(E_INVAL);
+        }
+        let size = st.args[1] as usize;
+        if size > buf.len() {
+            return Err(E_NOSPACE);
+        }
+        let mut off = 0;
+        while off < size {
+            let m = fs_call(h, FS_READ, off as u64, b"")?;
+            if m.len == 0 {
+                break;
+            }
+            let n = (m.len as usize).min(size - off);
+            buf[off..off + n].copy_from_slice(&m.data[..n]);
+            off += n;
+        }
+        Ok(off)
+    }
 }

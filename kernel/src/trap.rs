@@ -136,7 +136,7 @@ fn exception(f: &mut TrapFrame) {
         Some((cr2, why)) => kprintln!(" ({why} at {cr2:#x})"),
         None => kprintln!(" (error code {:#x})", f.error),
     }
-    task::exit_current();
+    task::exit_current(abi::EXIT_FAULT);
 }
 
 fn irq(n: u8) {

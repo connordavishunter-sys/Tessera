@@ -7,9 +7,9 @@ use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
 use crate::trace;
 use abi::kx;
-use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, TraceEvent, E_DEAD, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
+use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, TR_IRQ, TR_REPLAY};
 
-pub const MAX_TASKS: usize = 16;
+pub const MAX_TASKS: usize = 32;
 
 // Where the boot tasks go in the task table. Only the kernel knows these:
 // tasks reach each other through handles, never by task id.
@@ -25,6 +25,11 @@ pub const TID_ACPI: usize = 11;
 pub const TID_RAMDISK: usize = 12;
 pub const TID_FS: usize = 13;
 pub const TID_NVME: usize = 14;
+pub const TID_NAMES: usize = 15;
+pub const TID_INIT: usize = 16;
+/// Slots from here on are for spawned tasks. (A boot task's slot is never
+/// given to one, even if it couldn't be restarted: its endpoints name it.)
+pub const FIRST_SPAWNED: usize = 17;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -45,6 +50,8 @@ pub enum State {
     Zombie,
     /// In `sleep` until `deadline`.
     Sleeping,
+    /// In `task_wait` until task `target` (serial `wait_serial`) ends.
+    Waiting,
 }
 
 pub struct Task {
@@ -70,6 +77,18 @@ pub struct Task {
     pub phys_used: u64,
     /// Respawn automatically when it dies.
     pub restart: bool,
+    /// May spawn tasks.
+    pub may_spawn: bool,
+    /// Numbers each load of a task (boot or spawned) uniquely, so a task
+    /// handle can't come to name whatever later runs in the same slot.
+    pub serial: u64,
+    /// How it ended (`exit`'s code, `EXIT_FAULT`, `EXIT_KILLED`).
+    pub exit_code: u64,
+    /// The serial number of the task this one waits for (`Waiting`).
+    pub wait_serial: u64,
+    /// The argument string it was spawned with.
+    pub args: [u8; ARGS_MAX],
+    pub args_len: usize,
     pub image: &'static [u8],
     /// Where this load of the image went.
     pub base: u64,
@@ -125,6 +144,12 @@ impl Task {
         heap_used: 0,
         phys_used: 0,
         restart: false,
+        may_spawn: false,
+        serial: 0,
+        exit_code: 0,
+        wait_serial: 0,
+        args: [0; ARGS_MAX],
+        args_len: 0,
         image: &[],
         base: 0,
         handles: [Handle::FREE; MAX_HANDLES],
@@ -170,6 +195,12 @@ pub struct Kernel {
     /// slots (pci::MSI_IRQ_BASE).
     pub irq_ep: [Option<u16>; 32],
     pub fb: Option<Framebuffer>,
+    /// The last serial number handed out.
+    pub serial: u64,
+    /// Tasks spawned since boot.
+    pub spawned: u64,
+    /// The initial ramdisk image the loader read, if there was one.
+    pub initrd: &'static [u8],
 }
 
 static K: KCell<Kernel> = KCell::new(Kernel {
@@ -186,6 +217,9 @@ static K: KCell<Kernel> = KCell::new(Kernel {
     syscalls: 0,
     irq_ep: [None; 32],
     fb: None,
+    serial: 0,
+    spawned: 0,
+    initrd: &[],
 });
 
 pub fn k() -> &'static mut Kernel {
@@ -362,10 +396,29 @@ extern "C" fn idle_loop() -> ! {
     }
 }
 
-/// (Re)create user task `tid` from its KX image, at a new random base. On
+/// (Re)create boot task `tid` from its KX image, at a new random base. On
 /// failure nothing is left allocated and `pml4` is 0.
 fn load_user(tid: usize) -> bool {
-    let t = &mut k().tasks[tid];
+    let img = k().tasks[tid].image;
+    match load_image(tid, img) {
+        Ok(()) => true,
+        Err(why) => {
+            kprintln!("kiln: could not load '{}': {}", name(tid), why);
+            false
+        }
+    }
+}
+
+/// Load task `tid` from KX image `img` (which may be in the current task's
+/// memory: the caller lifts SMAP) and make it ready, with the handles the
+/// boot manifest gives it. On failure nothing is left allocated.
+fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
+    let kk = k();
+    kk.serial += 1;
+    let serial = kk.serial;
+    let t = &mut kk.tasks[tid];
+    t.serial = serial;
+    t.exit_code = 0;
     t.msg = Message::new(0);
     t.target = NOBODY;
     t.cpu_ns = 0;
@@ -376,17 +429,16 @@ fn load_user(tid: usize) -> bool {
     t.dma_used = 0;
     t.heap_used = 0;
     t.phys_used = 0;
-    let Some(pml4) = mm::new_address_space() else { return false };
-    let entry = match build_user_image(pml4, t.image, &mut t.user_pages) {
+    let Some(pml4) = mm::new_address_space() else { return Err("out of memory") };
+    let entry = match build_user_image(pml4, img, &mut t.user_pages) {
         Ok(l) => {
             t.base = l.base;
             l.entry
         }
         Err(why) => {
-            kprintln!("kiln: could not load '{}': {}", name(tid), why);
             mm::free_address_space(pml4);
             t.user_pages = 0;
-            return false;
+            return Err(why);
         }
     };
     t.pml4 = pml4;
@@ -402,7 +454,7 @@ fn load_user(tid: usize) -> bool {
     t.fresh = true;
     t.state = State::Ready;
     cap::install_boot_handles(tid);
-    true
+    Ok(())
 }
 
 /// Load the program and its stack into `pml4`. Everything allocated is
@@ -443,6 +495,47 @@ fn load_task(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bo
     }
 }
 
+/// Spawn a task for `parent` from the image at `img` (in `parent`'s memory,
+/// checked to be mapped), as `a` describes. The caller has checked the
+/// handles `a` passes; this installs them in the new task. Returns its slot.
+pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64> {
+    let kk = k();
+    let Some(tid) = (FIRST_SPAWNED..MAX_TASKS).find(|&i| kk.tasks[i].state == State::Free) else { return Err(E_NOSPACE) };
+    let may_spawn = kk.tasks[parent].may_spawn && a.flags & abi::SPAWN_MAY_SPAWN != 0;
+    let t = &mut kk.tasks[tid];
+    t.name = a.name;
+    t.name[15] = 0;
+    t.image = &[]; // never restarted
+    t.driver = false;
+    t.pci = false;
+    t.acpi = false;
+    t.restart = false;
+    t.may_spawn = may_spawn;
+    t.args_len = (a.args_len as usize).min(ARGS_MAX);
+    t.args = a.args;
+    t.restarts = 0;
+    // The image is user memory: read it with SMAP lifted (interrupts are
+    // off in a system call, so nothing changes it meanwhile).
+    if let Err(why) = arch::user_access(|| load_image(tid, img)) {
+        kprintln!("kiln: task {} '{}' could not spawn '{}': {}", parent, name(parent), name(tid), why);
+        k().tasks[tid].state = State::Free;
+        return Err(if why == "out of memory" { E_FULL } else { E_INVAL });
+    }
+    for (i, &h) in a.handles.iter().enumerate().filter(|(_, h)| **h != 0) {
+        let hd = k().tasks[parent].handles[h as usize];
+        k().tasks[tid].handles[i + 1] = cap::Handle { state: 0, ..hd };
+        if hd.kind == cap::Kind::Owner {
+            // Moved: the child receives on it now.
+            cap::free(parent, h as u64);
+            cap::endpoint(hd.object as usize).owner = tid;
+        }
+    }
+    k().spawned += 1;
+    let t = &k().tasks[tid];
+    kprintln!("kiln: task {} '{}' spawned task {} '{}' ({} pages) at {:#x}", parent, name(parent), tid, name(tid), t.user_pages, t.base);
+    Ok(tid)
+}
+
 /// A boot program's KX image: the module the loader read from
 /// `\kiln\<name>.kx`, seen through the direct map. The loader's pages are
 /// never reused, so the slice lives as long as the kernel (restarts reload
@@ -455,9 +548,19 @@ fn module(bi: &BootInfo, name: &str) -> &'static [u8] {
     }
 }
 
+/// The initial ramdisk image, if the loader read one.
+fn initrd(bi: &BootInfo) -> &'static [u8] {
+    let n = (bi.module_count as usize).min(MAX_MODULES);
+    match bi.modules[..n].iter().find(|m| m.name() == b"initrd") {
+        Some(m) => unsafe { core::slice::from_raw_parts(mm::p2v::<u8>(m.phys), m.size as usize) },
+        None => &[],
+    }
+}
+
 pub fn init(bi: &BootInfo) {
     init_guard_pages();
     k().fb = Some(bi.fb);
+    k().initrd = initrd(bi);
     spawn_idle();
     spawn(TID_CONSOLE, "console", module(bi, "console"), true, true);
     spawn(TID_PING, "ping", module(bi, "ping"), false, true);
@@ -469,24 +572,39 @@ pub fn init(bi: &BootInfo) {
         load_task(tid, name, filter, false, false, true);
     }
     let (first, last) = (TID_FILTERS[0].0, TID_FILTERS[TID_FILTERS.len() - 1].0);
-    kprint!("kiln: started tasks {}-{}", first, last);
-    for (tid, name) in TID_FILTERS {
-        kprint!(" '{}' at {:#x}", name, k().tasks[tid].base);
-    }
-    kprintln!(" ({} pages each)", k().tasks[first].user_pages);
-    spawn(TID_WASM, "wasm", module(bi, "wasm"), false, true);
+    announce(first, last);
+    // The rest start two lines' worth at a time (`ps` has the details).
+    load_task(TID_WASM, "wasm", module(bi, "wasm"), false, false, true);
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
-    spawn_with(TID_EDU, "edu", module(bi, "edu"), false, true, true);
+    load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
     // The USB driver: PCI only; it types into the console through IPC.
-    spawn_with(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
+    load_task(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
     k().tasks[TID_ACPI].acpi = true;
-    spawn_with(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
+    load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
+    announce(TID_WASM, TID_ACPI);
     // The file system: a ramdisk holding the bytes, and the fs server,
     // which keeps its log there. Neither is a driver.
-    spawn(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, true);
-    spawn(TID_FS, "fs", module(bi, "fs"), false, true);
+    load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
+    load_task(TID_FS, "fs", module(bi, "fs"), false, false, true);
     // The NVMe driver: PCI only, read-only.
-    spawn_with(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
+    load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
+    // The name server, and init, which starts the services the initial
+    // ramdisk lists (and may spawn tasks, as glaze may).
+    load_task(TID_NAMES, "names", module(bi, "names"), false, false, true);
+    k().tasks[TID_GLAZE].may_spawn = true;
+    k().tasks[TID_INIT].may_spawn = true;
+    load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
+    announce(TID_RAMDISK, TID_INIT);
+}
+
+/// One line for boot tasks `first` to `last`: the boot log must fit a
+/// small screen.
+fn announce(first: usize, last: usize) {
+    kprint!("kiln: started tasks {}-{}", first, last);
+    for tid in first..=last {
+        kprint!(" '{}' at {:#x}", name(tid), k().tasks[tid].base);
+    }
+    kprintln!();
 }
 
 /// Enter the first task (idle); interrupts take it from there.
@@ -602,7 +720,7 @@ fn expire_timeouts(now: u64) {
     let kk = k();
     kk.next_deadline = NEVER;
     for t in kk.tasks.iter_mut() {
-        let blocked = matches!(t.state, State::Sending | State::Receiving | State::WaitReply | State::Sleeping);
+        let blocked = matches!(t.state, State::Sending | State::Receiving | State::WaitReply | State::Sleeping | State::Waiting);
         if t.deadline == 0 || !blocked {
             continue;
         }
@@ -613,7 +731,7 @@ fn expire_timeouts(now: u64) {
         match t.state {
             // The other side never sees it: a sender is simply no longer
             // blocked on it, and a late reply gets E_NOT_WAITING.
-            State::Sending | State::Receiving | State::WaitReply => t.status = E_TIMEOUT,
+            State::Sending | State::Receiving | State::WaitReply | State::Waiting => t.status = E_TIMEOUT,
             State::Sleeping => t.status = 0,
             _ => continue,
         }
@@ -652,23 +770,50 @@ pub fn deliver_irq(irq: u8) {
 // Task death
 // ---------------------------------------------------------------------------
 
-/// Kill the current task. Never returns: the task's resources are released
-/// later (by `reap`, running on another task's stack).
-pub fn exit_current() -> ! {
-    let kk = k();
-    let tid = kk.current;
-    kk.tasks[tid].state = State::Zombie;
-    if kk.tasks[tid].restart {
-        // Callers whose message the dead instance took get E_DEAD, or are
-        // replayed; senders it never got to keep waiting and go to the new
-        // instance (as do tasks that send to it from now on; see `send`).
-        wake_blocked_on(tid, false);
-    } else {
-        wake_blocked_on(tid, true);
-        release_irqs(tid);
-    }
+/// End the current task with exit status `status`. Never returns: the
+/// task's resources are released later (by `reap`, running on another
+/// task's stack).
+pub fn exit_current(status: u64) -> ! {
+    died(k().current, status);
     schedule();
     unreachable!("zombie task was rescheduled");
+}
+
+/// End task `tid`, which is not the current one, with `EXIT_KILLED`. It is
+/// parked inside `schedule` (only the current task runs), so it holds
+/// nothing: its kernel stack is just abandoned.
+pub fn kill(tid: usize) {
+    died(tid, abi::EXIT_KILLED);
+}
+
+/// Task `tid` ended with `status`: it becomes a zombie, for `reap`. Callers
+/// whose message the dead instance took get E_DEAD, or are replayed if it
+/// will be restarted; senders it never got to keep waiting for the new
+/// instance (as do tasks that send to it from now on; see `send`). If it
+/// won't be, they get E_DEAD too, and so does anyone who sends to one of
+/// its endpoints from now on; its task handles record the status, and
+/// whoever waits for it wakes up with it.
+fn died(tid: usize, status: u64) {
+    let kk = k();
+    let t = &mut kk.tasks[tid];
+    t.state = State::Zombie;
+    t.exit_code = status;
+    let serial = t.serial;
+    if t.restart {
+        wake_blocked_on(tid, false);
+        cap::owner_gone(tid, false); // its run-time endpoints don't come back
+        return;
+    }
+    wake_blocked_on(tid, true);
+    release_irqs(tid);
+    cap::owner_gone(tid, true);
+    cap::task_ended(tid, serial, status);
+    for w in kk.tasks.iter_mut() {
+        if w.state == State::Waiting && w.target == tid as u64 && w.wait_serial == serial {
+            w.status = status;
+            w.state = State::Ready;
+        }
+    }
 }
 
 /// Clean up zombies (never the current task, whose stack we are on).
@@ -696,6 +841,7 @@ fn reap() {
             // Senders that were waiting for the restart won't get one.
             wake_blocked_on(tid, true);
             release_irqs(tid);
+            cap::owner_gone(tid, true);
         }
         kk.tasks[tid].state = State::Free;
     }

@@ -1,0 +1,3 @@
+# Services init starts at boot (see user/src/bin/init.rs):
+# name    protocol  program  arguments
+shout     pipe      filter   upper

@@ -4,6 +4,10 @@
 //! is RAM: it is gone when the ramdisk itself restarts (or the machine
 //! does), and the fs server then writes the volume back from its memory.
 //!
+//! It starts out holding the initial ramdisk image the loader read
+//! (`\kiln\initrd.img`, a volume the build made with the programs and
+//! `/etc/init`), or nothing.
+//!
 //! Only the fs server may write (`R_BLK_WRITE`, checked by the kernel);
 //! glaze may read and crash it.
 #![no_std]
@@ -25,6 +29,14 @@ fn main() {
     }
     // mem_alloc's pages are zeroed and stay ours until we die.
     let disk = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, SIZE) };
+    let mut n = 0;
+    while n < SIZE {
+        let got = initrd_read(n as u64, &mut disk[n..]);
+        if got == 0 || is_err(got) {
+            break;
+        }
+        n += got as usize;
+    }
     serve(Some(disk), 0);
 }
 

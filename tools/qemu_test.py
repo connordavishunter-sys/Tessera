@@ -162,7 +162,9 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
-BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme")
+BOOT_PROGRAMS = ("console", "ping", "glaze", "filter", "wasm", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init")
+# The boot programs and the initial ramdisk.
+BOOT_MODULES = len(BOOT_PROGRAMS) + 1
 
 
 def test_boot(m, st):
@@ -174,16 +176,17 @@ def test_boot(m, st):
     m.expect(r"kiln-boot: ACPI RSDP at 0x[0-9a-f]+\n")
     # The loader reads each boot program from \\kiln on the ESP...
     sizes = {}
-    while len(sizes) < len(BOOT_PROGRAMS):
+    while len(sizes) < BOOT_MODULES:
         f = m.expect(r"kiln-boot: module (\w+) \((\d+) bytes\)\n")
         sizes[f[1]] = int(f[2])
-    for p in BOOT_PROGRAMS:
-        want = os.path.getsize(os.path.join(st.esp, "kiln", p + ".kx"))
-        check(sizes.get(p) == want, f"loader read {p}.kx as {sizes.get(p)} bytes, the file has {want}")
+    for p in BOOT_PROGRAMS + ("initrd",):
+        file = p + (".img" if p == "initrd" else ".kx")
+        want = os.path.getsize(os.path.join(st.esp, "kiln", file))
+        check(sizes.get(p) == want, f"loader read {file} as {sizes.get(p)} bytes, the file has {want}")
     m.expect(r"kiln-boot: exiting boot services")
     # ...and the kernel sees them as modules.
     m.expect(r"kiln: microkernel booting")
-    m.expect(rf"kiln: kernel image at 0xffffffff80000000 \(phys 0x[0-9a-f]+, \d+ KiB\), {len(BOOT_PROGRAMS)} boot modules")
+    m.expect(rf"kiln: kernel image at 0xffffffff80000000 \(phys 0x[0-9a-f]+, \d+ KiB\), {BOOT_MODULES} boot modules")
     # QEMU q35's ACPI tables, as the kernel reads them.
     m.expect(r"kiln: ACPI 2\.0\+ \(BOCHS\), XSDT with \d+ tables\n")
     m.expect(r"kiln: ACPI MADT: 1 CPUs, I/O APIC 0 at 0xfec00000 \(GSI 0\+\), IRQ 0 -> GSI 2 \(edge high\)")
@@ -216,8 +219,11 @@ def test_boot(m, st):
     wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
     wait_for(m, r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 3 partitions, largest free space 17\.9 MiB\n", 20)
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
-    # The ramdisk starts empty, so the fs server makes a new volume.
-    wait_for(m, r"fs: made a new volume on the ramdisk \(4096 KiB\)\n", 20)
+    # The ramdisk starts with the initial ramdisk image, which the fs
+    # server mounts; init starts the service /etc/init lists.
+    wait_for(m, r"fs: mounted: replayed \d+ records in \d+ us: 3 files, 2 directories, \d+ bytes\n", 20)
+    wait_for(m, r"kiln: task 16 'init' spawned task 17 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
+    wait_for(m, r"init: started 'shout' \(filter upper\) as task 17, pipe registered\n", 20)
 
 
 def test_boot_log_on_screen(m, st):
@@ -528,6 +534,202 @@ def test_acpi_power_right(m, st):
     m.run(f"close {nopower}")
 
 
+# ---------------------------------------------------------------------------
+# Spawned tasks
+# ---------------------------------------------------------------------------
+
+
+def spawned(out, name):
+    """The kernel's line for a task glaze spawned: its slot."""
+    f = re.search(rf"kiln: task 3 'glaze' spawned task (\d+) '{name}' \(\d+ pages\) at 0x[0-9a-f]+\n", out)
+    check(f, f"no spawn line for '{name}'", out)
+    return int(f[1])
+
+
+def test_spawn(m, st):
+    """`run` reads a program from the initial ramdisk, the kernel loads it
+    into a free slot, and glaze gets its exit status: what it passed to
+    exit, or a fault."""
+    out = m.run("run hello")
+    tid = spawned(out, "hello")
+    check(tid >= 18, f"spawned into slot {tid}: 17 is init's shout, below are the boot tasks")
+    check(re.search(r"^hello: I am 'hello', spawned at 0x[0-9a-f]+ with \d+ pages, and no arguments$", out, re.M), "hello", out)
+    check(out.endswith(f"run: task {tid} 'hello' exited with 0\n"), "exit status", out)
+    out = m.run("run hello exit 7")
+    check("hello: exiting with 7\n" in out and re.search(r"run: task \d+ 'hello' exited with 7\n$", out), "exit 7", out)
+    out = m.run("run hello crash")
+    check(re.search(r"kiln: task \d+ 'hello' killed: page fault at rip=0x[0-9a-f]+ \(read of unmapped page at 0x10\)", out)
+          and re.search(r"run: task \d+ 'hello' was killed by a fault\n$", out), "crash", out)
+    out = m.run("run hello some  spaced words")
+    check("hello: some  spaced words\n" in out, "the arguments arrived changed", out)
+    out = m.run("run /bin/hello.kx exit 3")
+    check(re.search(r"run: task \d+ 'hello' exited with 3\n$", out), "run by path", out)
+    # Its output is glaze's: a pipeline or a file takes it.
+    out = m.run("run hello piped | upper")
+    check("HELLO: PIPED\n" in out, "run into a pipeline", out)
+    m.run("run hello into a file > docs/hello.out")
+    check(m.run("cat docs/hello.out").startswith("hello: into a file\n"), "run into a file")
+    m.run("rm docs/hello.out")
+
+
+def test_spawn_confined(m, st):
+    """A spawned task holds only what it was given: a console without POWER
+    and the name server without REGISTER, and no right to spawn. glaze can
+    give it more of its own handles, if they carry GRANT, but never a boot
+    endpoint's owner handle."""
+    out = m.run("run hello handles")
+    check("hello: my handles: 2=client console 3=client names\n" in out, "handles", out)
+    out = m.run("run hello power")
+    check("hello: reboot through my console handle: E_PERM\n" in out, "a spawned task could reboot", out)
+    out = m.run("run hello spawn")
+    check("hello: spawn: E_PERM\n" in out, "a spawned task could spawn", out)
+    out = m.run("run +2 hello handles")
+    check("hello: my handles: 2=client console 3=client names 4=client ping\n" in out, "passing glaze's ping handle", out)
+    for cmd, err in (("run +3 hello", "E_PERM"),  # glaze's own endpoint: a boot endpoint
+                     ("run +9 hello", "E_PERM"),  # edu: no GRANT
+                     ("run +31 hello", "E_BADHANDLE")):
+        out = m.run(cmd)
+        check(out == f"run: hello: {err}\n", f"{cmd!r}: expected {err}", out)
+
+
+def test_spawn_bad_images(m, st):
+    """The kernel validates what it is asked to load, and refuses without
+    changing anything."""
+    before = free_kib(m)
+    out = m.run("run /etc/init")
+    check(re.search(r"kiln: task 3 'glaze' could not spawn 'init': .+\n", out) and out.endswith("run: /etc/init: E_INVAL\n"),
+          "a text file was loaded", out)
+    m.run("echo KX not really > docs/fake.kx")
+    out = m.run("run /docs/fake.kx")
+    check(out.endswith("run: /docs/fake.kx: E_INVAL\n"), "a fake image", out)
+    m.run("rm docs/fake.kx")
+    out = m.run("run nothere")
+    check(out == "run: nothere: E_NOENT\n", "a missing program", out)
+    check(free_kib(m) == before, "a refused spawn leaked memory")
+
+
+def test_jobs(m, st):
+    """`start` keeps a task as a job: wait for it with a timeout, kill it
+    whether it is sleeping or running, and its memory comes back."""
+    before = free_kib(m)
+    sysi = m.run("stats")
+    out = m.run("start hello forever")
+    check(re.search(r"start: job 1: task (\d+) 'hello'\n$", out), "start", out)
+    out = m.run("start hello spin")
+    check(re.search(r"start: job 2: task (\d+) 'hello'\n$", out), "start", out)
+    out = m.run("jobs")
+    check(re.search(r"^ 1  task\s+\d+  hello\s+running$", out, re.M) and re.search(r"^ 2  task\s+\d+  hello\s+running$", out, re.M),
+          "jobs", out)
+    rows = [l for l in m.run("ps").splitlines() if "hello" in l]
+    check(len(rows) == 2 and "sleeping" in rows[0] and re.search(r"ready|running", rows[1]), "ps", "\n".join(rows))
+    out = m.run("wait 1 100")
+    check(out == "wait: job 1 is still running\n", "wait with a timeout", out)
+    for j in (1, 2):
+        out = m.run(f"kill {j}")
+        check(re.fullmatch(r"kill: task \d+ 'hello' was killed\n", out), f"kill {j}", out)
+    check(m.run("jobs") == "no jobs (start <program> makes one)\n", "jobs after the kills")
+    out = m.run("start hello sleep 50")
+    time.sleep(0.2)
+    out = m.run("jobs")
+    check(re.search(r"^ 1  task\s+\d+  hello\s+exited with 0$", out, re.M), "a job that ended", out)
+    out = m.run("wait 1")
+    check(re.fullmatch(r"wait: task \d+ 'hello' exited with 0\n", out), "wait for an ended job", out)
+    check(free_kib(m) == before, "spawned tasks leaked memory")
+    n0 = int(re.search(r"spawned\s+(\d+) tasks since boot", sysi)[1])
+    n1 = int(re.search(r"spawned\s+(\d+) tasks since boot", m.run("stats"))[1])
+    check(n1 == n0 + 3, f"stats counted {n1 - n0} spawns, glaze made 3")
+
+
+def test_task_slots(m, st):
+    """Slots 17-31 are for spawned tasks: init's shout has one, so 14 more
+    fit, and the next spawn is refused. Killing them frees them all."""
+    before = free_kib(m)
+    for j in range(1, 15):
+        out = m.run("start hello forever")
+        check(out.endswith(f"start: job {j}: task {17 + j} 'hello'\n"), f"start {j}", out)
+    out = m.run("start hello forever")
+    check(out == "start: hello: E_NOSPACE\n", "a 15th spawned task", out)
+    for j in range(1, 15):
+        check("was killed" in m.run(f"kill {j}"), f"kill {j}")
+    check(m.run("run hello exit 1").endswith("exited with 1\n"), "spawning after the slots were freed")
+    check(free_kib(m) == before, "spawned tasks leaked memory")
+
+
+def test_services(m, st):
+    """init started shout from /etc/init and registered it. glaze can start
+    services too: an endpoint of the task's own, registered by name, usable
+    by anyone who looks it up, and gone (calls fail with E_DEAD, the name
+    is dropped) when the task ends."""
+    out = m.run("names")
+    check(out == " shout            pipe\n", "names at boot", out)
+    check(m.run("echo hi there | shout") == "HI THERE\n", "a pipeline through shout")
+    out = m.run("run hello lookup shout quiet words")
+    check("QUIET WORDS\n" in out, "a spawned task looked shout up and used it", out)
+    out = m.run("serve loud pipe filter rev")
+    tid = spawned(out, "loud")
+    check(out.endswith(f"serve: job 1: task {tid} 'loud'\n"), "serve", out)
+    check(m.run("names") == " shout            pipe\n loud             pipe\n", "names after serve")
+    check(m.run("echo abc | loud | shout") == "CBA\n", "a pipeline through two spawned filters")
+    out = m.run("serve shout pipe filter upper")
+    check("serve: registering 'shout': E_EXIST\n" in out, "a name registered twice", out)
+    m.run("kill 2")
+    out = m.run("names get loud")
+    f = re.fullmatch(r"names: 'loud' \(pipe\) is in slot (\d+)\n", out)
+    check(f, "names get", out)
+    slot = f[1]
+    out = m.run("kill 1")
+    check(re.fullmatch(rf"kill: task {tid} 'loud' was killed\n", out), "kill loud", out)
+    out = m.run(f"call {slot} OPEN")
+    check("E_DEAD" in out, "a call to a dead service's endpoint", out)
+    out = m.run("names")
+    check(out == "names: dropped 'loud': its server is gone\n shout            pipe\n", "the dead name wasn't dropped", out)
+    m.run(f"close {slot}")
+    out = m.run("echo abc | loud")
+    check(out.startswith("pipeline: 'loud' is not a filter"), "a dead service in a pipeline", out)
+
+
+def test_endpoint_reuse(m, st):
+    """Endpoints made at run time take slots 15-63; a dead one's slot is
+    reused once no handle names it, so starting and killing services more
+    times than there are slots keeps working."""
+    before = free_kib(m)
+    # A handle to a dead endpoint pins its slot: through all the churn
+    # below it must keep naming the dead endpoint, never a new one.
+    m.run("serve old pipe filter upper")
+    held = re.fullmatch(r"names: 'old' \(pipe\) is in slot (\d+)\n", m.run("names get old"))[1]
+    m.run("kill 1")
+    for i in range(60):
+        out = m.run(f"serve s{i} pipe filter upper")
+        check(re.search(r"serve: job 1: task \d+ 's\d+'\n$", out), f"serve #{i}", out)
+        if i % 20 == 0:
+            check(m.run(f"echo n{i} | s{i}") == f"N{i}\n", f"service #{i}")
+        # While s{i} runs (perhaps in the old one's task slot, perhaps on a
+        # recycled endpoint slot), the held handle still reaches nothing.
+        out = m.run(f"call {held} OPEN 500")
+        check("E_DEAD" in out, f"with s{i} running, a handle to a dead endpoint didn't fail with E_DEAD", out)
+        check("was killed" in m.run("kill 1"), f"kill #{i}")
+    check(m.run("names") == "names: dropped 's59': its server is gone\n shout            pipe\n", "names after the churn")
+    out = m.run(f"call {held} OPEN")
+    check("E_DEAD" in out, "a handle to a dead endpoint came to name a new one", out)
+    m.run(f"close {held}")
+    check(free_kib(m) == before, "starting services leaked memory")
+
+
+def test_names_restart(m, st):
+    """The name server keeps its registrations in its handle table: a
+    restart loses them (whoever registered has to again), but the services
+    run on."""
+    start = len(m.text())
+    out = m.run("names crash")
+    check(out.endswith("names crash: E_DEAD\n"), "names crash", out)
+    since(m, start, r"kiln: restarted task 15 'names'")
+    check(m.run("names") == "names: nothing is registered\n", "registrations survived a restart")
+    check(ps(m)["shout"][1] == "recv-blocked", "shout died with the name server")
+    out = m.run("serve shout pipe filter upper")
+    check(re.search(r"serve: job 1: task \d+ 'shout'\n$", out), "registering again", out)
+    check(m.run("echo again | shout") == "AGAIN\n", "the new shout")
+
+
 def test_pci(m, st):
     """`pci` lists the devices with their memory BARs (the xHCI's 64-bit BAR
     is above 4 GiB) and who claimed them; glaze, not a PCI task, can't
@@ -617,6 +819,10 @@ def test_ps(m, st):
         "console": (1, "recv-blocked"),
         "ping": (2, "recv-blocked"),
         "glaze": (3, "running"),
+        "names": (15, "recv-blocked"),
+        "init": (16, "sleeping"),
+        # Spawned by init, from the initial ramdisk.
+        "shout": (17, "recv-blocked"),
     }
     for name, (tid, state) in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")
@@ -699,6 +905,8 @@ def test_handles(m, st):
     want[13] = ("client", "'glaze'", "block", "ready", restarts["ramdisk"], ["call", "trace"])
     # The NVMe disk, through a protocol that has no way to write.
     want[14] = ("client", "'glaze'", "disk", "ready", restarts["nvme"], ["call", "trace"])
+    # The name server: glaze may register, and pass what it looks up on.
+    want[15] = ("client", "'glaze'", "names", "ready", restarts["names"], ["call", "grant", "trace", "REGISTER"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1413,10 +1621,14 @@ def fs_crash(m):
 
 
 def test_fs(m, st):
-    """Files and directories on the new volume: make, write (redirects),
-    append, read, list, stat, remove, and the errors."""
+    """Files and directories on the volume the initial ramdisk holds: make,
+    write (redirects), append, read, list, stat, remove, and the errors."""
     i = fs_info(m)
-    check(i["files"] == i["dirs"] == i["records"] == 0 and i["mount"] == "made a new volume", f"not a new volume: {i}")
+    # /bin/hello.kx, /bin/filter.kx and /etc/init, as the build put them.
+    sizes = sum(os.path.getsize(f) for f in ("build/kx/hello.kx", "build/kx/filter.kx", "initrd/etc/init"))
+    check((i["files"], i["dirs"], i["bytes"], i["next_ino"]) == (3, 2, sizes, 7) and i["mount"].startswith("replayed"),
+          f"not the initial ramdisk's volume: {i}")
+    st.initrd_records = i["records"]
     m.run("mkdir docs")
     m.run("echo hello world > docs/a.txt")
     m.run("echo second line >> docs/a.txt")
@@ -1426,11 +1638,11 @@ def test_fs(m, st):
     out = m.run("ls docs")
     check(re.search(r"^\s+24  a\.txt\n\s+dir  sub/\n$", out), "ls lists the wrong entries", out)
     out = m.run("ls")
-    check(re.fullmatch(r"\s+dir  docs/\n", out), "ls / lists the wrong entries", out)
+    check(re.fullmatch(r"\s+dir  bin/\n\s+dir  etc/\n\s+dir  docs/\n", out), "ls / lists the wrong entries", out)
     out = m.run("stat docs/a.txt")
     check(re.fullmatch(r"docs/a\.txt: file, 24 bytes, inode (\d+)\n", out), "stat", out)
     out = m.run("stat docs")
-    check(re.fullmatch(r"docs: directory, 2 entries, inode 2\n", out), "stat of a directory", out)
+    check(re.fullmatch(r"docs: directory, 2 entries, inode 7\n", out), "stat of a directory", out)
     # Every open mints a handle in the fs server's table to pass back; it
     # must let go of its copy (it has 32 slots).
     for _ in range(40):
@@ -1453,7 +1665,7 @@ def test_fs(m, st):
     out = m.run("ls docs")
     check(re.fullmatch(r"\s+24  a\.txt\n", out), "rm left entries behind", out)
     i = fs_info(m)
-    check((i["files"], i["dirs"], i["bytes"]) == (1, 1, 24), f"volume contents {i}")
+    check((i["files"], i["dirs"], i["bytes"]) == (4, 3, 24 + sizes), f"volume contents {i}")
     check(i["records"] > 0 and i["head"] >= i["records"], f"nothing logged: {i}")
 
 
@@ -1522,7 +1734,8 @@ def test_fs_restart(m, st):
     m.run("cd docs")
     f = fs_crash(m)
     check(int(f[1]) == before["records"], f"replayed {f[1]} records, the log had {before['records']}")
-    check(f[2] == f"2 files, 1 directory, {before['bytes']} bytes", f"after the restart: {f[2]}")
+    want = f"{before['files']} files, {before['dirs']} directories, {before['bytes']} bytes"
+    check(f[2] == want, f"after the restart: {f[2]}, expected {want}")
     check(m.run("cat a.txt") == "hello world\nsecond line\n", "the old cwd handle stopped working")
     m.run("echo after restart >> a.txt")
     m.run("cd /")
@@ -1552,7 +1765,10 @@ def test_fs_compaction(m, st):
     check(m.run("cat docs/churn").startswith("pass     9000 of     9000"), "after the restart")
     out = m.run("fs compact")
     f = re.fullmatch(r"fs compact: (\d+) records in (\d+) pieces\n", out)
-    check(f and int(f[1]) < 10, "fs compact", out)
+    # The initial ramdisk's records (the programs in /bin are most of
+    # them), and a few for what the tests wrote.
+    want = st.initrd_records + 10
+    check(f and int(f[1]) < want, f"fs compact: more than {want} records", out)
     check(m.run("cat docs/a.txt").endswith("after restart\n"), "compaction lost data")
     m.run("rm docs/churn")
 
@@ -1574,7 +1790,8 @@ def test_fs_ramdisk(m, st):
     i = fs_info(m)
     check(i["rewrites"] == 1, f"rewrites {i}")
     f = fs_crash(m)
-    check(f[2].startswith("2 files, 1 directory"), f"after both restarts: {f[2]}")
+    want = f"{i['files']} files, {i['dirs']} directories, {i['bytes']} bytes"
+    check(f[2] == want, f"after both restarts: {f[2]}, expected {want}")
     check(m.run("cat docs/loud") == "SDROW TEIUQ\n", "the volume didn't survive both restarts")
 
 
@@ -1809,6 +2026,14 @@ TESTS = [
     test_fs_compaction,
     test_fs_ramdisk,
     test_fs_trace,
+    test_spawn,
+    test_spawn_confined,
+    test_spawn_bad_images,
+    test_jobs,
+    test_task_slots,
+    test_services,
+    test_endpoint_reuse,
+    test_names_restart,
     test_pci,
     test_edu,
     test_edu_restart,

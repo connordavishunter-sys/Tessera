@@ -56,3 +56,11 @@ pub fn read(ep: u16, cursor: u64) -> TraceRead {
     out.next = s;
     out
 }
+
+/// Endpoint slot `ep` is being reused: its earlier endpoint's events are no
+/// one's now.
+pub fn forget(ep: u16) {
+    for ev in RING.get().events.iter_mut().filter(|e| e.ep == ep) {
+        ev.ep = u16::MAX;
+    }
+}

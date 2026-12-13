@@ -1,5 +1,6 @@
 //! A filter server, one stage of a glaze pipeline. The kernel starts this
-//! program four times; each instance does what its task name says:
+//! program four times; each instance does what its task name says (and
+//! init can start more, which do what their argument says):
 //! - `upper` upper-cases the text;
 //! - `rev` reverses each line;
 //! - `grep` passes the lines that contain its pattern (the CONNECT data);
@@ -191,12 +192,17 @@ fn call_label(h: u64, label: u64) -> u64 {
 }
 
 fn main() {
+    // A boot filter is what its task name says; a spawned one, what its
+    // argument says (init starts one as `shout`, with `upper`).
     let mut me = TaskInfo::default();
     task_info(TASK_SELF, &mut me);
-    let kind = match &me.name[..4] {
-        b"uppe" => Kind::Upper,
-        b"rev\0" => Kind::Rev,
-        b"grep" => Kind::Grep,
+    let mut buf = [0u8; ARGS_MAX];
+    let args = task_args(&mut buf);
+    let role = if args.is_empty() { &me.name[..] } else { args };
+    let kind = match role {
+        [b'u', b'p', b'p', b'e', b'r', ..] => Kind::Upper,
+        [b'r', b'e', b'v', ..] => Kind::Rev,
+        [b'g', b'r', b'e', b'p', ..] => Kind::Grep,
         _ => Kind::Wc,
     };
     let mut f = Filter {

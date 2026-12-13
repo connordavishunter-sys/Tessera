@@ -34,7 +34,7 @@ pub fn dispatch(f: &mut TrapFrame) {
             task::schedule();
             0
         }
-        SYS_EXIT => task::exit_current(),
+        SYS_EXIT => task::exit_current(a & 0xFF),
         SYS_IRQ_REGISTER => irq_register(a, b),
         SYS_TASK_INFO => task_info(a, b),
         SYS_SYSINFO => sysinfo(a),
@@ -60,6 +60,12 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_PORT_IO => crate::firmware::port_io(a, b),
         SYS_PCI_ADDR_CONFIG => crate::firmware::pci_addr_config(a, b),
         SYS_IRQ_DONE => irq_done(a),
+        SYS_EP_CREATE => cap::ep_create(task::current(), a),
+        SYS_SPAWN => spawn(a),
+        SYS_TASK_WAIT => task_wait(a, b),
+        SYS_TASK_KILL => task_kill(a),
+        SYS_TASK_ARGS => task_args(a, b),
+        SYS_INITRD_READ => initrd_read(a, b, c),
         _ => E_INVAL,
     };
 }
@@ -118,6 +124,9 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         return E_PERM;
     }
     let ep = hd.object;
+    if !cap::endpoint(ep as usize).alive {
+        return E_DEAD; // its owner is gone for good
+    }
     let dst = cap::endpoint(ep as usize).owner;
     if dst == cur {
         return E_INVAL;
@@ -556,6 +565,7 @@ fn handle_info(h: u64, uptr: u64) -> u64 {
         Kind::Owner => HANDLE_OWNER,
         Kind::Client => HANDLE_CLIENT,
         Kind::Reply => HANDLE_REPLY,
+        Kind::Task => HANDLE_TASK,
     };
     let mut protocol = [0u8; 16];
     if matches!(hd.kind, Kind::Owner | Kind::Client) {
@@ -576,17 +586,24 @@ fn handle_info(h: u64, uptr: u64) -> u64 {
             0
         },
         replays: if hd.kind == Kind::Reply { hd.state as u64 } else { 0 },
+        dead: match hd.kind {
+            Kind::Owner | Kind::Client => !cap::endpoint(hd.object as usize).alive as u64,
+            Kind::Task => (hd.state == cap::TASK_ENDED) as u64,
+            _ => 0,
+        },
+        exit: if hd.kind == Kind::Task && hd.state == cap::TASK_ENDED { hd.via as u64 } else { 0 },
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
 
-/// Block for at least `ms` milliseconds; 0 just yields.
+/// Block for at least `ms` milliseconds; 0 just yields, and
+/// `TIMEOUT_NEVER` sleeps for good (until the task is killed).
 fn sleep(ms: u64) -> u64 {
-    if ms != 0 && ms != TIMEOUT_NEVER {
+    if ms != 0 {
         let k = task::k();
         let me = &mut k.tasks[k.current];
         me.state = State::Sleeping;
-        me.deadline = deadline(ms);
+        me.deadline = deadline(ms); // 0 for never: no timeout wakes it
     }
     task::schedule();
     0
@@ -655,6 +672,7 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
             State::WaitReply => TASK_WAIT_REPLY,
             State::Zombie => TASK_ZOMBIE,
             State::Sleeping => TASK_SLEEPING,
+            State::Waiting => TASK_WAITING,
         },
         name: t.name,
         cpu_ns: t.cpu_ns,
@@ -683,6 +701,7 @@ fn sysinfo(uptr: u64) -> u64 {
         dma_pages: if mm::dma_pool() != 0 { mm::DMA_POOL_PAGES as u64 } else { 0 },
         rsdp: crate::acpi::rsdp(),
         sci_irqs: k.sci_irqs,
+        spawned: k.spawned,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
@@ -724,4 +743,131 @@ fn map_framebuffer(uptr: u64) -> u64 {
         format: fb.format as u64,
     };
     if write_user(uptr, m) { 0 } else { E_FAULT }
+}
+
+// ---------------------------------------------------------------------------
+// Spawning and waiting for tasks
+// ---------------------------------------------------------------------------
+
+/// Start a task from a KX image in the caller's memory (see `SpawnArgs`).
+/// Everything is checked before anything is loaded, so a refused spawn
+/// changes nothing.
+fn spawn(uptr: u64) -> u64 {
+    let cur = task::current();
+    if !task::k().tasks[cur].may_spawn {
+        return E_PERM;
+    }
+    let Some(a) = read_user::<SpawnArgs>(uptr) else { return E_FAULT };
+    if a.image_len == 0 || a.image_len > SPAWN_MAX_IMAGE || a.args_len > ARGS_MAX as u64 {
+        return E_INVAL;
+    }
+    if !mm::user_range_ok(cur_pml4(), a.image, a.image_len, false) {
+        return E_FAULT;
+    }
+    for (i, &h) in a.handles.iter().enumerate().filter(|(_, h)| **h != 0) {
+        let Some(hd) = cap::get(cur, h as u64) else { return E_BADHANDLE };
+        match hd.kind {
+            Kind::Client if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
+            Kind::Client => {}
+            // Only a run-time endpoint changes hands: a boot endpoint's owner
+            // gets it back from the manifest when it restarts.
+            Kind::Owner if (hd.object as usize) < cap::BOOT_EPS => return E_PERM,
+            // Moved, so it can't go twice.
+            Kind::Owner if a.handles[..i].contains(&h) => return E_INVAL,
+            Kind::Owner => {}
+            _ => return E_BADHANDLE,
+        }
+    }
+    if !cap::reserve(cur, 1) {
+        return E_NOSPACE; // no room for the task handle
+    }
+    let img = unsafe { core::slice::from_raw_parts(a.image as *const u8, a.image_len as usize) };
+    match task::spawn_task(cur, &a, img) {
+        Ok(tid) => {
+            let serial = task::k().tasks[tid].serial;
+            cap::put(cur, Handle { kind: Kind::Task, rights: 0, object: tid as u16, badge: serial, state: 0, via: 0 })
+        }
+        Err(e) => e,
+    }
+}
+
+/// The task handle in slot `h` of the current task.
+fn task_handle(h: u64) -> Result<Handle, u64> {
+    match cap::get(task::current(), h) {
+        Some(hd) if hd.kind == Kind::Task => Ok(hd),
+        _ => Err(E_BADHANDLE),
+    }
+}
+
+/// Wait up to `ms` milliseconds for the task behind task handle `h` to end;
+/// returns its exit status.
+fn task_wait(h: u64, ms: u64) -> u64 {
+    let hd = match task_handle(h) {
+        Ok(hd) => hd,
+        Err(e) => return e,
+    };
+    if hd.state == cap::TASK_ENDED {
+        return hd.via as u64;
+    }
+    if ms == 0 {
+        return E_TIMEOUT;
+    }
+    let k = task::k();
+    let cur = k.current;
+    let me = &mut k.tasks[cur];
+    me.state = State::Waiting;
+    me.target = hd.object as u64;
+    me.wait_serial = hd.badge;
+    me.status = 0;
+    me.deadline = deadline(ms);
+    task::schedule();
+    task::k().tasks[cur].status
+}
+
+/// End the task behind task handle `h` (it may be the caller itself).
+fn task_kill(h: u64) -> u64 {
+    let hd = match task_handle(h) {
+        Ok(hd) => hd,
+        Err(e) => return e,
+    };
+    if hd.state == cap::TASK_ENDED {
+        return 0; // already over
+    }
+    let tid = hd.object as usize;
+    if tid == task::current() {
+        task::exit_current(EXIT_KILLED);
+    }
+    task::kill(tid);
+    0
+}
+
+/// Copy the current task's argument string to `buf` (at most `len` bytes);
+/// returns its length.
+fn task_args(buf: u64, len: u64) -> u64 {
+    let t = &task::k().tasks[task::current()];
+    let n = (t.args_len as u64).min(len) as usize;
+    if n > 0 {
+        if !mm::user_range_ok(cur_pml4(), buf, n as u64, true) {
+            return E_FAULT;
+        }
+        let src = t.args.as_ptr();
+        arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, buf as *mut u8, n) });
+    }
+    t.args_len as u64
+}
+
+/// Copy up to `len` bytes of the initial ramdisk from `offset` to `buf`.
+fn initrd_read(offset: u64, buf: u64, len: u64) -> u64 {
+    let img = task::k().initrd;
+    let start = offset.min(img.len() as u64) as usize;
+    let n = (img.len() - start).min(len as usize);
+    if n == 0 {
+        return 0;
+    }
+    if !mm::user_range_ok(cur_pml4(), buf, n as u64, true) {
+        return E_FAULT;
+    }
+    let src = img[start..].as_ptr();
+    arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, buf as *mut u8, n) });
+    n as u64
 }

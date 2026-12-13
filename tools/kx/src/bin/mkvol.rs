@@ -1,0 +1,81 @@
+//! mkvol: build a kiln file system volume (abi::fs) from host files, as
+//! the initial ramdisk the loader hands the kernel.
+//!
+//!   mkvol -o initrd.img [--size BYTES] <host-file>=</path/in/volume>...
+//!
+//! The volume is made for a device of `--size` bytes (the ramdisk's 4 MiB
+//! by default): its superblock records that size, so it mounts only on a
+//! device of that size. The image is written without its trailing zero
+//! pieces (the empty rest of the log and the spare region); the ramdisk
+//! starts zeroed, so it holds the same volume.
+
+use abi::fs::{Disk, KIND_DIR, KIND_FILE, PIECE, ROOT, Volume};
+use std::alloc::{Layout, alloc_zeroed};
+
+struct MemDisk(Vec<[u8; PIECE]>);
+
+impl Disk for MemDisk {
+    fn pieces(&mut self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read(&mut self, piece: u64, buf: &mut [u8; PIECE]) -> Result<(), u64> {
+        *buf = self.0[piece as usize];
+        Ok(())
+    }
+    fn write(&mut self, piece: u64, buf: &[u8; PIECE]) -> Result<(), u64> {
+        self.0[piece as usize] = *buf;
+        Ok(())
+    }
+}
+
+fn fail(msg: String) -> ! {
+    eprintln!("mkvol: {msg}");
+    std::process::exit(1);
+}
+
+fn main() {
+    let mut out = None;
+    let mut size: u64 = 4 << 20;
+    let mut files = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-o" => out = args.next(),
+            "--size" => size = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| fail("bad --size".into())),
+            _ => match a.split_once('=') {
+                Some((src, dst)) if dst.starts_with('/') => files.push((src.to_string(), dst.to_string())),
+                _ => fail(format!("'{a}': expected <host-file>=</path/in/volume>")),
+            },
+        }
+    }
+    let Some(out) = out else { fail("usage: mkvol -o <image> [--size BYTES] <host-file>=</path>...".into()) };
+
+    let mut disk = MemDisk(vec![[0; PIECE]; (size / PIECE as u64) as usize]);
+    // A Volume is large and all zeroes when empty, as the fs server gets it.
+    let vol = unsafe { &mut *(alloc_zeroed(Layout::new::<Volume>()) as *mut Volume) };
+    vol.mount(&mut disk).unwrap_or_else(|e| fail(format!("can't make a volume: {}", abi::err_name(e))));
+    for (src, dst) in &files {
+        let data = std::fs::read(src).unwrap_or_else(|e| fail(format!("{src}: {e}")));
+        let parts: Vec<&str> = dst.split('/').filter(|p| !p.is_empty()).collect();
+        let Some((name, dirs)) = parts.split_last() else { fail(format!("{dst}: no file name")) };
+        let mut dir = ROOT;
+        for d in dirs {
+            dir = match vol.walk(dir, d.as_bytes()) {
+                Ok(ino) => ino,
+                Err(_) => vol
+                    .create(&mut disk, dir, d.as_bytes(), KIND_DIR)
+                    .unwrap_or_else(|e| fail(format!("{dst}: mkdir {d}: {}", abi::err_name(e)))),
+            };
+        }
+        let ino = vol
+            .create(&mut disk, dir, name.as_bytes(), KIND_FILE)
+            .unwrap_or_else(|e| fail(format!("{dst}: {}", abi::err_name(e))));
+        vol.write(&mut disk, ino, 0, &data)
+            .unwrap_or_else(|e| fail(format!("{dst} ({} bytes): {}", data.len(), abi::err_name(e))));
+    }
+    let used = disk.0.iter().rposition(|p| p.iter().any(|&b| b != 0)).map_or(0, |i| i + 1);
+    let bytes: Vec<u8> = disk.0[..used].iter().flatten().copied().collect();
+    std::fs::write(&out, &bytes).unwrap_or_else(|e| fail(format!("{out}: {e}")));
+    let i = vol.info();
+    println!("mkvol: {out}: {} files, {} directories, {} bytes in {} records ({} KiB image)", i.files, i.dirs, i.bytes, i.records, bytes.len() / 1024);
+}

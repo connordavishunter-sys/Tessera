@@ -2,8 +2,10 @@
 //!
 //! A task names everything it talks to by a handle: an index into its own
 //! handle table. Owner and client handles point at an endpoint; a reply
-//! handle answers one call. For now the endpoints are fixed at boot and the
-//! boot manifest below fills each boot task's table whenever it (re)starts.
+//! handle answers one call; a task handle names a spawned task. The boot
+//! tasks' endpoints are fixed, and the boot manifest below fills each boot
+//! task's table whenever it (re)starts; more endpoints are made at run time
+//! (`ep_create`) and die with their owner.
 //! Endpoints outlive the instances of their owner: a restarted server gets
 //! the same endpoint back, with its epoch one higher, and its clients'
 //! handles keep working. Interrupts are bound to an endpoint, and pending
@@ -18,7 +20,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_FILTERS, TID_GLAZE, TID_PING, TID_WASM, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,7 +29,13 @@ pub enum Kind {
     Owner,
     Client,
     Reply,
+    /// A spawned task: `object` is its slot, `badge` its serial number.
+    /// `state` becomes 1 when it ends, with its exit status in `via`.
+    Task,
 }
+
+/// `Handle::state` of a task handle whose task has ended.
+pub const TASK_ENDED: u8 = 1;
 
 #[derive(Clone, Copy)]
 pub struct Handle {
@@ -39,9 +47,10 @@ pub struct Handle {
     /// the call it answers.
     pub badge: u64,
     /// Client: protocol state (0 at first, or `ST_UNCERTAIN`). Reply: how
-    /// many times the call has been replayed.
+    /// many times the call has been replayed. Task: `TASK_ENDED` or 0.
     pub state: u8,
-    /// Reply: the endpoint the call came through (for the trace).
+    /// Reply: the endpoint the call came through (for the trace). Task: the
+    /// exit status, once it has ended.
     pub via: u16,
 }
 
@@ -49,6 +58,7 @@ impl Handle {
     pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0, via: 0 };
 }
 
+#[derive(Clone, Copy)]
 pub struct Endpoint {
     /// The task that receives on it.
     pub owner: usize,
@@ -60,11 +70,17 @@ pub struct Endpoint {
     pub irq_pending: u32,
     /// Its messages are recorded in the trace ring (see trace.rs).
     pub traced: bool,
+    /// It has an owner. A run-time endpoint dies with its owner; its slot
+    /// is reused once no handle names it any more.
+    pub alive: bool,
 }
 
 const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
-    Endpoint { owner, protocol, epoch: 0, irq_pending: 0, traced: false }
+    Endpoint { owner, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true }
 }
+
+/// An endpoint slot nobody has used yet.
+const UNUSED: Endpoint = Endpoint { owner: 0, protocol: &PROTO_GLAZE, epoch: 0, irq_pending: 0, traced: false, alive: false };
 
 pub const EP_CONSOLE: usize = 0;
 pub const EP_PING: usize = 1;
@@ -78,8 +94,12 @@ pub const EP_ACPI: usize = 10;
 pub const EP_RAMDISK: usize = 11;
 pub const EP_FS: usize = 12;
 pub const EP_DISK: usize = 13;
+pub const EP_NAMES: usize = 14;
+/// Endpoints from here on are made at run time.
+pub const BOOT_EPS: usize = 15;
+pub const MAX_ENDPOINTS: usize = 64;
 
-static ENDPOINTS: KCell<[Endpoint; 14]> = KCell::new([
+const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_CONSOLE, &PROTO_CONSOLE),
     ep(TID_PING, &PROTO_PING),
     ep(TID_GLAZE, &PROTO_GLAZE),
@@ -94,16 +114,91 @@ static ENDPOINTS: KCell<[Endpoint; 14]> = KCell::new([
     ep(TID_RAMDISK, &PROTO_BLOCK),
     ep(TID_FS, &PROTO_FS),
     ep(TID_NVME, &PROTO_DISK),
-]);
+    ep(TID_NAMES, &PROTO_NAMES),
+];
+
+static ENDPOINTS: KCell<[Endpoint; MAX_ENDPOINTS]> = KCell::new({
+    let mut a = [UNUSED; MAX_ENDPOINTS];
+    let mut i = 0;
+    while i < BOOT_EPS {
+        a[i] = BOOT_ENDPOINTS[i];
+        i += 1;
+    }
+    a
+});
+
+/// Where the search for a free run-time endpoint slot starts: slots are
+/// handed out round robin, so a dead endpoint's slot is reused late.
+static NEXT_EP: KCell<usize> = KCell::new(BOOT_EPS);
 
 pub fn endpoint(ep: usize) -> &'static mut Endpoint {
     &mut ENDPOINTS.get()[ep]
 }
 
-/// `tid` was restarted: its endpoints carry on under a new epoch.
+/// `tid` was restarted: its boot endpoints carry on under a new epoch.
+/// (Its run-time endpoints died with the old instance: `owner_gone`.)
 pub fn owner_restarted(tid: usize) {
-    for e in ENDPOINTS.get().iter_mut().filter(|e| e.owner == tid) {
+    for e in ENDPOINTS.get().iter_mut().filter(|e| e.alive && e.owner == tid) {
         e.epoch = e.epoch.wrapping_add(1);
+    }
+}
+
+/// `tid` is gone: its run-time endpoints die, and with `all`, its boot
+/// endpoints too (it won't be restarted). Whoever is blocked sending to
+/// one, or waiting for an answer through one, gets `E_DEAD`.
+pub fn owner_gone(tid: usize, all: bool) {
+    for (i, e) in ENDPOINTS.get().iter_mut().enumerate() {
+        if !e.alive || e.owner != tid || (i < BOOT_EPS && !all) {
+            continue;
+        }
+        e.alive = false;
+        e.irq_pending = 0;
+        for t in task::k().tasks.iter_mut() {
+            if t.blocked_ep as usize == i && t.target == tid as u64 && matches!(t.state, State::Sending | State::WaitReply) {
+                t.status = E_DEAD;
+                t.state = State::Ready;
+            }
+        }
+    }
+}
+
+/// Does any handle, or interrupt binding, still name endpoint `ep`?
+fn referenced(ep: usize) -> bool {
+    let named = task::k().tasks.iter().any(|t| {
+        t.handles.iter().any(|h| matches!(h.kind, Kind::Owner | Kind::Client) && h.object as usize == ep)
+    });
+    named || task::k().irq_ep.iter().any(|b| *b == Some(ep as u16))
+}
+
+/// A new endpoint owned by `tid`, speaking `PROTOCOLS[proto]`, and an owner
+/// handle to it in `tid`'s table.
+pub fn ep_create(tid: usize, proto: u64) -> u64 {
+    let Some(&protocol) = PROTOCOLS.get(proto as usize) else { return E_INVAL };
+    if !reserve(tid, 1) {
+        return E_NOSPACE;
+    }
+    let n = MAX_ENDPOINTS - BOOT_EPS;
+    let start = *NEXT_EP.get();
+    let Some(i) = (0..n).map(|k| BOOT_EPS + (start - BOOT_EPS + k) % n).find(|&i| !endpoint(i).alive && !referenced(i))
+    else {
+        return E_NOSPACE;
+    };
+    *NEXT_EP.get() = BOOT_EPS + (i + 1 - BOOT_EPS) % n;
+    *endpoint(i) = Endpoint { owner: tid, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true };
+    crate::trace::forget(i as u16); // events of an earlier endpoint in this slot
+    put(tid, Handle { kind: Kind::Owner, rights: (R_RECV | R_MINT) as u16, object: i as u16, badge: 0, state: 0, via: 0 })
+}
+
+/// The task with serial number `serial` in slot `tid` ended with `status`:
+/// mark every task handle to it.
+pub fn task_ended(tid: usize, serial: u64, status: u64) {
+    for t in task::k().tasks.iter_mut() {
+        for h in t.handles.iter_mut() {
+            if h.kind == Kind::Task && h.object as usize == tid && h.badge == serial {
+                h.state = TASK_ENDED;
+                h.via = status as u16;
+            }
+        }
     }
 }
 
@@ -218,6 +313,31 @@ const MANIFEST: &[Grant] = &[
     Grant { tid: TID_NVME, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISK, rights: R_RECV | R_MINT, badge: 0 },
     Grant { tid: TID_NVME, slot: H_NVME_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_NVME },
     Grant { tid: TID_GLAZE, slot: H_DISK, kind: Kind::Client, ep: EP_DISK, rights: R_CALL | R_TRACE, badge: BADGE_GLAZE },
+    // The name server owns its endpoint and may write to the console. glaze
+    // and init may register names and look them up; init's handles carry
+    // GRANT, so it can hand them to the tasks it starts (it narrows them
+    // first), and so does its read-only root directory, which it reads the
+    // programs from.
+    Grant { tid: TID_NAMES, slot: H_SERVICE, kind: Kind::Owner, ep: EP_NAMES, rights: R_RECV | R_MINT, badge: 0 },
+    Grant { tid: TID_NAMES, slot: H_NAMES_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_NAMES },
+    Grant {
+        tid: TID_GLAZE,
+        slot: H_NAMES,
+        kind: Kind::Client,
+        ep: EP_NAMES,
+        rights: R_CALL | R_GRANT | R_TRACE | R_NAMES_REGISTER,
+        badge: BADGE_GLAZE,
+    },
+    Grant { tid: TID_INIT, slot: H_INIT_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL | R_GRANT, badge: BADGE_INIT },
+    Grant {
+        tid: TID_INIT,
+        slot: H_INIT_NAMES,
+        kind: Kind::Client,
+        ep: EP_NAMES,
+        rights: R_CALL | R_GRANT | R_NAMES_REGISTER,
+        badge: BADGE_INIT,
+    },
+    Grant { tid: TID_INIT, slot: H_INIT_FS, kind: Kind::Client, ep: EP_FS, rights: R_CALL | R_GRANT, badge: fs::ROOT as u64 },
 ];
 
 const fn filter_owner(i: usize) -> Grant {
@@ -229,7 +349,8 @@ const fn filter_client(i: usize, slot: u64) -> Grant {
     Grant { tid: TID_GLAZE, slot, kind: Kind::Client, ep: EP_FILTERS + i, rights, badge: BADGE_GLAZE }
 }
 
-/// Reset `tid`'s handle table to what the boot manifest gives it.
+/// Reset `tid`'s handle table to what the boot manifest gives it (nothing,
+/// for a spawned task).
 pub fn install_boot_handles(tid: usize) {
     let table = &mut task::k().tasks[tid].handles;
     *table = [Handle::FREE; MAX_HANDLES];
@@ -309,7 +430,7 @@ fn free_slots(tid: usize) -> usize {
 /// Make sure `tid` has `n` free slots. If not, first drop reply handles whose
 /// caller has stopped waiting (it timed out or died), so a server that never
 /// answers some calls can't run out of slots.
-fn reserve(tid: usize, n: usize) -> bool {
+pub fn reserve(tid: usize, n: usize) -> bool {
     if free_slots(tid) >= n {
         return true;
     }
@@ -323,7 +444,7 @@ fn reserve(tid: usize, n: usize) -> bool {
 }
 
 /// Put `hd` in a free slot of `tid`'s table (call `reserve` first).
-fn put(tid: usize, hd: Handle) -> u64 {
+pub fn put(tid: usize, hd: Handle) -> u64 {
     let table = &mut task::k().tasks[tid].handles;
     let i = (1..MAX_HANDLES).find(|&i| table[i].kind == Kind::Free).expect("reserved slot");
     table[i] = hd;

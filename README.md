@@ -3,9 +3,11 @@
 kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
 glaze shell, the filter servers that glaze chains into pipelines, a
-WebAssembly runtime, a log-structured file system and the drivers (USB
-keyboards, ACPI, a read-only NVMe driver) are ordinary user-mode tasks that
-talk over message passing.
+WebAssembly runtime, a log-structured file system, a name server, init and
+the drivers (USB keyboards, ACPI, a read-only NVMe driver) are ordinary
+user-mode tasks that talk over message passing. More programs come from
+the file system at run time: init and glaze spawn them from the initial
+ramdisk the loader reads.
 
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
@@ -91,7 +93,7 @@ make test                       # boot headless, drive glaze over serial, check 
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
 make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
-make kx-test                    # only the host tests (KX format, CPUID clock math, the file system, NVMe and GPT...; see below)
+make kx-test                    # only the host tests (KX format, CPUID clock math, the file system, mkvol, NVMe and GPT...; see below)
 ```
 
 `make test` runs the host tests, then `tools/boot_test.py`, then the
@@ -103,6 +105,9 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   task;
 - extra files: they are ignored, except an extra `.kx`, which becomes a
   module;
+- no initial ramdisk (`initrd.img` removed): the fs server makes a new,
+  empty volume, init says it has no `/etc/init`, and `run hello` finds
+  nothing to run;
 - a machine without a PS/2 controller (`-machine i8042=off`), like most new
   laptops: the console still starts and answers;
 - a panic, looked at on screen: the kernel's log is there, then the panic in
@@ -259,8 +264,28 @@ operations against V8's answers, a module feeding a pipeline, each kind of
 trap, exact fuel accounting, a module pasted as base64 over serial with its
 start function and fresh globals on every run, malformed and oversized
 modules refused, the wasm protocol enforced, and 40 runs in a row with no
-restart, leaked handle or page), the file system (see above), and
-`poweroff`. Before booting, `make test`
+restart, leaked handle or page), the file system (see above), spawned
+tasks (below), and `poweroff`.
+
+The spawned-task tests:
+- `run`: a program from the initial ramdisk runs in a slot above the boot
+  tasks, and glaze gets its exit status, the fault that killed it, its
+  arguments unchanged, and its output in a pipeline or a file;
+- confinement: it holds only a console without `POWER` and the name server
+  without `REGISTER`, may not spawn, and glaze can pass it more of its own
+  handles only if they carry `GRANT`, never a boot endpoint's owner handle;
+- bad images (a text file, a fake KX, a missing file) are refused, and
+  leak nothing;
+- jobs: waiting with a timeout, killing a sleeping and a running task, and
+  their memory coming back;
+- the 15 spawn slots filling up and being freed;
+- services: init's `shout`, a spawned task looking it up and using it,
+  glaze serving another, a name registered twice refused, and a dead
+  service's endpoint failing with `E_DEAD` and its name dropped;
+- 60 services started and killed, more than there are endpoint slots,
+  while a handle to a dead endpoint keeps naming it;
+- a name server restart, which loses the registrations but not the
+  services. Before booting, `make test`
 runs `tools/wat2wasm.py --check`, so a committed `.wasm` can't drift from
 its `.wat`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
@@ -282,7 +307,11 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
 | `ps` | tasks, IPC state, CPU share, pages, restarts |
-| `stats` | uptime, timer interrupts, free memory, context switches, IPC and syscall counts |
+| `run [+h…] <prog> [args]` | reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER`, and glaze's handle `h` for each `+h`, and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
+| `start [+h…] <prog> [args]`, `jobs`, `wait <job> [ms]`, `kill <job>` | the same without waiting: the task becomes a job, which `jobs` lists (running or how it ended), `wait` waits for and `kill` ends |
+| `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
+| `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
+| `stats` | uptime, timer interrupts, free memory, context switches, IPC and syscall counts, tasks spawned |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
@@ -311,6 +340,8 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
   src/pci.rs      BAR decoding, the capability walk, class names (tested on the host)
   src/fs.rs       the file system's volume: log records, replay, compaction (tested on the host)
+  src/nvme.rs     NVMe registers, commands and the read-only whitelist (tested on the host)
+  src/gpt.rs      the GUID partition table (tested on the host)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
@@ -322,9 +353,9 @@ kernel/  the microkernel
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
-  src/task.rs     tasks, round-robin scheduler, KX loading, death and restart
+  src/task.rs     tasks, round-robin scheduler, KX loading, spawning, death and restart
   src/syscall.rs  system calls and synchronous IPC
-  src/cap.rs      handles, endpoints and the boot manifest
+  src/cap.rs      handles, endpoints (boot and run-time) and the boot manifest
   src/trace.rs    the IPC trace ring
   src/serial.rs   kernel log output: COM1 (if there is one) and the screen
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
@@ -332,7 +363,7 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   ping.rs     IPC echo server (task 2)
   glaze.rs    the glaze shell (task 3)
-  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name (tasks 4-7)
+  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 4-7)
   wasm.rs     the WebAssembly runtime server (task 8)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 9)
   xhci.rs     xHCI host controller driver and USB boot keyboards (task 10)
@@ -340,6 +371,10 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   ramdisk.rs  4 MiB of memory as a block device (task 12)
   fs.rs       the fs server (task 13): abi::fs over the fs protocol, its log on the ramdisk
   nvme.rs     the NVMe driver, read-only (task 14): Identify, the GPT, reads
+  names.rs    the name server (task 15)
+  init.rs     init (task 16): starts the services /etc/init lists
+  hello.rs    not a boot program: it lives in the initial ramdisk, for run and start
+initrd/      files for the initial ramdisk besides the programs: etc/init
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
                    power button, lid, AC, batteries, power-off
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
@@ -348,7 +383,7 @@ user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 tools/boot_test.py boots altered ESPs (missing or corrupt files)
-tools/kx/          host tools for KX: elf2kx (ELF to KX), kxinfo, and the format's tests
+tools/kx/          host tools: elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk), and the tests
 user/pie.ld        linker script: static position-independent programs, a page per segment
 ```
 
@@ -363,11 +398,16 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi, ramdisk, fs, nvme
+build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi, ramdisk, fs, nvme, names, init
+build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /bin/hello.kx, /bin/filter.kx and /etc/init
 ```
 
-To change a program, replace its `.kx` file; neither the loader nor the
-kernel needs rebuilding.
+The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
+programs in `SPAWNED` and `INITRD_BIN` (Makefile) to `/bin` and the files
+under `initrd/` to the same paths, with `abi::fs` itself, so the volume is
+exactly what the fs server mounts. To change a program, replace its `.kx`
+file (or rebuild `initrd.img`); neither the loader nor the kernel needs
+rebuilding.
 
 ## Design
 
@@ -387,7 +427,9 @@ struct definitions. It does the following:
 3. Reads every `\kiln\*.kx` into pages below 4 GiB. The kernel gets these as
    *modules* in `BootInfo`, each named by its file stem. The kernel looks the
    boot programs up by name, validates each one on every load as before, and
-   never reuses those pages, so a restart reloads from the same copy.
+   never reuses those pages, so a restart reloads from the same copy. It
+   also reads `\kiln\initrd.img`, if it is there, as the module `initrd`:
+   the ramdisk's starting contents.
 4. Builds page tables:
    - an identity map of 0–4 GiB, needed only for the moment CR3 switches
    - the same 4 GiB at `0xFFFF_8000_0000_0000` (the kernel's direct map)
@@ -469,16 +511,16 @@ struct definitions. It does the following:
 | 1 | `recv(h, msg, timeout)` | on owner handle `h`; blocks until a message or IRQ arrives, returns a reply handle (0 for a one-way send or an IRQ) |
 | 2 | `call(h, msg, timeout)` | send, then wait for the reply as one operation |
 | 3 | `reply(r, msg)` | never blocks; uses up reply handle `r` |
-| 4–5 | `yield`, `exit` | |
+| 4–5 | `yield`, `exit(code)` | `code` (0-255) is what `task_wait` returns; a boot task is restarted whatever it is |
 | 6 | `irq_register(n, h)` | drivers only; binds IRQ *n* to the endpoint behind owner handle `h`, where it arrives with badge `IRQ_BADGE \| n` |
 | 7–8 | `task_info(tid, info)`, `sysinfo` | for `ps` and `stats`; introspection only (`TASK_SELF` names the caller) |
 | 9 | `map_framebuffer` | drivers only |
-| 10 | `sleep(ms)` | blocks for at least `ms` milliseconds |
-| 11 | | reserved for `ep_create` |
+| 10 | `sleep(ms)` | blocks for at least `ms` milliseconds (0: yields; `TIMEOUT_NEVER`: for good) |
+| 11 | `ep_create(protocol)` | a new endpoint speaking `PROTOCOLS[protocol]`, and an owner handle to it; it dies with its owner |
 | 12 | `handle_mint(owner, rights, badge)` | a client handle for the owner's endpoint, in the caller's table; needs `mint` |
 | 13 | `handle_dup(h, rights)` | a copy of client handle `h` with at most `rights` |
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
-| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed |
+| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed; whether an endpoint's owner is gone for good, or a task has ended and how |
 | 16 | `trace(h, on)` | turns tracing of `h`'s endpoint on or off; needs `trace`. Returns whether it was on |
 | 17 | `trace_read(h, out, cursor)` | up to 16 trace events of `h`'s endpoint from `cursor` on, the next cursor and how many events were lost; needs `trace` |
 | 18 | `power(op)` | `POWER_RESET` (returns only if every method failed) or `POWER_OFF` (`E_UNSUPPORTED` where the kernel doesn't know the S5 sleep type); drivers only |
@@ -490,6 +532,12 @@ struct definitions. It does the following:
 | 24 | `pci_map_bar(index, bar)` | maps a claimed device's memory BAR, uncached; returns its address |
 | 25 | `pci_msi(index, h)` | delivers the claimed device's MSI (without MSI, MSI-X entry 0) to the endpoint owned through `h`; returns the IRQ number in its messages |
 | 26 | `dma_alloc(pages, out)` | contiguous, zeroed DMA memory from the pool: its address and physical address; freed when the task dies |
+| 27–31 | `mem_alloc`, `phys_map`, `port_io`, `pci_addr_config`, `irq_done` | a heap that only grows (anyone); the rest for the ACPI server |
+| 32 | `spawn(args)` | starts a task from a KX image in the caller's memory, with a name, an argument string and up to 8 handles; returns a task handle. Tasks given the right only (glaze, init) |
+| 33 | `task_wait(h, ms)` | waits for the task behind task handle `h` to end; its exit status: the code, `EXIT_FAULT` or `EXIT_KILLED` |
+| 34 | `task_kill(h)` | ends the task behind `h` |
+| 35 | `task_args(buf, len)` | the argument string the caller was spawned with |
+| 36 | `initrd_read(offset, buf, len)` | bytes of the initial ramdisk image; anyone |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -517,7 +565,8 @@ through them:
 - a *reply* handle answers one call. `recv` puts it in the server's table when
   the message came from a `call`, and `reply` uses it up. If the caller timed
   out or died in the meantime, `reply` gets `E_NOT_WAITING`, and a reply
-  handle nobody answers is reclaimed when the table fills up.
+  handle nobody answers is reclaimed when the table fills up;
+- a *task* handle names a task its holder spawned (see Spawning tasks).
 
 Each handle also carries rights: `send`, `call`, `recv`, `mint`, `grant` and
 `trace` (see below), plus up to eight protocol rights such as the console's `POWER` (reboot and
@@ -616,8 +665,48 @@ back up as the result of glaze's write. The kernel enforces the order
 check it. Since each filter is one server, a filter appears at most once in
 a pipeline. `trace` shows a pipeline's calls nested stage by stage.
 
-**WebAssembly tasks.** The boot tasks are fixed, but programs need not be:
-the `wasm` boot task is a runtime server that runs WebAssembly modules sent
+**Spawning tasks.** The boot tasks are fixed in the boot manifest, but more
+can start at run time. `spawn` takes a KX image from the caller's memory
+(the kernel validates it and loads it at a random base, as it does a boot
+program), a name, an argument string and up to eight of the caller's
+handles, which go into the new task's slots 1 to 8. A client handle must
+carry `GRANT` and is copied; an owner handle of an endpoint made at run time
+is moved, so the new task receives on it. Nothing else reaches it: a
+spawned task is never a driver, a PCI or ACPI task, and may spawn only if
+its spawner may and asks. It goes into one of slots 17 to 31 (the boot
+tasks' slots are never handed out), is not restarted when it dies, and
+its caller gets a *task handle*, which `task_wait` waits on, with a
+timeout, for the exit status, and `task_kill` uses to end the task, wherever
+it is blocked. When a spawned task ends, the kernel marks every task handle
+to it with how, so a later wait still gets the status, and the slot's
+serial number changes, so a stale handle never names its next tenant.
+
+`ep_create` makes an endpoint for any protocol. It belongs to its creator,
+or to the task its owner handle is moved to, and dies with it: whoever is
+blocked on it gets `E_DEAD`, as does anyone who sends to it later, and
+`handle_info` reports it dead. Its slot (15 to 63) is reused only once no
+handle names it, so a handle to a dead endpoint can't come to reach a new
+one; slots are handed out round robin, so reuse comes late anyway.
+
+Programs come from the file system. The build makes an *initial ramdisk*,
+a kiln volume holding `/bin/hello.kx`, `/bin/filter.kx` and `/etc/init`;
+the loader reads it, the kernel hands it to whoever asks (`initrd_read`),
+and the ramdisk starts out holding it, so the fs server mounts it instead of
+a new volume. `init` (task 16) reads `/etc/init`, where each line names a
+service, its protocol, a program and arguments: it makes an endpoint,
+spawns the program with the owner handle, a console and the name server,
+and registers a client handle to the endpoint under the name. The `names`
+server (task 15) keeps those handles: `REGISTER` (which needs a right
+only init and glaze have) stores one under a name, and `LOOKUP` hands out a
+copy. So `/etc/init`'s `shout pipe filter upper` starts a fifth filter,
+in upper-case mode, that any task can find: `echo hi | shout`. glaze does
+the same with `serve`, and runs plain programs with `run` and `start`.
+
+The name server holds the registrations in its own handle table, so a
+restart loses them (whoever registered must again); a name whose endpoint
+has died is dropped the next time anyone asks.
+
+**WebAssembly tasks.** The `wasm` boot task is a runtime server that runs WebAssembly modules sent
 to it over IPC. A client sends a module in 192-byte `CHUNK`s after a
 `BEGIN`, up to 32 KiB, then `RUN`s an export with up to three integer
 arguments, a fuel budget and a handle for the module's output. The server
@@ -810,7 +899,8 @@ how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
 **Files.** The file system is two servers. The `ramdisk` (task 12) serves
-4 MiB of memory over the block protocol, one 128-byte piece per message;
+4 MiB of memory over the block protocol, one 128-byte piece per message,
+starting out with the initial ramdisk's volume (see Spawning tasks);
 a disk driver will speak the same protocol. The `fs` server (task 13)
 keeps the volume (`abi::fs`) and serves the fs protocol. Only the fs server
 may write the ramdisk (`R_BLK_WRITE`); glaze may read it.
@@ -932,11 +1022,19 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   only; one block per command, one command at a time; blocks up to 4 KiB
   without metadata. Partitions are listed, not mounted (no FAT or other
   file systems).
-- There is no dynamic task creation or name server. The boot
-  tasks, their endpoints and their handles are fixed in the boot manifest,
-  so there is one server per filter, and a filter serves one stream at a
-  time. New programs run as WebAssembly in the one `wasm` server, one module
-  at a time, without floats or tables.
+- The boot tasks, their endpoints and their handles are fixed in the boot
+  manifest. Up to 15 more tasks can be spawned at run time, from programs
+  of at most 64 KiB (the file system's file limit), with at most 49
+  run-time endpoints. Spawned tasks are never restarted, are not counted
+  against any memory limit (each may take up to `HEAP_MAX` with
+  `mem_alloc`), and outlive their spawner: task handles can't be passed,
+  so once the spawner is gone (glaze restarted, say) nothing can end
+  them. The name server forgets its
+  registrations when it restarts, and init doesn't notice: it starts its
+  services once (a restarted init skips the names still registered).
+  Programs come only from the initial ramdisk the build makes, or files
+  written later; nothing loads from a disk yet. WebAssembly modules run in
+  the one `wasm` server, one at a time, without floats or tables.
 - RAM must lie below 4 GiB, the size of the direct map. (The framebuffer
   may be anywhere.)
 - User programs can't use SSE: the targets are soft-float, so the kernel never

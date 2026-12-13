@@ -1,8 +1,9 @@
 //! `BOOTX64.EFI`: kiln's UEFI loader.
 //!
 //! 1. finds the GOP framebuffer,
-//! 2. reads the kernel (`\kiln\kernel.elf`) and the boot programs
-//!    (`\kiln\*.kx`, handed to the kernel as modules) from the ESP,
+//! 2. reads the kernel (`\kiln\kernel.elf`), the boot programs
+//!    (`\kiln\*.kx`) and the initial ramdisk (`\kiln\initrd.img`, if it is
+//!    there), handed to the kernel as modules, from the ESP,
 //! 3. loads the kernel's segments into fresh pages and builds page tables:
 //!    identity map + direct map of the first 4 GiB, and the kernel image at
 //!    its link address,
@@ -112,16 +113,20 @@ fn framebuffer() -> Framebuffer {
     fb
 }
 
-/// Read every `*.kx` in `\kiln` into `bi.modules`, named after the file stem.
+/// Read every `*.kx` in `\kiln` into `bi.modules`, named after the file
+/// stem, and `initrd.img` as the module `initrd`.
 fn load_modules(vol: &Volume, bi: &mut BootInfo) {
     let mut names = [[0u8; MODULE_NAME_LEN]; MAX_MODULES];
     let mut n = 0;
     let r = vol.list(&Path::new(KILN_DIR), |file| {
         let Some(dot) = file.rfind('.') else { return };
         let (stem, ext) = (&file[..dot], &file[dot + 1..]);
-        if !ext.eq_ignore_ascii_case("kx") {
+        let initrd = file.eq_ignore_ascii_case("initrd.img");
+        // A program can't be called initrd: the name is the ramdisk's.
+        if !(initrd || ext.eq_ignore_ascii_case("kx") && !stem.eq_ignore_ascii_case("initrd")) {
             return;
         }
+        let stem = if initrd { "initrd" } else { stem };
         if stem.is_empty() || stem.len() >= MODULE_NAME_LEN {
             println!("kiln-boot: skipping {file}: name too long");
         } else if n == MAX_MODULES {
@@ -140,7 +145,7 @@ fn load_modules(vol: &Volume, bi: &mut BootInfo) {
         let mut path = Path::new(KILN_DIR);
         path.push("\\");
         path.push(stem);
-        path.push(".kx");
+        path.push(if stem == "initrd" { ".img" } else { ".kx" });
         let f = vol
             .read(&path)
             .unwrap_or_else(|s| fail(format_args!("cannot read {}: {}", path.as_str(), status_name(s))));
