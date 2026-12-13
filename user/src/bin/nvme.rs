@@ -239,6 +239,44 @@ impl Ctrl {
         }
     }
 
+    /// The kiln partition's size in whole `DISK_BLOCK`s.
+    fn part_blocks(&self) -> u64 {
+        self.kiln.map_or(0, |(w, _)| (w.last - w.first + 1) * self.ns.block_size as u64 / DISK_BLOCK as u64)
+    }
+
+    /// Move block `block` of the kiln partition between the disk and the
+    /// `DISK_BLOCK` bytes at `mem` (a lent buffer), through `buf`: one
+    /// command for the whole block, so a write lands whole or not at all.
+    fn part_block(&mut self, block: u64, mem: *mut u8, write: bool) -> u64 {
+        let Some((w, _)) = self.kiln else { return E_NOENT };
+        if block >= self.part_blocks() {
+            return E_INVAL;
+        }
+        let per = (DISK_BLOCK / self.ns.block_size as usize) as u32;
+        let lba = w.first + block * per as u64;
+        self.cached = None; // buf will hold several blocks, or a half-written one
+        let r = if write {
+            unsafe { core::ptr::copy_nonoverlapping(mem, self.buf.va as *mut u8, DISK_BLOCK) };
+            let c = Command::write(self.nsid, lba, per, self.buf.pa, 0);
+            Self::submit(self.regs, self.stride, &mut self.io, c, Some(w))
+        } else {
+            let c = Command::read(self.nsid, lba, per, self.buf.pa, 0);
+            Self::submit(self.regs, self.stride, &mut self.io, c, None)
+        };
+        match r {
+            Ok(_) => {
+                if write {
+                    self.writes += per as u64;
+                } else {
+                    self.reads += per as u64;
+                    unsafe { core::ptr::copy_nonoverlapping(self.buf.va as *const u8, mem, DISK_BLOCK) };
+                }
+                0
+            }
+            Err(_) => E_IO,
+        }
+    }
+
     /// The kiln partition's size in pieces.
     fn part_pieces(&self) -> u64 {
         self.kiln.map_or(0, |(w, _)| (w.last - w.first + 1) * self.ns.block_size as u64 / PIECE as u64)
@@ -619,6 +657,52 @@ fn report(state: &Result<Ctrl, (u16, Fail)>, mut n: usize, out: &mut Line) -> bo
     found
 }
 
+/// A buffer a client lent (`DISK_PART_BUF`), mapped here, for its badge.
+#[derive(Clone, Copy)]
+struct Lent {
+    badge: u64,
+    va: u64,
+    blocks: u64,
+}
+
+impl Lent {
+    const NONE: Lent = Lent { badge: 0, va: 0, blocks: 0 };
+}
+
+/// Clients that may have a buffer lent at once.
+const MAX_LENT: usize = 4;
+
+/// Map the memory object in slot `h` as the buffer for `badge`'s block
+/// calls, in place of the one it lent before. Returns its size in blocks.
+/// Each client's buffer is its own: one client can't make another's reads
+/// land in, or writes come from, memory it chose.
+fn lend(lent: &mut [Lent; MAX_LENT], badge: u64, h: u64) -> u64 {
+    let mut hi = HandleInfo::default();
+    if h == 0 || handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY {
+        return E_BADHANDLE;
+    }
+    if hi.rights & R_MEM_WRITE == 0 || hi.badge == 0 || hi.badge > DISK_BUF_PAGES {
+        return E_INVAL; // reads write into it
+    }
+    let slot = match lent.iter().position(|l| l.va != 0 && l.badge == badge) {
+        Some(i) => i,
+        None => match lent.iter().position(|l| l.va == 0) {
+            Some(i) => i,
+            None => return E_NOSPACE,
+        },
+    };
+    let va = mem_map(h);
+    if is_err(va) {
+        return va;
+    }
+    if lent[slot].va != 0 {
+        mem_unmap(lent[slot].va);
+    }
+    let blocks = hi.badge * 4096 / DISK_BLOCK as u64;
+    lent[slot] = Lent { badge, va, blocks };
+    blocks
+}
+
 fn main() {
     console::set_output(H_NVME_CONSOLE);
     let mut info = PciInfo::default();
@@ -636,6 +720,7 @@ fn main() {
     summary(&state, &mut line);
     println!("{}", line.as_str());
 
+    let mut lent = [Lent::NONE; MAX_LENT];
     let mut m = Message::new(0);
     loop {
         let r = recv(H_SERVICE, &mut m);
@@ -650,8 +735,10 @@ fn main() {
             }
             continue;
         }
+        // Lending maps the handle, so it comes before they are closed.
+        let lent_now = (m.label == DISK_PART_BUF).then(|| lend(&mut lent, m.badge, m.handles[0] as u64));
         for &h in m.handles.iter().filter(|&&h| h != 0) {
-            handle_close(h as u64);
+            handle_close(h as u64); // a lent buffer stays mapped
         }
         m.handles = [0, 0];
         m.label = match m.label {
@@ -679,6 +766,41 @@ fn main() {
                         0
                     }
                 },
+            },
+            DISK_PART_BUF => match lent_now {
+                Some(r) if !is_err(r) => {
+                    m.args[0] = r;
+                    0
+                }
+                Some(e) => e,
+                None => E_INVAL,
+            },
+            DISK_PART_READ_BLOCKS | DISK_PART_WRITE_BLOCKS => match state.as_mut() {
+                Err(_) => E_UNSUPPORTED,
+                Ok(c) => {
+                    let write = m.label == DISK_PART_WRITE_BLOCKS;
+                    m.len = 0;
+                    match lent.iter().find(|l| l.va != 0 && l.badge == m.badge) {
+                        None => E_BADHANDLE,
+                        Some(l) => {
+                            let [first, n, at, _] = m.args;
+                            let fits = |start: u64, size: u64| start.checked_add(n).is_some_and(|end| end <= size);
+                            if n == 0 || !fits(first, c.part_blocks()) || !fits(at, l.blocks) {
+                                if c.kiln.is_none() { E_NOENT } else { E_INVAL }
+                            } else {
+                                let mut r = 0;
+                                for i in 0..n {
+                                    let mem = (l.va + (at + i) * DISK_BLOCK as u64) as *mut u8;
+                                    r = c.part_block(first + i, mem, write);
+                                    if r != 0 {
+                                        break;
+                                    }
+                                }
+                                r
+                            }
+                        }
+                    }
+                }
             },
             DISK_PART_READ => match state.as_mut() {
                 Err(_) => E_UNSUPPORTED,

@@ -64,15 +64,114 @@ fn dev_info() -> Result<(u64, u64, u64), u64> {
     if m.args[1] != PIECE as u64 {
         return Err(E_INVAL);
     }
-    let pieces = if on_disk() { m.args[0].min(DISK_PIECES_MAX) } else { m.args[0] };
+    // On a disk, whole blocks only: pieces move a block at a time.
+    let pieces = if on_disk() { m.args[0].min(DISK_PIECES_MAX) / PER_BLOCK * PER_BLOCK } else { m.args[0] };
     Ok((pieces, m.args[2], m.args[3]))
+}
+
+/// Pieces in a disk block.
+const PER_BLOCK: u64 = (DISK_BLOCK / PIECE) as u64;
+/// Blocks in the window.
+const WINDOW: u64 = 16;
+
+/// diskfs's buffer, lent to the NVMe driver (`DISK_PART_BUF`): a window
+/// onto `valid` consecutive blocks of the partition from `start`, as they
+/// are on the disk. Reads fill it `WINDOW` blocks at a time (mounting reads
+/// the log in order); a piece write changes the piece in it and writes its
+/// block back whole.
+struct Window {
+    h: u64,
+    va: u64,
+    start: u64,
+    valid: u64,
+    /// The partition's size in blocks, as this server uses it.
+    blocks: u64,
+    /// Block calls, and times the buffer was lent again (a new driver).
+    calls: u64,
+    lends: u64,
+}
+
+struct WinCell(core::cell::UnsafeCell<Window>);
+unsafe impl Sync for WinCell {}
+static WIN: WinCell =
+    WinCell(core::cell::UnsafeCell::new(Window { h: 0, va: 0, start: 0, valid: 0, blocks: 0, calls: 0, lends: 0 }));
+
+fn win() -> &'static mut Window {
+    unsafe { &mut *WIN.0.get() }
+}
+
+/// Lend the driver my buffer (making it the first time).
+fn lend() -> Result<(), u64> {
+    let w = win();
+    if w.h == 0 {
+        let h = mem_create(WINDOW);
+        if is_err(h) {
+            return Err(h);
+        }
+        let va = mem_map(h);
+        if is_err(va) {
+            handle_close(h);
+            return Err(va);
+        }
+        (w.h, w.va) = (h, va);
+    }
+    let mut m = Message::new(DISK_PART_BUF);
+    m.handles[0] = w.h as u32;
+    blk(&mut m)?;
+    if m.args[0] < WINDOW {
+        return Err(E_INVAL);
+    }
+    w.lends += 1;
+    Ok(())
+}
+
+/// A block call for `n` blocks from `first`, at block `at` of the window.
+/// A driver that has restarted has no buffer: lend it again and retry.
+fn block_call(label: u64, first: u64, n: u64, at: u64) -> Result<(), u64> {
+    for _ in 0..2 {
+        let mut m = Message::new(label);
+        m.args = [first, n, at, 0];
+        win().calls += 1;
+        match blk(&mut m) {
+            Err(E_BADHANDLE) => lend()?,
+            r => return r,
+        }
+    }
+    Err(E_BADHANDLE)
+}
+
+/// Make sure block `b` is in the window; returns where its bytes are.
+fn window_block(b: u64) -> Result<*mut u8, u64> {
+    let w = win();
+    if w.h == 0 {
+        lend()?;
+    }
+    if !(w.start <= b && b < w.start + w.valid) {
+        if b >= w.blocks {
+            return Err(E_INVAL);
+        }
+        w.valid = 0;
+        let n = WINDOW.min(w.blocks - b);
+        block_call(DISK_PART_READ_BLOCKS, b, n, 0)?;
+        (w.start, w.valid) = (b, n);
+    }
+    Ok((w.va + (b - w.start) * DISK_BLOCK as u64) as *mut u8)
 }
 
 impl Disk for Blk {
     fn pieces(&mut self) -> u64 {
-        dev_info().map_or(0, |i| i.0) // mount refuses a device this small
+        let pieces = dev_info().map_or(0, |i| i.0); // mount refuses a device this small
+        win().blocks = pieces / PER_BLOCK;
+        win().valid = 0;
+        pieces
     }
     fn read(&mut self, piece: u64, buf: &mut [u8; PIECE]) -> Result<(), u64> {
+        if on_disk() {
+            let at = window_block(piece / PER_BLOCK)?;
+            let off = (piece % PER_BLOCK) as usize * PIECE;
+            unsafe { core::ptr::copy_nonoverlapping(at.add(off), buf.as_mut_ptr(), PIECE) };
+            return Ok(());
+        }
         let mut m = Message::new(labels().1);
         m.args[0] = piece;
         blk(&mut m)?;
@@ -83,6 +182,17 @@ impl Disk for Blk {
         Ok(())
     }
     fn write(&mut self, piece: u64, buf: &[u8; PIECE]) -> Result<(), u64> {
+        if on_disk() {
+            let b = piece / PER_BLOCK;
+            let at = window_block(b)?;
+            let off = (piece % PER_BLOCK) as usize * PIECE;
+            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), at.add(off), PIECE) };
+            let r = block_call(DISK_PART_WRITE_BLOCKS, b, 1, b - win().start);
+            if r.is_err() {
+                win().valid = 0; // what the block holds now is anyone's guess
+            }
+            return r;
+        }
         let mut m = Message::new(labels().2);
         m.args[0] = piece;
         m.set_bytes(buf);
@@ -430,7 +540,14 @@ fn info_line(w: &mut Line, i: &Info, n: u64, mount_us: u64, rewrites: u64, resta
         ),
         3 if i.formatted => write!(w, "mount:    made a new volume"),
         3 => write!(w, "mount:    replayed {} records in {} us{}", i.replayed, mount_us, stop_text(i)),
-        4 if on_disk() => write!(w, "since:    {} compactions, {} disk driver restarts (nothing lost)", i.compactions, restarts),
+        4 if on_disk() => write!(
+            w,
+            "since:    {} compactions, {} disk driver restarts (nothing lost); {} block calls, buffer lent {} times",
+            i.compactions,
+            restarts,
+            win().calls,
+            win().lends
+        ),
         4 => write!(w, "since:    {} compactions, {} ramdisk restarts written back", i.compactions, rewrites),
         _ => return false,
     };

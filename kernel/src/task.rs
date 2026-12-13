@@ -78,6 +78,8 @@ pub struct Task {
     pub dma_used: u64,
     pub heap_used: u64,
     pub phys_used: u64,
+    /// Memory objects it has mapped (shm.rs).
+    pub shm_maps: [crate::shm::Mapping; abi::MEM_MAPS],
     /// Respawn automatically when it dies.
     pub restart: bool,
     /// May spawn tasks.
@@ -146,6 +148,7 @@ impl Task {
         dma_used: 0,
         heap_used: 0,
         phys_used: 0,
+        shm_maps: [crate::shm::Mapping::NONE; abi::MEM_MAPS],
         restart: false,
         may_spawn: false,
         serial: 0,
@@ -432,6 +435,7 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     t.dma_used = 0;
     t.heap_used = 0;
     t.phys_used = 0;
+    debug_assert!(t.shm_maps.iter().all(|m| m.obj == 0));
     let Some(pml4) = mm::new_address_space() else { return Err("out of memory") };
     let entry = match build_user_image(pml4, img, &mut t.user_pages) {
         Ok(l) => {
@@ -527,6 +531,9 @@ pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64
     for (i, &h) in a.handles.iter().enumerate().filter(|(_, h)| **h != 0) {
         let hd = k().tasks[parent].handles[h as usize];
         k().tasks[tid].handles[i + 1] = cap::Handle { state: 0, ..hd };
+        if hd.kind == cap::Kind::Memory {
+            crate::shm::hold(hd.object as usize); // a copy, like a passed handle
+        }
         if hd.kind == cap::Kind::Owner {
             // Moved: the child receives on it now.
             cap::free(parent, h as u64);
@@ -833,6 +840,7 @@ fn reap() {
         // DMA pages can go back to the pool.
         crate::pci::release(tid);
         crate::pci::dma_release(tid);
+        crate::shm::task_gone(tid);
         mm::free_address_space(kk.tasks[tid].pml4);
         kk.tasks[tid].pml4 = 0;
         cap::clear(tid); // reloaded from the boot manifest on restart

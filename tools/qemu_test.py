@@ -432,6 +432,26 @@ def test_disk_fs(m, st):
     check("E_PERM" in m.run("call 14 PART_WRITE =0 xx"), "glaze wrote the kiln partition")
     check("E_INVAL" in m.run("call 14 PART_READ =65536"), "a piece past the partition's end")
     check("PART_READ (5): ok" in m.run("call 14 PART_READ =65535"), "the partition's last piece")
+    # Whole blocks move through a buffer the client lends the driver. Each
+    # client's is its own: glaze can read the partition with it, never
+    # write, and diskfs's goes on working.
+    check("PART_READ_BLOCKS (8): E_BADHANDLE" in m.run("call 14 PART_READ_BLOCKS =0 =1 =0"), "a block read with no buffer")
+    rw = int(re.fullmatch(r"shm: 4 pages in slot (\d+), mapped at 0x600000000\n", m.run("shm new 4"))[1])
+    ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} grant"))[1])
+    check("PART_BUF (7): E_INVAL" in m.run(f"call 14 PART_BUF +{ro}"), "a read-only buffer was lent")
+    out = m.run(f"call 14 PART_BUF +{rw}")
+    check("PART_BUF (7): ok" in out and "reply args[0] = 4\n" in out, "lending a buffer", out)
+    for args, want in (("=0 =1 =0", "ok"), ("=2047 =1 =3", "ok"),  # the first and last blocks
+                       ("=2047 =2 =0", "E_INVAL"), ("=0 =1 =4", "E_INVAL"), ("=0 =0 =0", "E_INVAL"),
+                       ("=18446744073709551615 =2 =0", "E_INVAL")):
+        out = m.run(f"call 14 PART_READ_BLOCKS {args}")
+        check(f"PART_READ_BLOCKS (8): {want}" in out, f"PART_READ_BLOCKS {args}: expected {want}", out)
+    check("PART_WRITE_BLOCKS (9): E_PERM" in m.run("call 14 PART_WRITE_BLOCKS =0 =1 =0"), "glaze wrote blocks")
+    m.run(f"close {ro}")
+    m.run("shm free")
+    m.run("echo after glaze > /disk/after")
+    check(m.run("cat /disk/after") == "after glaze\n", "diskfs after glaze lent a buffer")
+    m.run("rm /disk/after")
 
 
 def test_disk_fs_restart(m, st):
@@ -439,7 +459,8 @@ def test_disk_fs_restart(m, st):
     restart (test_nvme_restart, before) lost nothing and needed no rewrite;
     and a log that fills compacts onto the disk, which a restart replays."""
     out = m.run("fs disk")
-    check(re.search(r"^since:    0 compactions, 1 disk driver restarts \(nothing lost\)$", out, re.M), "the nvme restart", out)
+    check(re.search(r"^since:    0 compactions, 1 disk driver restarts \(nothing lost\); \d+ block calls, buffer lent 2 times$", out, re.M),
+          "the nvme restart (and the buffer lent to the new driver)", out)
     start = len(m.text())
     check(m.run("fs disk crash").endswith("fs disk crash: E_DEAD\n"), "fs disk crash")
     since(m, start, r"kiln: restarted task 17 'diskfs'")
@@ -674,6 +695,53 @@ def test_spawn_confined(m, st):
                      ("run +31 hello", "E_BADHANDLE")):
         out = m.run(cmd)
         check(out == f"run: hello: {err}\n", f"{cmd!r}: expected {err}", out)
+
+
+def shm_stat(m):
+    f = re.search(r"^shared memory (\d+) objects, (\d+) pages$", m.run("stats"), re.M)
+    check(f, "stats has no shared memory line")
+    return int(f[1]), int(f[2])
+
+
+def test_shm(m, st):
+    """Memory objects: pages two tasks map at once. A handle shares them,
+    read-only without WRITE (writing faults) and not at all without GRANT;
+    the pages go when the last handle and mapping do."""
+    alive = shm_stat(m)  # diskfs's window, lent to the NVMe driver
+    before = free_kib(m)
+    out = m.run("shm new 4")
+    f = re.fullmatch(r"shm: 4 pages in slot (\d+), mapped at 0x600000000\n", out)
+    check(f, "shm new", out)
+    rw = int(f[1])
+    out = m.run("handles")
+    check(re.search(rf"^ *{rw}  memory  0x00000004 .* grant WRITE$", out, re.M), "the memory handle", out)
+    ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} grant"))[1])
+    check(re.search(rf"^ *{ro}  memory  0x00000004 .* grant$", m.run("handles"), re.M), "the read-only copy")
+    out = m.run(f"run +{ro} hello shm")
+    check("hello: shm: 4 pages, read-only, 0 words differ from the pattern\n" in out, "the child's read-only view", out)
+    check(re.search(r"killed: page fault at rip=0x[0-9a-f]+ \(protection violation on write at 0x600000000\)", out)
+          and out.endswith("was killed by a fault\n") and "wrote to it" not in out, "a read-only mapping was written", out)
+    out = m.run(f"run +{rw} hello shm write")
+    check("hello: shm: 4 pages, writable, 0 words differ from the pattern\nhello: shm: marked 4 pages\n" in out
+          and out.endswith("exited with 0\n"), "the child's writable view", out)
+    check(m.run("shm show") == "shm: 0xc0ffee00 0xc0ffee01 0xc0ffee02 0xc0ffee03\n", "glaze sees what the child wrote")
+    out = m.run(f"run +{rw} hello shm unmap")
+    check("hello: shm: unmap ok\n" in out and "after unmapping it" not in out
+          and "(read of unmapped page at 0x600000000)" in out, "a mapping outlived mem_unmap", out)
+    ng = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} WRITE"))[1])
+    check(m.run(f"run +{ng} hello shm") == "run: hello: E_PERM\n", "a memory handle without GRANT was passed")
+    for h in (ro, ng):
+        check(m.run(f"close {h}") == "close: ok\n", "close")
+    check(m.run("shm free") == "shm free: unmap ok, close ok\n", "shm free")
+    check(shm_stat(m) == alive, "an object outlived its handles and mappings")
+    check(free_kib(m) == before, "memory objects leaked")
+    out = m.run("shm churn 600", 60)
+    f = re.fullmatch(r"shm churn: 600 objects; free frames (\d+) -> (\d+), objects (\d+) -> (\d+)\n", out)
+    check(f and f[1] == f[2] and f[3] == f[4] == str(alive[0]), "shm churn", out)
+    for pages in (0, 257):
+        check(m.run(f"shm new {pages}") == "shm new: E_INVAL\n", f"an object of {pages} pages")
+    check(m.run("shm hoard") == "shm hoard: made 8, then E_FULL\n", "the per-task quota")
+    check(shm_stat(m) == alive, "the hoard was left behind")
 
 
 def test_spawn_bad_images(m, st):
@@ -2115,6 +2183,7 @@ TESTS = [
     test_fs_trace,
     test_spawn,
     test_spawn_confined,
+    test_shm,
     test_spawn_bad_images,
     test_jobs,
     test_task_slots,

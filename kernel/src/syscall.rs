@@ -43,6 +43,9 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_HANDLE_MINT => cap::mint(task::current(), a, b, c),
         SYS_HANDLE_DUP => cap::dup(task::current(), a, b),
         SYS_HANDLE_CLOSE => handle_close(a),
+        SYS_MEM_CREATE => cap::mem_create(task::current(), a),
+        SYS_MEM_MAP => cap::mem_map(task::current(), a),
+        SYS_MEM_UNMAP => crate::shm::unmap(task::current(), a),
         SYS_HANDLE_INFO => handle_info(a, b),
         SYS_TRACE => trace_ctl(a, b),
         SYS_TRACE_READ => trace_read(a, b, c),
@@ -566,6 +569,7 @@ fn handle_info(h: u64, uptr: u64) -> u64 {
         Kind::Client => HANDLE_CLIENT,
         Kind::Reply => HANDLE_REPLY,
         Kind::Task => HANDLE_TASK,
+        Kind::Memory => HANDLE_MEMORY,
     };
     let mut protocol = [0u8; 16];
     if matches!(hd.kind, Kind::Owner | Kind::Client) {
@@ -686,6 +690,7 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
 fn sysinfo(uptr: u64) -> u64 {
     let k = task::k();
     let (free, total) = mm::frame_stats();
+    let (mem_objects, mem_pages) = crate::shm::stats();
     let info = SysInfo {
         uptime_ns: arch::now_ns(),
         timer_irqs: k.timer_irqs,
@@ -702,6 +707,8 @@ fn sysinfo(uptr: u64) -> u64 {
         rsdp: crate::acpi::rsdp(),
         sci_irqs: k.sci_irqs,
         spawned: k.spawned,
+        mem_objects,
+        mem_pages,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
@@ -769,6 +776,8 @@ fn spawn(uptr: u64) -> u64 {
         match hd.kind {
             Kind::Client if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
             Kind::Client => {}
+            Kind::Memory if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
+            Kind::Memory => {}
             // Only a run-time endpoint changes hands: a boot endpoint's owner
             // gets it back from the manifest when it restarts.
             Kind::Owner if (hd.object as usize) < cap::BOOT_EPS => return E_PERM,

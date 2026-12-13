@@ -32,6 +32,9 @@ pub enum Kind {
     /// A spawned task: `object` is its slot, `badge` its serial number.
     /// `state` becomes 1 when it ends, with its exit status in `via`.
     Task,
+    /// A memory object (shm.rs): `object` is its number, `badge` its size
+    /// in pages. Each one holds a reference to the object.
+    Memory,
 }
 
 /// `Handle::state` of a task handle whose task has ended.
@@ -376,8 +379,8 @@ const fn filter_client(i: usize, slot: u64) -> Grant {
 /// Reset `tid`'s handle table to what the boot manifest gives it (nothing,
 /// for a spawned task).
 pub fn install_boot_handles(tid: usize) {
+    clear(tid);
     let table = &mut task::k().tasks[tid].handles;
-    *table = [Handle::FREE; MAX_HANDLES];
     for g in MANIFEST.iter().filter(|g| g.tid == tid) {
         table[g.slot as usize] =
             Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge, state: 0, via: 0 };
@@ -385,7 +388,9 @@ pub fn install_boot_handles(tid: usize) {
 }
 
 pub fn clear(tid: usize) {
-    task::k().tasks[tid].handles = [Handle::FREE; MAX_HANDLES];
+    for h in 1..MAX_HANDLES as u64 {
+        free(tid, h);
+    }
 }
 
 /// The handle in slot `h` of `tid`'s table, if there is one.
@@ -397,8 +402,13 @@ pub fn get(tid: usize, h: u64) -> Option<Handle> {
     (hd.kind != Kind::Free).then_some(hd)
 }
 
+/// Empty slot `h` (a memory handle gives up its reference).
 pub fn free(tid: usize, h: u64) {
-    task::k().tasks[tid].handles[h as usize] = Handle::FREE;
+    let slot = &mut task::k().tasks[tid].handles[h as usize];
+    if slot.kind == Kind::Memory {
+        crate::shm::release(slot.object as usize);
+    }
+    *slot = Handle::FREE;
 }
 
 /// May client handle `hd` send `label` now, as a call or a one-way send?
@@ -480,11 +490,12 @@ pub fn alloc(tid: usize, hd: Handle) -> Option<u64> {
 }
 
 /// Check the handles message `msg` from `tid` passes: each nonzero slot must
-/// hold a client handle with `GRANT`. Done before anything is delivered.
+/// hold a client or memory handle with `GRANT`. Done before anything is
+/// delivered.
 pub fn check_pass(tid: usize, msg: &Message) -> Result<(), u64> {
     for &h in msg.handles.iter().filter(|&&h| h != 0) {
         let hd = get(tid, h as u64).ok_or(E_BADHANDLE)?;
-        if hd.kind != Kind::Client {
+        if !matches!(hd.kind, Kind::Client | Kind::Memory) {
             return Err(E_BADHANDLE);
         }
         if hd.rights as u64 & R_GRANT == 0 {
@@ -510,6 +521,9 @@ pub fn transfer(from: usize, to: usize, msg: &mut Message, reply: Option<Handle>
     }
     for slot in msg.handles.iter_mut().filter(|h| **h != 0) {
         let hd = task::k().tasks[from].handles[*slot as usize];
+        if hd.kind == Kind::Memory {
+            crate::shm::hold(hd.object as usize);
+        }
         *slot = put(to, Handle { state: 0, ..hd }) as u32;
     }
     Ok(reply.map_or(0, |r| put(to, r)))
@@ -532,13 +546,47 @@ pub fn mint(tid: usize, h: u64, rights: u64, badge: u64) -> u64 {
     alloc(tid, new).unwrap_or(E_NOSPACE)
 }
 
-/// A copy of client handle `h` with at most `rights` (rights only shrink).
-/// It keeps the badge and starts a fresh protocol session.
+/// A copy of client or memory handle `h` with at most `rights` (rights only
+/// shrink). A client copy keeps the badge and starts a fresh protocol
+/// session.
 pub fn dup(tid: usize, h: u64, rights: u64) -> u64 {
     let Some(hd) = get(tid, h) else { return E_BADHANDLE };
-    if hd.kind != Kind::Client {
+    if !matches!(hd.kind, Kind::Client | Kind::Memory) {
         return E_BADHANDLE;
     }
     let new = Handle { rights: hd.rights & rights as u16, state: 0, ..hd };
-    alloc(tid, new).unwrap_or(E_NOSPACE)
+    match alloc(tid, new) {
+        Some(slot) => {
+            if hd.kind == Kind::Memory {
+                crate::shm::hold(hd.object as usize);
+            }
+            slot
+        }
+        None => E_NOSPACE,
+    }
+}
+
+/// A new memory object of `pages` pages and a handle to it, in `tid`'s
+/// table.
+pub fn mem_create(tid: usize, pages: u64) -> u64 {
+    if !reserve(tid, 1) {
+        return E_NOSPACE;
+    }
+    match crate::shm::create(tid, pages) {
+        Ok(i) => {
+            let rights = (R_GRANT | abi::R_MEM_WRITE) as u16;
+            put(tid, Handle { kind: Kind::Memory, rights, object: i as u16, badge: pages, state: 0, via: 0 })
+        }
+        Err(e) => e,
+    }
+}
+
+/// Map the object behind memory handle `h` into `tid`.
+pub fn mem_map(tid: usize, h: u64) -> u64 {
+    match get(tid, h) {
+        Some(hd) if hd.kind == Kind::Memory => {
+            crate::shm::map(tid, hd.object as usize, hd.rights as u64 & abi::R_MEM_WRITE != 0)
+        }
+        _ => E_BADHANDLE,
+    }
 }

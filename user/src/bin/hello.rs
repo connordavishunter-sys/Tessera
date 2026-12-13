@@ -10,6 +10,11 @@
 //! - `handles`: list the handles it was given;
 //! - `power`: try to reboot through its console handle (it has no right to);
 //! - `spawn`: try to spawn a task (it has no right to);
+//! - `shm [write|unmap]`: map the memory object in slot `H_ARG_NAMES + 1`,
+//!   check glaze's pattern in it, then write to it (with `write`: a mark in
+//!   the second word of each page; without: anywhere, which faults if the
+//!   handle lacks `R_MEM_WRITE`; with `unmap`: unmap it and read it, which
+//!   faults);
 //! - `lookup <name> <text>`: look a service up in the name server and send
 //!   it the text (a pipe is connected to this task's console and gets
 //!   OPEN, DATA, END; a console gets WRITE);
@@ -64,6 +69,7 @@ fn main() {
             core::hint::spin_loop();
         },
         Some("handles") => handles(),
+        Some("shm") => shm(words.next()),
         Some("power") => {
             let mut m = Message::new(CON_REBOOT);
             let r = call(H_ARG_CONSOLE, &mut m);
@@ -144,4 +150,36 @@ fn simple(h: u64, label: u64, data: &[u8]) -> u64 {
     m.set_bytes(data);
     let r = call(h, &mut m);
     if is_err(r) { r } else { m.label }
+}
+
+fn shm(how: Option<&str>) {
+    let h = H_ARG_NAMES + 1;
+    let mut hi = HandleInfo::default();
+    if handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY {
+        return println!("hello: shm: no memory handle in slot {}", h);
+    }
+    let va = mem_map(h);
+    if is_err(va) {
+        return println!("hello: shm: map: {}", err_name(va));
+    }
+    let pages = hi.badge;
+    let words = pages * 512;
+    let p = va as *mut u64;
+    let bad = (0..words).filter(|&i| unsafe { p.add(i as usize).read_volatile() } != mem_pattern(pages, i)).count();
+    let rw = if hi.rights & R_MEM_WRITE != 0 { "writable" } else { "read-only" };
+    println!("hello: shm: {} pages, {}, {} words differ from the pattern", pages, rw, bad);
+    if how == Some("unmap") {
+        println!("hello: shm: unmap {}", err_name(mem_unmap(va)));
+        let w = unsafe { p.read_volatile() };
+        println!("hello: shm: read {:#x} after unmapping it", w);
+    } else if how == Some("write") {
+        for n in 0..pages as usize {
+            unsafe { p.add(n * 512 + 1).write_volatile(0xC0FF_EE00 + n as u64) };
+        }
+        println!("hello: shm: marked {} pages", pages);
+    } else {
+        println!("hello: shm: writing to it");
+        unsafe { p.write_volatile(0) };
+        println!("hello: shm: wrote to it");
+    }
 }

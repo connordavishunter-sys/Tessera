@@ -17,6 +17,7 @@
 
 #[macro_use]
 mod serial;
+mod shm;
 mod arch;
 mod acpi;
 mod cap;

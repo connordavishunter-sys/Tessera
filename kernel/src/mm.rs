@@ -267,6 +267,21 @@ pub fn unmap_kernel_page(va: u64) {
     arch::invlpg(va);
 }
 
+/// Unmap one 4 KiB page of a user address space (the current one: the TLB
+/// entry is dropped here, and there is one CPU). The frame is not freed.
+pub fn unmap_user_page(pml4: u64, va: u64) {
+    let mut t = pml4;
+    for shift in [39u64, 30, 21] {
+        let e = table(t)[((va >> shift) & 511) as usize];
+        if e & PTE_P == 0 || e & PTE_PS != 0 {
+            return;
+        }
+        t = e & ADDR;
+    }
+    table(t)[((va >> 12) & 511) as usize] = 0;
+    arch::invlpg(va);
+}
+
 /// Is `[ptr, ptr+len)` user-accessible (and writable, if asked) in `pml4`?
 pub fn user_range_ok(pml4: u64, ptr: u64, len: u64, write: bool) -> bool {
     let Some(end) = ptr.checked_add(len) else { return false };

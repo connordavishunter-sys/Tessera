@@ -213,6 +213,26 @@ pub const SYS_TASK_ARGS: u64 = 35;
 /// the loader read (`\kiln\initrd.img`); returns how many (0 at the end, or
 /// without one). Anyone may read it: it holds only what the build put there.
 pub const SYS_INITRD_READ: u64 = 36;
+/// `mem_create(pages)`: a memory object of `pages` zeroed pages (at most
+/// `MEM_MAX_PAGES`; a task may have `MEM_OBJECTS` alive), and a handle to it (`HANDLE_MEMORY`, with `R_GRANT`
+/// and `R_MEM_WRITE`). Pass the handle in a message, or `handle_dup` it
+/// without `R_MEM_WRITE` to share it read-only; the pages are freed when
+/// the last handle and the last mapping are gone.
+pub const SYS_MEM_CREATE: u64 = 37;
+/// `mem_map(h)`: map the memory object behind `h` into the caller (in its
+/// own 4 GiB shared-memory window), writable only with `R_MEM_WRITE`, and
+/// never executable. Returns the address. A task may have up to
+/// `MEM_MAPS` mappings.
+pub const SYS_MEM_MAP: u64 = 38;
+/// `mem_unmap(va)`: remove the mapping `mem_map` returned at `va`.
+pub const SYS_MEM_UNMAP: u64 = 39;
+/// Largest memory object: 1 MiB.
+pub const MEM_MAX_PAGES: u64 = 256;
+/// Mappings a task may hold at once.
+pub const MEM_MAPS: usize = 8;
+/// Objects a task may have made that are still alive (`mem_create` then
+/// fails with `E_FULL`).
+pub const MEM_OBJECTS: usize = 8;
 /// Most a task can get from `mem_alloc`.
 pub const HEAP_MAX: u64 = 64 << 20;
 pub const POWER_RESET: u64 = 0;
@@ -310,8 +330,8 @@ pub struct SpawnArgs {
     pub name: [u8; 16],
     pub args_len: u64,
     pub args: [u8; ARGS_MAX],
-    /// Slots in the caller's table (0: none). A client handle needs
-    /// `R_GRANT` and is copied; an owner handle of an endpoint made with
+    /// Slots in the caller's table (0: none). A client or memory handle
+    /// needs `R_GRANT` and is copied; an owner handle of an endpoint made with
     /// `ep_create` is moved, so the child receives on it.
     pub handles: [u32; SPAWN_HANDLES],
     pub flags: u64,
@@ -447,6 +467,9 @@ pub struct SysInfo {
     pub sci_irqs: u64,
     /// Tasks spawned since boot.
     pub spawned: u64,
+    /// Memory objects (`mem_create`) alive, and the pages they hold.
+    pub mem_objects: u64,
+    pub mem_pages: u64,
 }
 
 /// Framebuffer mapping returned to the console driver.
@@ -477,6 +500,9 @@ pub const HANDLE_CLIENT: u64 = 2;
 pub const HANDLE_REPLY: u64 = 3;
 /// Names a spawned task: wait for it to end, or end it.
 pub const HANDLE_TASK: u64 = 4;
+/// Names a memory object (`mem_create`): map it. `HandleInfo::badge` is
+/// its size in pages, `object` its number.
+pub const HANDLE_MEMORY: u64 = 5;
 
 pub fn handle_kind_name(k: u64) -> &'static str {
     match k {
@@ -485,6 +511,7 @@ pub fn handle_kind_name(k: u64) -> &'static str {
         HANDLE_CLIENT => "client",
         HANDLE_REPLY => "reply",
         HANDLE_TASK => "task",
+        HANDLE_MEMORY => "memory",
         _ => "?",
     }
 }
@@ -498,6 +525,8 @@ pub const R_GRANT: u64 = 1 << 4;
 /// May turn tracing of the endpoint on and off and read its trace
 /// (`trace`, `trace_read`): every message to it, from every client.
 pub const R_TRACE: u64 = 1 << 5;
+/// A memory handle's: may map the object writable.
+pub const R_MEM_WRITE: u64 = 1 << 8;
 /// All protocol rights (the high 8 bits).
 pub const R_PROTOCOL: u64 = 0xFF00;
 /// Rights a client handle can have (what `handle_mint` accepts).
@@ -1049,10 +1078,29 @@ pub const DISK_PART_READ: u64 = 5;
 /// Write `data` (one whole piece) to piece `args[0]` of the kiln
 /// partition; on the medium when the reply comes. Needs `R_DISK_WRITE`.
 pub const DISK_PART_WRITE: u64 = 6;
+/// Lend the driver a buffer for whole blocks: the memory object in
+/// `handles[0]` (writable, at most `DISK_BUF_PAGES` pages), kept for this
+/// client's badge until it lends another or the driver restarts. Replies
+/// `args[0]` = its size in blocks.
+pub const DISK_PART_BUF: u64 = 7;
+/// Read `args[1]` blocks (`DISK_BLOCK` bytes each) of the kiln partition,
+/// from block `args[0]`, into the buffer at block `args[2]`. E_INVAL if
+/// either range runs past its end, E_BADHANDLE if this client has lent no
+/// buffer (since the driver last started: lend it again and retry).
+pub const DISK_PART_READ_BLOCKS: u64 = 8;
+/// Write `args[1]` blocks from the buffer at block `args[2]` to the kiln
+/// partition from block `args[0]`: on the medium when the reply comes.
+/// Each block is written whole or not at all. Needs `R_DISK_WRITE`.
+pub const DISK_PART_WRITE_BLOCKS: u64 = 9;
+/// The unit of `DISK_PART_READ_BLOCKS` and `DISK_PART_WRITE_BLOCKS`.
+pub const DISK_BLOCK: usize = 4096;
+/// The largest buffer: 256 KiB.
+pub const DISK_BUF_PAGES: u64 = 64;
 pub const R_DISK_WRITE: u64 = 1 << 8;
 
 /// Reads and writes are replayed after a restart (writing a piece twice is
-/// writing it once); CRASH is not.
+/// writing it once; a block call the new driver has no buffer for fails
+/// with E_BADHANDLE, and the client lends it again); CRASH and BUF are not.
 pub const PROTO_DISK: Protocol = Protocol {
     name: "disk",
     states: &["ready"],
@@ -1063,6 +1111,9 @@ pub const PROTO_DISK: Protocol = Protocol {
         ("PART_INFO", DISK_PART_INFO),
         ("PART_READ", DISK_PART_READ),
         ("PART_WRITE", DISK_PART_WRITE),
+        ("PART_BUF", DISK_PART_BUF),
+        ("PART_READ_BLOCKS", DISK_PART_READ_BLOCKS),
+        ("PART_WRITE_BLOCKS", DISK_PART_WRITE_BLOCKS),
     ],
     rules: &[
         rule(0, DISK_LIST, OP_CALL | OP_REPLAY, 0, 0),
@@ -1071,6 +1122,9 @@ pub const PROTO_DISK: Protocol = Protocol {
         rule(0, DISK_PART_INFO, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, DISK_PART_READ, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, DISK_PART_WRITE, OP_CALL | OP_REPLAY, R_DISK_WRITE, 0),
+        rule(0, DISK_PART_BUF, OP_CALL, 0, 0),
+        rule(0, DISK_PART_READ_BLOCKS, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, DISK_PART_WRITE_BLOCKS, OP_CALL | OP_REPLAY, R_DISK_WRITE, 0),
     ],
 };
 

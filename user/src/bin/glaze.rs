@@ -185,6 +185,7 @@ fn run(cmdline: &str) {
         "timeout" => timeouts(),
         "spin" => spin(parts.next().and_then(|s| s.parse().ok()).unwrap_or(100)),
         "handles" => handles(),
+        "shm" => shm_cmd(parts),
         "call" => raw(true, parts),
         "dup" => dup(parts),
         "mint" => mint(parts),
@@ -470,6 +471,7 @@ fn stats() {
         si.table_frames * 4
     );
     println!("dma pool      {} of {} pages in use", si.dma_used, si.dma_pages);
+    println!("shared memory {} objects, {} pages", si.mem_objects, si.mem_pages);
     println!("ctx switches  {}", si.ctx_switches);
     println!("ipc messages  {}", si.ipc_messages);
     println!("syscalls      {}", si.syscalls);
@@ -592,11 +594,12 @@ fn handle_state(h: u64) -> &'static str {
 fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     let op = if is_call { "call" } else { "send" };
     let (Some(h), Some(label)) = (args.next().and_then(|s| s.parse::<u64>().ok()), args.next()) else {
-        println!("usage: {} <slot> <label> [timeout ms] [=arg] [+slot ...] [text]", op);
+        println!("usage: {} <slot> <label> [timeout ms] [=arg ...] [+slot ...] [text]", op);
         return;
     };
     let mut ms = 1000;
-    let mut arg = 0;
+    let mut arg = [0u64; 4];
+    let mut nargs = 0;
     let mut pass = [0u32; 2];
     let mut npass = 0;
     let mut text = [0u8; MSG_DATA];
@@ -610,7 +613,12 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
             pass[npass] = slot;
             npass += 1;
         } else if let Some(n) = a.strip_prefix('=').and_then(|s| s.parse().ok()) {
-            arg = n;
+            if nargs == 4 {
+                println!("{}: at most four arguments", op);
+                return;
+            }
+            arg[nargs] = n;
+            nargs += 1;
         } else if let (Ok(n), 0) = (a.parse(), ntext) {
             ms = n;
         } else {
@@ -635,7 +643,7 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     let name = proto.and_then(|p| p.label_name(l)).unwrap_or("?");
     let mut m = Message::new(l);
     m.handles = pass;
-    m.args[0] = arg;
+    m.args = arg;
     m.set_bytes(&text[..ntext]);
     let r = if is_call { call_timeout(h, &mut m, ms) } else { send_timeout(h, &m, ms) };
     let res = if r == 0 && is_call { m.label } else { r };
@@ -758,6 +766,9 @@ fn handles() {
             if p == proto && hi.rights & bit != 0 {
                 print!(" {}", name);
             }
+        }
+        if hi.kind == HANDLE_MEMORY && hi.rights & R_MEM_WRITE != 0 {
+            print!(" WRITE");
         }
         println!();
     }
@@ -2180,5 +2191,112 @@ impl PathBuf {
     }
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+/// The memory object `shm new` made: its handle, address and size.
+struct Shm(core::cell::UnsafeCell<(u64, u64, u64)>);
+unsafe impl Sync for Shm {}
+static SHM: Shm = Shm(core::cell::UnsafeCell::new((0, 0, 0)));
+
+/// `shm new <pages>`: make a memory object, map it and fill it with the
+/// pattern `hello shm` checks. `shm show`: the second word of each page
+/// (where `hello shm write` leaves a mark). `shm free`: unmap and close it.
+/// `shm churn <n>`: make, map, write, unmap and close n objects, and check
+/// nothing is left behind. `shm hoard`: make objects until refused.
+fn shm_cmd(mut parts: core::str::SplitWhitespace) {
+    let m = unsafe { &mut *SHM.0.get() };
+    match parts.next() {
+        Some("new") => {
+            let pages = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+            if m.0 != 0 {
+                return println!("shm: already have one (shm free first)");
+            }
+            let h = mem_create(pages);
+            if is_err(h) {
+                return println!("shm new: {}", err_name(h));
+            }
+            let va = mem_map(h);
+            if is_err(va) {
+                handle_close(h);
+                return println!("shm new: map: {}", err_name(va));
+            }
+            let p = va as *mut u64;
+            for i in 0..pages * 512 {
+                unsafe { p.add(i as usize).write_volatile(mem_pattern(pages, i)) };
+            }
+            *m = (h, va, pages);
+            println!("shm: {} pages in slot {}, mapped at {:#x}", pages, h, va);
+        }
+        Some("show") if m.0 != 0 => {
+            print!("shm:");
+            for n in 0..m.2 as usize {
+                print!(" {:#x}", unsafe { (m.1 as *const u64).add(n * 512 + 1).read_volatile() });
+            }
+            println!();
+        }
+        Some("free") if m.0 != 0 => {
+            let u = mem_unmap(m.1);
+            let c = handle_close(m.0);
+            *m = (0, 0, 0);
+            println!("shm free: unmap {}, close {}", err_name(u), err_name(c));
+        }
+        Some("churn") => {
+            let n: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(100);
+            let mut before = SysInfo::default();
+            sysinfo(&mut before);
+            for i in 0..n {
+                let pages = 1 + i % MEM_MAX_PAGES;
+                let h = mem_create(pages);
+                if is_err(h) {
+                    return println!("shm churn: round {}: {}", i, err_name(h));
+                }
+                let va = mem_map(h);
+                if is_err(va) {
+                    handle_close(h);
+                    return println!("shm churn: round {}: map: {}", i, err_name(va));
+                }
+                let p = va as *mut u64;
+                let last = pages * 512 - 1;
+                unsafe {
+                    if p.read_volatile() != 0 || p.add(last as usize).read_volatile() != 0 {
+                        println!("shm churn: round {}: a new object was not zeroed", i);
+                    }
+                    p.write_volatile(i);
+                    p.add(last as usize).write_volatile(i);
+                }
+                // Close first: the mapping keeps the object alive.
+                handle_close(h);
+                if unsafe { p.read_volatile() } != i {
+                    println!("shm churn: round {}: the object went with its handle", i);
+                }
+                mem_unmap(va);
+            }
+            let mut after = SysInfo::default();
+            sysinfo(&mut after);
+            println!(
+                "shm churn: {} objects; free frames {} -> {}, objects {} -> {}",
+                n, before.free_frames, after.free_frames, before.mem_objects, after.mem_objects
+            );
+        }
+        Some("hoard") => {
+            let mut hs = [0u64; 16];
+            let mut n = 0;
+            let mut why = 0;
+            while n < hs.len() {
+                let h = mem_create(1);
+                if is_err(h) {
+                    why = h;
+                    break;
+                }
+                hs[n] = h;
+                n += 1;
+            }
+            for &h in &hs[..n] {
+                handle_close(h);
+            }
+            println!("shm hoard: made {}, then {}", n, if why == 0 { "stopped" } else { err_name(why) });
+        }
+        _ => println!("usage: shm new <pages> | show | free | churn <n> | hoard"),
     }
 }

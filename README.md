@@ -243,12 +243,24 @@ driver's death releases the controller and the restarted driver resets it
 and reads the table again, `disk_fs` the volume on the kiln partition
 (files, a program copied there and run from it, `/diskette` staying on the
 ramdisk, the driver counting its writes, glaze's own handle to the driver
-refused `PART_WRITE`, and a piece past the partition's end refused),
-`disk_fs_restart` that the disk fs restarts from the disk, that the
-driver's restart cost it nothing, and that 17000 overwrites compact its
+refused `PART_WRITE`, a piece past the partition's end refused, and whole
+blocks read through a buffer glaze lends, with a block past either end, a
+read-only buffer and block writes refused, and diskfs's own buffer
+unaffected), `disk_fs_restart` that the disk fs restarts from the disk,
+that the driver's restart cost it nothing but lending its buffer again,
+and that 17000 overwrites compact its
 log onto the disk and survive another restart, and `nvme_unchanged` that
 the image, which QEMU would let the driver write anywhere, is byte for byte
 what the harness made outside the kiln partition.
+
+The main suite's `shm` test shares a memory object between glaze and
+spawned tasks: a child given a read-only copy of the handle sees glaze's
+pattern and faults when it writes, one given the writable handle leaves
+marks glaze sees, one that unmaps it faults when it reads it, and a handle
+without `GRANT` can't be passed. When the last handle and mapping are
+gone the object is too, and 600 objects made, mapped and dropped leave
+free memory where it was; sizes of 0 and 257 pages and a ninth object
+from one task are refused.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -335,14 +347,15 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `start [+h…] <prog> [args]`, `jobs`, `wait <job> [ms]`, `kill <job>` | the same without waiting: the task becomes a job, which `jobs` lists (running or how it ended), `wait` waits for and `kill` ends |
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
 | `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
-| `stats` | uptime, timer interrupts, free memory, context switches, IPC and syscall counts, tasks spawned |
+| `stats` | uptime, timer interrupts, free memory, memory objects, context switches, IPC and syscall counts, tasks spawned |
+| `shm new <pages>`, `shm show`, `shm free`, `shm churn <n>`, `shm hoard` | a memory object: make one, map it and fill it with a pattern (`run +<slot> hello shm` checks it in a child, `hello shm write` marks each page, which `show` shows), unmap and close it; `churn` makes, maps and drops `n` and checks free memory; `hoard` makes them until the kernel refuses |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
-| `call <h> <label> [ms] [=n] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with `args[0] = n`, passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
+| `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
 | `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme and diskfs endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
@@ -377,6 +390,7 @@ kernel/  the microkernel
   src/trap.s      interrupt stubs, trap_return, switch_context
   src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks
+  src/shm.rs      memory objects: shared pages, their references and mappings
   src/task.rs     tasks, round-robin scheduler, KX loading, spawning, death and restart
   src/syscall.rs  system calls and synchronous IPC
   src/cap.rs      handles, endpoints (boot and run-time) and the boot manifest
@@ -395,7 +409,8 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   ramdisk.rs  4 MiB of memory as a block device (task 12)
   fs.rs       the fs server (task 13): abi::fs over the fs protocol, its log on the ramdisk;
               also the disk fs (task 17), its log on the disk's kiln partition
-  nvme.rs     the NVMe driver (task 14): Identify, the GPT, reads, and writes to the kiln partition
+  nvme.rs     the NVMe driver (task 14): Identify, the GPT, reads, and writes to the kiln partition,
+              in pieces or whole blocks through buffers its clients lend it
   names.rs    the name server (task 15)
   init.rs     init (task 16): starts the services /etc/init lists
   hello.rs    not a boot program: it lives in the initial ramdisk, for run and start
@@ -543,7 +558,7 @@ struct definitions. It does the following:
 | 10 | `sleep(ms)` | blocks for at least `ms` milliseconds (0: yields; `TIMEOUT_NEVER`: for good) |
 | 11 | `ep_create(protocol)` | a new endpoint speaking `PROTOCOLS[protocol]`, and an owner handle to it; it dies with its owner |
 | 12 | `handle_mint(owner, rights, badge)` | a client handle for the owner's endpoint, in the caller's table; needs `mint` |
-| 13 | `handle_dup(h, rights)` | a copy of client handle `h` with at most `rights` |
+| 13 | `handle_dup(h, rights)` | a copy of client or memory handle `h` with at most `rights` |
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
 | 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed; whether an endpoint's owner is gone for good, or a task has ended and how |
 | 16 | `trace(h, on)` | turns tracing of `h`'s endpoint on or off; needs `trace`. Returns whether it was on |
@@ -563,6 +578,9 @@ struct definitions. It does the following:
 | 34 | `task_kill(h)` | ends the task behind `h` |
 | 35 | `task_args(buf, len)` | the argument string the caller was spawned with |
 | 36 | `initrd_read(offset, buf, len)` | bytes of the initial ramdisk image; anyone |
+| 37 | `mem_create(pages)` | a memory object of up to 256 zeroed pages, and a handle to it with `grant` and `WRITE` (see Shared memory) |
+| 38 | `mem_map(h)` | maps the object behind memory handle `h`, writable only with `WRITE`, never executable; returns its address |
+| 39 | `mem_unmap(va)` | removes that mapping |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -591,7 +609,8 @@ through them:
   the message came from a `call`, and `reply` uses it up. If the caller timed
   out or died in the meantime, `reply` gets `E_NOT_WAITING`, and a reply
   handle nobody answers is reclaimed when the table fills up;
-- a *task* handle names a task its holder spawned (see Spawning tasks).
+- a *task* handle names a task its holder spawned (see Spawning tasks);
+- a *memory* handle names a memory object (see Shared memory).
 
 Each handle also carries rights: `send`, `call`, `recv`, `mint`, `grant` and
 `trace` (see below), plus up to eight protocol rights such as the console's `POWER` (reboot and
@@ -611,8 +630,8 @@ working. `call 2 CRASH` makes the ping server fault, to try it.
 An owner can *mint* client handles for its endpoint, each with its own badge
 and rights. Any client handle can be copied with *dup*, but rights only
 shrink: glaze can make a console handle without `POWER`, and nobody can add
-it back. A message passes up to two client handles in `handles`: each needs
-`grant`. The kernel copies them into the receiver's table and rewrites the
+it back. A message passes up to two client (or memory) handles in
+`handles`: each needs `grant`. The kernel copies them into the receiver's table and rewrites the
 slots to the receiver's numbers. The sender keeps its own handle. Delivery is
 all or nothing: if the receiver's table can't take every passed handle plus
 the reply handle, the message fails with `E_NOSPACE` and nothing is copied. A
@@ -694,8 +713,8 @@ a pipeline. `trace` shows a pipeline's calls nested stage by stage.
 can start at run time. `spawn` takes a KX image from the caller's memory
 (the kernel validates it and loads it at a random base, as it does a boot
 program), a name, an argument string and up to eight of the caller's
-handles, which go into the new task's slots 1 to 8. A client handle must
-carry `GRANT` and is copied; an owner handle of an endpoint made at run time
+handles, which go into the new task's slots 1 to 8. A client or memory
+handle must carry `GRANT` and is copied; an owner handle of an endpoint made at run time
 is moved, so the new task receives on it. Nothing else reaches it: a
 spawned task is never a driver, a PCI or ACPI task, and may spawn only if
 its spawner may and asks. It goes into one of slots 18 to 32 (the boot
@@ -712,6 +731,22 @@ blocked on it gets `E_DEAD`, as does anyone who sends to it later, and
 `handle_info` reports it dead. Its slot (16 to 63) is reused only once no
 handle names it, so a handle to a dead endpoint can't come to reach a new
 one; slots are handed out round robin, so reuse comes late anyway.
+
+**Shared memory.** Messages carry 192 bytes; for more, two tasks share
+pages. `mem_create` makes a *memory object* of up to 256 zeroed pages and
+a memory handle to it, with `grant` and `WRITE`. The handle is passed in
+messages and to spawned tasks like a client handle (it needs `grant`), and
+`handle_dup` narrows it: without `WRITE`, `mem_map` maps the object
+read-only, and a write to it faults. Mappings are never executable, and
+each of a task's 8 mapping slots has a fixed place (`0x600000000` plus 2
+MiB per slot, so running off the end of an object faults). The kernel
+counts references: one per handle, wherever it is, and one per mapping.
+The pages go back when the last of them does, so a mapping keeps working
+after its handle is closed, and nothing is freed while anyone can still
+reach it. A task's mappings are dropped when it dies, and its handles
+with its table. Each task may have 8 objects alive that it made, wherever
+their handles went, so no task can fill the kernel's table of 64. `stats`
+counts objects and their pages.
 
 Programs come from the file system. The build makes an *initial ramdisk*,
 a kiln volume holding `/bin/hello.kx`, `/bin/filter.kx` and `/etc/init`;
@@ -1008,6 +1043,22 @@ restarts, the disk fs writes nothing back (the disk, unlike the ramdisk,
 still holds the log; it says so, `BLK_PERSISTENT`), and a write the driver
 died doing is replayed to the new one by the kernel.
 
+Pieces of 128 bytes in 192-byte messages would make mounting a long log
+slow, so the disk fs moves whole 4 KiB blocks instead, through shared
+memory. It lends the driver a memory object of 16 pages
+(`DISK_PART_BUF`); `DISK_PART_READ_BLOCKS` and `DISK_PART_WRITE_BLOCKS`
+then name blocks of the partition and of that buffer, and the driver
+copies between the buffer and its DMA page, one command per block (a
+block is written whole or not at all). The buffer is a window onto 16
+blocks of the partition: mounting reads the log 16 blocks a call, and a
+piece write changes the piece in the window and writes its block back.
+Replaying 2195 records takes 9 calls and about 4 ms under KVM. The driver
+keeps one buffer per client badge and maps only writable objects of up to
+64 pages, so glaze, which can lend one too and read blocks with it,
+can't make diskfs's reads land in, or its writes come from, memory glaze
+chose. A restarted driver has no buffers: a block call answers
+`E_BADHANDLE`, and the disk fs lends its buffer again and retries.
+
 **Fault isolation.** A user exception never takes the kernel down. The
 kernel logs it, marks the task a zombie and fails calls waiting for its
 reply with `E_DEAD`, or queues them for replay. Then, on another task's stack, it frees the address
@@ -1086,6 +1137,11 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   Programs come from the initial ramdisk the build makes, or files written
   later, on `/disk` too. WebAssembly modules run in
   the one `wasm` server, one at a time, without floats or tables.
+- Shared memory: objects of up to 1 MiB (256 pages), 64 in the system
+  and 8 alive per creating task, up to 8 mappings per task; no resizing,
+  no mapping part of an object, and no way to take a mapping away from a
+  task that has it (a driver keeps a lent buffer until it is lent another
+  or restarts).
 - RAM must lie below 4 GiB, the size of the direct map. (The framebuffer
   may be anywhere.)
 - User programs can't use SSE: the targets are soft-float, so the kernel never

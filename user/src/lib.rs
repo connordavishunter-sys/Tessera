@@ -363,3 +363,24 @@ pub mod files {
         Ok(off)
     }
 }
+
+/// A memory object of `pages` zeroed pages; returns a handle to it (with
+/// `R_GRANT` and `R_MEM_WRITE`) or an error.
+pub fn mem_create(pages: u64) -> u64 {
+    syscall(SYS_MEM_CREATE, pages, 0)
+}
+
+/// Map the memory object behind handle `h`; returns its address or an error.
+pub fn mem_map(h: u64) -> u64 {
+    syscall(SYS_MEM_MAP, h, 0)
+}
+
+pub fn mem_unmap(va: u64) -> u64 {
+    syscall(SYS_MEM_UNMAP, va, 0)
+}
+
+/// The test pattern glaze's `mem` command and `hello shm` agree on: word
+/// `i` of an object of `pages` pages.
+pub fn mem_pattern(pages: u64, i: u64) -> u64 {
+    (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pages
+}
