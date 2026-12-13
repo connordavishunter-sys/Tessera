@@ -6,18 +6,18 @@ use abi::fs::*;
 use std::alloc::{Layout, alloc_zeroed};
 use std::process::Command;
 
-struct MemDisk(Vec<[u8; PIECE]>);
+struct MemDisk(Vec<Block>);
 
 impl Disk for MemDisk {
-    fn pieces(&mut self) -> u64 {
+    fn blocks(&mut self) -> u64 {
         self.0.len() as u64
     }
-    fn read(&mut self, piece: u64, buf: &mut [u8; PIECE]) -> Result<(), u64> {
-        *buf = self.0[piece as usize];
+    fn read(&mut self, block: u64, out: &mut Block) -> Result<(), u64> {
+        *out = self.0[block as usize];
         Ok(())
     }
-    fn write(&mut self, piece: u64, buf: &[u8; PIECE]) -> Result<(), u64> {
-        self.0[piece as usize] = *buf;
+    fn write(&mut self, first: u64, data: &[Block]) -> Result<(), u64> {
+        self.0[first as usize..first as usize + data.len()].copy_from_slice(data);
         Ok(())
     }
 }
@@ -29,8 +29,8 @@ fn volume() -> Box<Volume> {
 /// The image as the ramdisk holds it: copied to the start of a zeroed
 /// device of `size` bytes.
 fn device(image: &[u8], size: usize) -> MemDisk {
-    let mut d = MemDisk(vec![[0; PIECE]; size / PIECE]);
-    for (i, chunk) in image.chunks(PIECE).enumerate() {
+    let mut d = MemDisk(vec![[0; BLOCK]; size / BLOCK]);
+    for (i, chunk) in image.chunks(BLOCK).enumerate() {
         d.0[i][..chunk.len()].copy_from_slice(chunk);
     }
     d
@@ -47,10 +47,10 @@ fn scratch(name: &str) -> std::path::PathBuf {
     d
 }
 
-fn read_all(v: &Volume, path: &str) -> Vec<u8> {
+fn read_all(v: &mut Volume, d: &mut MemDisk, path: &str) -> Vec<u8> {
     let ino = v.walk(ROOT, path.as_bytes()).unwrap_or_else(|e| panic!("{path}: {}", abi::err_name(e)));
     let mut out = vec![0; v.stat(ino).unwrap().size as usize];
-    let n = v.read(ino, 0, &mut out).unwrap();
+    let n = v.read(d, ino, 0, &mut out).unwrap();
     assert_eq!(n, out.len());
     out
 }
@@ -65,24 +65,25 @@ fn builds_a_volume_that_mounts() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let image = std::fs::read(d.join("img")).unwrap();
     // Trimmed: the empty rest of the 4 MiB device isn't in the file.
-    assert!(image.len() < 64 << 10 && image.len() % PIECE == 0, "image is {} bytes", image.len());
+    assert!(image.len() < 128 << 10 && image.len() % BLOCK == 0, "image is {} bytes", image.len());
 
     let mut dev = device(&image, 4 << 20);
     let mut v = volume();
     v.mount(&mut dev).unwrap();
     let i = v.info();
     assert!(!i.formatted, "mounting made a new volume instead of reading the image");
+    assert_eq!(i.replayed, 0, "it ends with a checkpoint");
     assert_eq!((i.files, i.dirs), (3, 4)); // bin, etc, etc/deep, etc/deep/er
-    assert_eq!(read_all(&v, "bin/prog.kx"), big);
-    assert_eq!(read_all(&v, "etc/init"), b"shout pipe filter upper\n");
-    assert_eq!(read_all(&v, "etc/deep/er/copy"), b"shout pipe filter upper\n");
+    assert_eq!(read_all(&mut v, &mut dev, "bin/prog.kx"), big);
+    assert_eq!(read_all(&mut v, &mut dev, "etc/init"), b"shout pipe filter upper\n");
+    assert_eq!(read_all(&mut v, &mut dev, "etc/deep/er/copy"), b"shout pipe filter upper\n");
     // It is an ordinary volume: it takes writes and mounts again after.
     let f = v.create(&mut dev, ROOT, b"new", KIND_FILE).unwrap();
     v.write(&mut dev, f, 0, b"more").unwrap();
     let mut again = volume();
     again.mount(&mut dev).unwrap();
-    assert_eq!(read_all(&again, "new"), b"more");
-    assert_eq!(read_all(&again, "bin/prog.kx"), big);
+    assert_eq!(read_all(&mut again, &mut dev, "new"), b"more");
+    assert_eq!(read_all(&mut again, &mut dev, "bin/prog.kx"), big);
 }
 
 #[test]
@@ -91,7 +92,7 @@ fn only_mounts_on_a_device_of_its_size() {
     std::fs::write(d.join("f"), b"x").unwrap();
     assert!(mkvol(&d, &["-o", "img", "f=/f"]).status.success());
     let image = std::fs::read(d.join("img")).unwrap();
-    // On a device of another size the superblock doesn't match: a new
+    // On a device of another size the checkpoint doesn't match: a new
     // volume is made, which holds nothing.
     let mut dev = device(&image, 2 << 20);
     let mut v = volume();
@@ -103,10 +104,20 @@ fn only_mounts_on_a_device_of_its_size() {
 #[test]
 fn refuses_what_does_not_fit() {
     let d = scratch("refuse");
-    std::fs::write(d.join("huge"), vec![1u8; FILE_MAX as usize + 1]).unwrap();
+    // Bigger than the device.
+    std::fs::write(d.join("huge"), vec![1u8; 5 << 20]).unwrap();
     let out = mkvol(&d, &["-o", "img", "huge=/bin/huge"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("/bin/huge"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("/bin/huge") && err.contains("E_FULL"), "{err}");
+    // A big file fits on a big enough device.
+    let out = mkvol(&d, &["-o", "img", "--size", "16777216", "huge=/bin/huge"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = std::fs::read(d.join("img")).unwrap();
+    let mut dev = device(&image, 16 << 20);
+    let mut v = volume();
+    v.mount(&mut dev).unwrap();
+    assert_eq!(read_all(&mut v, &mut dev, "bin/huge"), vec![1u8; 5 << 20]);
     let out = mkvol(&d, &["-o", "img", "huge=relative"]);
     assert!(!out.status.success());
     let out = mkvol(&d, &["-o", "img", "missing=/x"]);

@@ -1,15 +1,20 @@
-//! The ramdisk: 4 MiB of memory served as a block device (`PROTO_BLOCK`),
-//! one 128-byte piece per message. It holds the file system's log, so the
-//! fs server can die and come back without losing anything. What it holds
-//! is RAM: it is gone when the ramdisk itself restarts (or the machine
-//! does), and the fs server then writes the volume back from its memory.
+//! The ramdisk: 4 MiB of memory served as a block device (`PROTO_BLOCK`).
+//! It holds the file system's log.
+//!
+//! The storage is `OBJECTS` memory objects of 1 MiB. The fs server asks
+//! for handles to them (`BLK_STORAGE`) and maps them, and from then on
+//! reads and writes the device as memory, with no message per block. Its
+//! references keep the storage alive when the ramdisk dies, and it gives
+//! them to the new ramdisk (`BLK_ADOPT`), which serves the same bytes: a
+//! ramdisk restart loses nothing. Only the fs server dying as well (or
+//! the machine) loses them.
 //!
 //! It starts out holding the initial ramdisk image the loader read
 //! (`\kiln\initrd.img`, a volume the build made with the programs and
-//! `/etc/init`), or nothing.
+//! `/etc/init`), or nothing. Glaze reads it a piece at a time.
 //!
-//! Only the fs server may write (`R_BLK_WRITE`, checked by the kernel);
-//! glaze may read and crash it.
+//! Only the fs server may write or take the storage (`R_BLK_WRITE`,
+//! checked by the kernel); glaze may read and crash it.
 #![no_std]
 #![no_main]
 
@@ -18,41 +23,86 @@ use ulib::*;
 
 ulib::entry!(main);
 
-const SIZE: usize = 4 << 20;
+const OBJECTS: usize = 4;
+const OBJECT: usize = BLK_OBJECT_PAGES as usize * 4096;
+const SIZE: usize = OBJECTS * OBJECT;
 const PIECES: u64 = (SIZE / PIECE) as u64;
 
-fn main() {
-    let base = mem_alloc((SIZE / 4096) as u64);
-    if is_err(base) {
-        // Without memory there is no disk: answer every call with the error.
-        serve(None, base);
+/// The storage: a handle to each object and where it is mapped.
+struct Storage {
+    h: [u64; OBJECTS],
+    va: [u64; OBJECTS],
+}
+
+impl Storage {
+    /// `n` bytes at `at`, which don't cross an object's end.
+    fn bytes(&mut self, at: usize, n: usize) -> &mut [u8] {
+        let (o, off) = (at / OBJECT, at % OBJECT);
+        unsafe { core::slice::from_raw_parts_mut((self.va[o] as usize + off) as *mut u8, n.min(OBJECT - off)) }
     }
-    // mem_alloc's pages are zeroed and stay ours until we die.
-    let disk = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, SIZE) };
+}
+
+fn make() -> Result<Storage, u64> {
+    let mut s = Storage { h: [0; OBJECTS], va: [0; OBJECTS] };
+    for i in 0..OBJECTS {
+        let h = mem_create(BLK_OBJECT_PAGES);
+        if is_err(h) {
+            return Err(h);
+        }
+        let va = mem_map(h);
+        if is_err(va) {
+            return Err(va);
+        }
+        (s.h[i], s.va[i]) = (h, va);
+    }
+    // Fresh objects are zeroed; the image goes at the start.
     let mut n = 0;
     while n < SIZE {
-        let got = initrd_read(n as u64, &mut disk[n..]);
+        let got = initrd_read(n as u64, s.bytes(n, SIZE - n));
         if got == 0 || is_err(got) {
             break;
         }
         n += got as usize;
     }
-    serve(Some(disk), 0);
+    Ok(s)
 }
 
-fn serve(mut disk: Option<&mut [u8]>, why: u64) -> ! {
+fn main() {
+    match make() {
+        Ok(mut s) => serve(Some(&mut s), 0),
+        // Without memory there is no disk: answer every call with the error.
+        Err(e) => serve(None, e),
+    }
+}
+
+/// Take `h` as object `o`, if it is a writable storage object.
+fn adopt(s: &mut Storage, o: usize, h: u64) -> Result<(), u64> {
+    let mut hi = HandleInfo::default();
+    if handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY || hi.badge != BLK_OBJECT_PAGES || hi.rights & R_MEM_WRITE == 0 {
+        return Err(E_INVAL);
+    }
+    let va = mem_map(h);
+    if is_err(va) {
+        return Err(va);
+    }
+    mem_unmap(s.va[o]);
+    handle_close(s.h[o]);
+    (s.h[o], s.va[o]) = (h, va);
+    Ok(())
+}
+
+fn serve(mut store: Option<&mut Storage>, why: u64) -> ! {
     let mut m = Message::new(0);
     loop {
         let r = recv(H_SERVICE, &mut m);
         if is_err(r) {
             continue;
         }
-        for &h in m.handles.iter().filter(|&&h| h != 0) {
-            handle_close(h as u64); // nothing here takes handles
-        }
+        let got = m.handles;
         m.handles = [0, 0];
-        let piece = m.args[0];
-        m.label = match (m.label, disk.as_deref_mut()) {
+        let mut kept = [false; 2];
+        let arg = m.args[0];
+        m.label = match (m.label, store.as_deref_mut()) {
             (BLK_CRASH, _) => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
                 0
@@ -62,29 +112,72 @@ fn serve(mut disk: Option<&mut [u8]>, why: u64) -> ! {
                 why
             }
             (BLK_INFO, Some(_)) => {
-                m.args[0] = PIECES;
-                m.args[1] = PIECE as u64;
+                m.args = [PIECES, PIECE as u64, 0, 0];
                 m.len = 0;
                 0
             }
-            (BLK_READ, Some(d)) if piece < PIECES => {
-                let at = piece as usize * PIECE;
-                m.set_bytes(&d[at..at + PIECE]);
+            (BLK_READ, Some(s)) if arg < PIECES => {
+                let mut buf = [0u8; PIECE];
+                buf.copy_from_slice(s.bytes(arg as usize * PIECE, PIECE));
+                m.set_bytes(&buf);
                 0
             }
-            (BLK_WRITE, Some(d)) if piece < PIECES && m.len == PIECE as u64 => {
-                let at = piece as usize * PIECE;
-                d[at..at + PIECE].copy_from_slice(&m.data[..PIECE]);
+            (BLK_WRITE, Some(s)) if arg < PIECES && m.len == PIECE as u64 => {
+                s.bytes(arg as usize * PIECE, PIECE).copy_from_slice(&m.data[..PIECE]);
                 m.len = 0;
                 0
+            }
+            (BLK_STORAGE, Some(s)) if (arg as usize) * 2 < OBJECTS => {
+                m.len = 0;
+                m.args[0] = OBJECTS as u64;
+                let mut r = 0;
+                for k in 0..2 {
+                    let o = arg as usize * 2 + k;
+                    if o < OBJECTS && r == 0 {
+                        let h = handle_dup(s.h[o], R_GRANT | R_MEM_WRITE);
+                        if is_err(h) {
+                            r = h;
+                        } else {
+                            m.handles[k] = h as u32;
+                        }
+                    }
+                }
+                r
+            }
+            (BLK_ADOPT, Some(s)) if (arg as usize) * 2 < OBJECTS => {
+                m.len = 0;
+                let mut r = 0;
+                for k in 0..2 {
+                    let o = arg as usize * 2 + k;
+                    if o < OBJECTS && got[k] != 0 {
+                        match adopt(s, o, got[k] as u64) {
+                            Ok(()) => kept[k] = true,
+                            Err(e) => r = e,
+                        }
+                    }
+                }
+                r
             }
             _ => {
                 m.len = 0;
                 E_INVAL // past the end, or not a whole piece
             }
         };
+        for (k, &h) in got.iter().enumerate() {
+            if h != 0 && !kept[k] {
+                handle_close(h as u64);
+            }
+        }
+        let mine = m.handles;
+        if m.label != 0 {
+            m.handles = [0, 0];
+        }
         if r != 0 {
             reply(r, &m);
+        }
+        // The copies a reply carried are the caller's now.
+        for h in mine.into_iter().filter(|&h| h != 0) {
+            handle_close(h as u64);
         }
     }
 }

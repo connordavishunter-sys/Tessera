@@ -4,26 +4,27 @@
 //!   mkvol -o initrd.img [--size BYTES] <host-file>=</path/in/volume>...
 //!
 //! The volume is made for a device of `--size` bytes (the ramdisk's 4 MiB
-//! by default): its superblock records that size, so it mounts only on a
-//! device of that size. The image is written without its trailing zero
-//! pieces (the empty rest of the log and the spare region); the ramdisk
-//! starts zeroed, so it holds the same volume.
+//! by default): its checkpoint records that size, so it mounts only on a
+//! device of that size. It ends with a checkpoint, so mounting it rolls
+//! nothing forward. The image is written without its trailing zero blocks
+//! (the free segments); the ramdisk starts zeroed, so it holds the same
+//! volume.
 
-use abi::fs::{Disk, KIND_DIR, KIND_FILE, PIECE, ROOT, Volume};
+use abi::fs::{BLOCK, Block, Disk, KIND_DIR, KIND_FILE, ROOT, Volume};
 use std::alloc::{Layout, alloc_zeroed};
 
-struct MemDisk(Vec<[u8; PIECE]>);
+struct MemDisk(Vec<Block>);
 
 impl Disk for MemDisk {
-    fn pieces(&mut self) -> u64 {
+    fn blocks(&mut self) -> u64 {
         self.0.len() as u64
     }
-    fn read(&mut self, piece: u64, buf: &mut [u8; PIECE]) -> Result<(), u64> {
-        *buf = self.0[piece as usize];
+    fn read(&mut self, block: u64, out: &mut Block) -> Result<(), u64> {
+        *out = self.0[block as usize];
         Ok(())
     }
-    fn write(&mut self, piece: u64, buf: &[u8; PIECE]) -> Result<(), u64> {
-        self.0[piece as usize] = *buf;
+    fn write(&mut self, first: u64, data: &[Block]) -> Result<(), u64> {
+        self.0[first as usize..first as usize + data.len()].copy_from_slice(data);
         Ok(())
     }
 }
@@ -50,7 +51,7 @@ fn main() {
     }
     let Some(out) = out else { fail("usage: mkvol -o <image> [--size BYTES] <host-file>=</path>...".into()) };
 
-    let mut disk = MemDisk(vec![[0; PIECE]; (size / PIECE as u64) as usize]);
+    let mut disk = MemDisk(vec![[0; BLOCK]; (size / BLOCK as u64) as usize]);
     // A Volume is large and all zeroes when empty, as the fs server gets it.
     let vol = unsafe { &mut *(alloc_zeroed(Layout::new::<Volume>()) as *mut Volume) };
     vol.mount(&mut disk).unwrap_or_else(|e| fail(format!("can't make a volume: {}", abi::err_name(e))));
@@ -73,9 +74,10 @@ fn main() {
         vol.write(&mut disk, ino, 0, &data)
             .unwrap_or_else(|e| fail(format!("{dst} ({} bytes): {}", data.len(), abi::err_name(e))));
     }
+    vol.checkpoint(&mut disk).unwrap_or_else(|e| fail(format!("checkpoint: {}", abi::err_name(e))));
     let used = disk.0.iter().rposition(|p| p.iter().any(|&b| b != 0)).map_or(0, |i| i + 1);
     let bytes: Vec<u8> = disk.0[..used].iter().flatten().copied().collect();
     std::fs::write(&out, &bytes).unwrap_or_else(|e| fail(format!("{out}: {e}")));
     let i = vol.info();
-    println!("mkvol: {out}: {} files, {} directories, {} bytes in {} records ({} KiB image)", i.files, i.dirs, i.bytes, i.records, bytes.len() / 1024);
+    println!("mkvol: {out}: {} files, {} directories, {} bytes, {} blocks live ({} KiB image)", i.files, i.dirs, i.bytes, i.live, bytes.len() / 1024);
 }

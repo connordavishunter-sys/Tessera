@@ -1023,8 +1023,9 @@ pub const PROTO_ACPI: Protocol = Protocol {
     ],
 };
 
-// Block protocol, spoken by the ramdisk (and later by disk drivers): a
-// device of `fs::PIECE`-byte pieces, one piece per message.
+// Block protocol, spoken by the ramdisk: a device of `fs::PIECE`-byte
+// pieces, one piece per message (for glaze), whose storage the fs server
+// maps and uses directly (STORAGE), so it outlives the ramdisk.
 /// The reply's `args[0]` is the device's size in pieces, `args[1]` the
 /// piece size, `args[2]` flags (`BLK_PERSISTENT`).
 pub const BLK_INFO: u64 = 1;
@@ -1035,28 +1036,50 @@ pub const BLK_PERSISTENT: u64 = 1;
 pub const BLK_READ: u64 = 2;
 /// Write `data` (one whole piece) to piece `args[0]`. Needs `R_BLK_WRITE`.
 pub const BLK_WRITE: u64 = 3;
-/// The ramdisk faults on purpose (and loses its contents: they are RAM).
+/// The ramdisk faults on purpose. Its storage lives on if the fs server
+/// holds it (STORAGE), and the fs server gives it to the new ramdisk
+/// (ADOPT); else it is gone.
 pub const BLK_CRASH: u64 = 4;
+/// Handles to the storage: memory objects of `BLK_OBJECT_PAGES` pages,
+/// the device's bytes in order, writable. The reply carries objects
+/// `2 * args[0]` and `2 * args[0] + 1` (a handle 0 past the last), and
+/// `args[0]` how many there are. Needs `R_BLK_WRITE`.
+pub const BLK_STORAGE: u64 = 5;
+/// Take the storage objects in `handles` as objects `2 * args[0]` and
+/// `2 * args[0] + 1` in place of mine: a restarted ramdisk gets back what
+/// its last instance held. Needs `R_BLK_WRITE`.
+pub const BLK_ADOPT: u64 = 6;
+pub const BLK_OBJECT_PAGES: u64 = 256;
 pub const R_BLK_WRITE: u64 = 1 << 8;
 
-/// Reads and writes are replayed after a restart (writing a piece twice is
-/// writing it once); CRASH is not.
+/// Reads, writes and STORAGE are replayed after a restart (writing a piece
+/// twice is writing it once); CRASH and ADOPT are not.
 pub const PROTO_BLOCK: Protocol = Protocol {
     name: "block",
     states: &["ready"],
-    labels: &[("INFO", BLK_INFO), ("READ", BLK_READ), ("WRITE", BLK_WRITE), ("CRASH", BLK_CRASH)],
+    labels: &[
+        ("INFO", BLK_INFO),
+        ("READ", BLK_READ),
+        ("WRITE", BLK_WRITE),
+        ("CRASH", BLK_CRASH),
+        ("STORAGE", BLK_STORAGE),
+        ("ADOPT", BLK_ADOPT),
+    ],
     rules: &[
         rule(0, BLK_INFO, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, BLK_READ, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, BLK_WRITE, OP_CALL | OP_REPLAY, R_BLK_WRITE, 0),
         rule(0, BLK_CRASH, OP_CALL, 0, 0),
+        rule(0, BLK_STORAGE, OP_CALL | OP_REPLAY, R_BLK_WRITE, 0),
+        rule(0, BLK_ADOPT, OP_CALL, R_BLK_WRITE, 0),
     ],
 };
 
 // Disk protocol, spoken by the NVMe driver. The whole disk can be read;
 // only the kiln data partition (`gpt::KILN_DATA`) can be written, through
 // the PART labels, which address it in `fs::PIECE`-byte pieces like the
-// block protocol and can't reach past its end; and the driver itself can
+// block protocol, or in whole blocks through a lent buffer, and can't
+// reach past its end; and the driver itself can
 // only send writes inside it (`nvme::allowed`).
 /// Line `args[0]` of its report (controller, namespace, partition table,
 /// free space) in `data`; E_INVAL past the last line.
@@ -1200,10 +1223,23 @@ pub const FS_OPEN_RW: u64 = 8;
 pub const FS_UNLINK: u64 = 9;
 /// Line `args[0]` of the volume's report, in `data`; E_NOENT past the last.
 pub const FS_INFO: u64 = 10;
-/// Compact the log now (it happens by itself when the log fills).
+/// Clean the log now: a checkpoint, the segments at most half live moved
+/// to its head, and a checkpoint (it cleans by itself when space runs
+/// low). The reply's `args[0]` is how many segments were cleaned, `args[1]`
+/// and `args[2]` the free segments and all of them.
 pub const FS_COMPACT: u64 = 11;
-/// The fs server faults on purpose; the restarted one replays the log.
+/// The fs server faults on purpose; the restarted one mounts the volume
+/// again.
 pub const FS_CRASH: u64 = 12;
+/// Read up to `args[1]` bytes from offset `args[0]` into the memory object
+/// in `handles[0]` (it needs `R_MEM_WRITE`), at byte `args[2]` of it: for
+/// big reads, a message's worth of data each is slow. The reply's `args[0]`
+/// is the bytes read (0 at the end). The server maps the object for the
+/// call only.
+pub const FS_READ_MEM: u64 = 13;
+/// Write `args[1]` bytes at offset `args[0]` from the memory object in
+/// `handles[0]`, from byte `args[2]` of it.
+pub const FS_WRITE_MEM: u64 = 14;
 pub const R_FS_WRITE: u64 = 1 << 8;
 pub const FS_CREATE: u64 = 1;
 pub const FS_DIR: u64 = 2;
@@ -1212,7 +1248,9 @@ pub const FS_TRUNC: u64 = 4;
 /// Everything but UNLINK and CRASH is safe to replay: writes put the same
 /// bytes in the same place, and creating what is already there just opens
 /// it. (APPEND is the exception that proves the rule: appending twice adds
-/// twice, so it isn't replayed.)
+/// twice, so it isn't replayed.) READ_MEM and WRITE_MEM carry a handle,
+/// which a replay doesn't: a client whose call failed with E_DEAD sends it
+/// again.
 pub const PROTO_FS: Protocol = Protocol {
     name: "fs",
     states: &["ready"],
@@ -1229,6 +1267,8 @@ pub const PROTO_FS: Protocol = Protocol {
         ("INFO", FS_INFO),
         ("COMPACT", FS_COMPACT),
         ("CRASH", FS_CRASH),
+        ("READ_MEM", FS_READ_MEM),
+        ("WRITE_MEM", FS_WRITE_MEM),
     ],
     rules: &[
         rule(0, FS_APPEND, OP_CALL, R_FS_WRITE, 0),
@@ -1243,6 +1283,8 @@ pub const PROTO_FS: Protocol = Protocol {
         rule(0, FS_INFO, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, FS_COMPACT, OP_CALL | OP_REPLAY, R_FS_WRITE, 0),
         rule(0, FS_CRASH, OP_CALL, 0, 0),
+        rule(0, FS_READ_MEM, OP_CALL, 0, 0),
+        rule(0, FS_WRITE_MEM, OP_CALL, R_FS_WRITE, 0),
     ],
 };
 

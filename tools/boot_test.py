@@ -177,7 +177,8 @@ def no_initrd(esp):
     def check(m, t):
         m.expect(rf"kiln: kernel image at .*, {BOOT_MODULES - 1} boot modules", t)
         expect_prompt(m, t)
-        m.expect(r"fs: made a new volume on the ramdisk \(4096 KiB\)\n", t)
+        # 4 MiB holds the two checkpoint blocks and 31 whole segments.
+        m.expect(r"fs: made a new volume on the ramdisk \(3976 KiB\)\n", t)
         m.expect(r"init: can't read /etc/init: E_NOENT\n", t)
         m.type("run hello\r")
         m.expect(r"\nrun: hello: E_NOENT\n", 10)
@@ -211,7 +212,7 @@ def disk_persists(esp):
 
     def first(m, t):
         expect_prompt(m, t)
-        wait_serial(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8192 KiB\)\n", t)
+        wait_serial(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8072 KiB\)\n", t)
         run_cmd(m, "echo kept across reboots > /disk/note", PROMPT)
         run_cmd(m, "mkdir /disk/bin", PROMPT)
         run_cmd(m, "cp /bin/hello.kx /disk/bin/hello.kx", r"cp: \d+ bytes\n")
@@ -223,7 +224,7 @@ def disk_persists(esp):
 
     def second(m, t):
         expect_prompt(m, t)
-        wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: 2 files, 1 directory, \d+ bytes\n", t)
+        wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: 2 files, 1 directory, \d+ bytes\n", t)
         run_cmd(m, "cat /disk/note", r"kept across reboots\n")
         run_cmd(m, "run /disk/bin/hello.kx exit 6", r"run: task \d+ 'hello' exited with 6\n")
         # Overwrite a file 20000 times and pull the plug part way.
@@ -235,7 +236,7 @@ def disk_persists(esp):
 
     def third(m, t):
         expect_prompt(m, t)
-        f = wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: (\d+) files, 1 directory, \d+ bytes(.*)\n", t)
+        f = wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: (\d+) files, 1 directory, \d+ bytes(.*)\n", t)
         run_cmd(m, "cat /disk/note", r"kept across reboots\n")
         if f[1] == "3":
             # The file exists: it holds one whole pass, of the ones written.

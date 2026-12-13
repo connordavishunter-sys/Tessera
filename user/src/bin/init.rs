@@ -27,7 +27,7 @@ const CONF_MAX: usize = 2048;
 
 fn main() {
     console::set_output(H_INIT_CONSOLE);
-    let pages = abi::fs::FILE_MAX.div_ceil(4096);
+    let pages = SPAWN_MAX_IMAGE.div_ceil(4096);
     let va = mem_alloc(pages);
     if is_err(va) {
         println!("init: no memory for programs ({})", err_name(va));

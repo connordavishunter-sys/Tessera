@@ -381,8 +381,9 @@ fn help() {
     println!("  cd [path]       change directory: a handle to it; there is no .., so cd / goes back");
     println!("  cd +<slot>      use a directory handle I hold (say a read-only copy made with dup)");
     println!("  pwd             the current directory");
-    println!("  fs [disk] [compact|crash|churn <file> <n>]  the volume's report; compact its log;");
-    println!("                  crash the fs server (it replays the log); overwrite a file n times;");
+    println!("  fs [disk] [compact|crash|churn <file> <n>|fill <file> <KiB>]  the volume's report;");
+    println!("                  clean its log; crash the fs server (it mounts again); overwrite a file");
+    println!("                  n times; write a file of that size and read it back;");
     println!("                  with disk, the disk's volume (/disk), which survives a reboot");
     println!("  ps              list tasks");
     println!("  run [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait for it to end;");
@@ -650,6 +651,10 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     println!("{} {} {} ({}): {} ({:#x}), state now {}", op, h, name, l, err_name(res), res, handle_state(h));
     if r == 0 && is_call && m.args[0] != 0 {
         println!("reply args[0] = {}", m.args[0]);
+    }
+    // Handles the reply carried are in my table now (close them when done).
+    for h in m.handles.iter().filter(|&&h| r == 0 && is_call && h != 0) {
+        println!("reply handle in slot {h}");
     }
 }
 
@@ -1699,8 +1704,13 @@ fn stat(path: &str) {
 }
 
 /// `cp from to`: read one file, write another (made, or emptied first),
-/// a message at a time; either may be on either volume.
+/// 256 KiB at a time through a memory object; either may be on either
+/// volume.
 fn cp(from: &str, to: &str) {
+    let bulk = match Bulk::new() {
+        Ok(b) => b,
+        Err(e) => return println!("cp: no buffer: {}", err_name(e)),
+    };
     let (src, st) = match open(from, false, 0) {
         Ok(x) => x,
         Err(e) => return fs_err("cp", from, e),
@@ -1718,15 +1728,15 @@ fn cp(from: &str, to: &str) {
     };
     let mut off = 0;
     let r = loop {
-        let m = match fs_call(src, FS_READ, off, b"") {
-            Ok(m) if m.len == 0 => break Ok(()),
-            Ok(m) => m,
+        let n = match bulk.call(src, FS_READ_MEM, off, BULK) {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
             Err(e) => break Err((from, e)),
         };
-        if let Err(e) = fs_call(dst, FS_WRITE, off, m.bytes()) {
+        if let Err(e) = bulk.call(dst, FS_WRITE_MEM, off, n) {
             break Err((to, e));
         }
-        off += m.len;
+        off += n;
     };
     handle_close(src);
     handle_close(dst);
@@ -1858,7 +1868,7 @@ fn fs_cmd(mut parts: core::str::SplitWhitespace) {
             }
         }
         Some("compact") => match fs_call(root, FS_COMPACT, 0, b"") {
-            Ok(m) => println!("{} compact: {} records in {} pieces", name, m.args[0], m.args[1]),
+            Ok(m) => println!("{} compact: cleaned {} segments; {} of {} free", name, m.args[0], m.args[1], m.args[2]),
             Err(e) => println!("{} compact: {}", name, err_name(e)),
         },
         Some("crash") => {
@@ -1874,8 +1884,9 @@ fn fs_cmd(mut parts: core::str::SplitWhitespace) {
                 Ok(x) => x,
                 Err(e) => return fs_err("fs churn", path, e),
             };
-            // Each pass writes a full message at offset 0: the log grows by
-            // two pieces a time, and fills, and compacts.
+            // Each pass writes a full message at offset 0: a chunk of two
+            // blocks a time, the last one's dead, so checkpoints free the
+            // segments the log leaves behind.
             let t0 = now_ns();
             let mut line = [b'.'; MSG_DATA];
             for i in 0..n {
@@ -1889,16 +1900,123 @@ fn fs_cmd(mut parts: core::str::SplitWhitespace) {
             handle_close(h);
             println!("fs churn: {} writes in {} ms", n, ms_since(t0));
         }
-        Some(other) => println!("{}: unknown subcommand '{}' (compact, crash, churn)", name, other),
+        Some("fill") => {
+            let (Some(path), Some(kib)) = (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) else {
+                println!("usage: {} fill <file> <KiB>", name);
+                return;
+            };
+            fill(path, kib * 1024);
+        }
+        Some(other) => println!("{}: unknown subcommand '{}' (compact, crash, churn, fill)", name, other),
     }
+}
+
+/// The byte at `at` of what `fs fill` writes: different in every block.
+fn fill_byte(at: u64) -> u8 {
+    (at ^ at >> 12 ^ at >> 20) as u8 | 1
+}
+
+/// Pages in the buffer big reads and writes go through.
+const BULK_PAGES: u64 = 64;
+const BULK: u64 = BULK_PAGES * 4096;
+
+/// The buffer for READ_MEM and WRITE_MEM: a memory object, mapped, for
+/// one command (so the shared-memory quota stays mine to show).
+struct Bulk {
+    h: u64,
+    va: u64,
+}
+
+impl Bulk {
+    fn new() -> Result<Bulk, u64> {
+        let h = mem_create(BULK_PAGES);
+        if is_err(h) {
+            return Err(h);
+        }
+        let va = mem_map(h);
+        if is_err(va) {
+            handle_close(h);
+            return Err(va);
+        }
+        Ok(Bulk { h, va })
+    }
+
+    fn buf(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, BULK as usize) }
+    }
+
+    /// READ_MEM or WRITE_MEM through `h`: `len` bytes at file offset
+    /// `off`, at the start of the buffer; returns the bytes moved.
+    fn call(&self, h: u64, label: u64, off: u64, len: u64) -> Result<u64, u64> {
+        let mut m = Message::new(label);
+        m.args = [off, len, 0, 0];
+        m.handles[0] = self.h as u32;
+        let r = call_timeout(h, &mut m, FS_MS);
+        let r = if is_err(r) { r } else { m.label };
+        if is_err(r) { Err(r) } else { Ok(m.args[0]) }
+    }
+}
+
+impl Drop for Bulk {
+    fn drop(&mut self) {
+        mem_unmap(self.va);
+        handle_close(self.h);
+    }
+}
+
+/// `fs fill <file> <KiB>`: write a file of that size from scratch, 256
+/// KiB a call, then read it all back and check it.
+fn fill(path: &str, size: u64) {
+    let mut bulk = match Bulk::new() {
+        Ok(b) => b,
+        Err(e) => return println!("fs fill: no buffer: {}", err_name(e)),
+    };
+    let (h, _) = match open(path, true, FS_CREATE | FS_TRUNC) {
+        Ok(x) => x,
+        Err(e) => return fs_err("fs fill", path, e),
+    };
+    let t0 = now_ns();
+    let mut at = 0;
+    let mut failed = false;
+    while at < size && !failed {
+        let n = (size - at).min(BULK);
+        for (i, b) in bulk.buf()[..n as usize].iter_mut().enumerate() {
+            *b = fill_byte(at + i as u64);
+        }
+        if let Err(e) = bulk.call(h, FS_WRITE_MEM, at, n) {
+            println!("fs fill: {} at byte {}: {}", path, at, err_name(e));
+            failed = true;
+        }
+        at += n;
+    }
+    let (wrote, t1) = (ms_since(t0), now_ns());
+    let mut at = 0;
+    while at < size && !failed {
+        match bulk.call(h, FS_READ_MEM, at, BULK) {
+            Err(e) => println!("fs fill: reading {} at byte {}: {}", path, at, err_name(e)),
+            Ok(0) => println!("fs fill: {} ends at byte {}", path, at),
+            Ok(n) => match bulk.buf()[..n as usize].iter().enumerate().position(|(i, &b)| b != fill_byte(at + i as u64)) {
+                Some(i) => println!("fs fill: {} KiB written, but reading back differs at byte {}", size / 1024, at + i as u64),
+                None => {
+                    at += n;
+                    continue;
+                }
+            },
+        }
+        failed = true;
+    }
+    if !failed {
+        println!("fs fill: {} KiB written in {} ms, read back in {} ms: ok", size / 1024, wrote, ms_since(t1));
+    }
+    handle_close(h);
 }
 
 // ---------------------------------------------------------------------------
 // Spawning programs: run, start, jobs, wait, kill, names
 // ---------------------------------------------------------------------------
 
-/// Largest program `run` loads (a file can't be bigger).
-const IMAGE_MAX: u64 = abi::fs::FILE_MAX;
+/// Largest program `run` loads: the most the kernel spawns.
+const IMAGE_MAX: u64 = SPAWN_MAX_IMAGE;
 const MAX_JOBS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq)]

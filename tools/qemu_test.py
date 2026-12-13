@@ -221,12 +221,12 @@ def test_boot(m, st):
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
     # The ramdisk starts with the initial ramdisk image, which the fs
     # server mounts; init starts the service /etc/init lists.
-    wait_for(m, r"fs: mounted: replayed \d+ records in \d+ us: 3 files, 2 directories, \d+ bytes\n", 20)
+    wait_for(m, r"fs: mounted: replayed 0 chunks in \d+ us: 3 files, 2 directories, \d+ bytes\n", 20)
     wait_for(m, r"kiln: task 16 'init' spawned task 18 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
     wait_for(m, r"init: started 'shout' \(filter upper\) as task 18, pipe registered\n", 20)
     # The disk fs (task 17) makes a new volume on the test disk's kiln
     # partition: a fresh image every run.
-    wait_for(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8192 KiB\)\n", 20)
+    wait_for(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8072 KiB\)\n", 20)
 
 
 def test_boot_log_on_screen(m, st):
@@ -421,7 +421,8 @@ def test_disk_fs(m, st):
     check(m.run("ls") == f"{size:>8}  h.kx\n", "ls in /disk/bin")
     m.run("cd /")
     out = m.run("fs disk")
-    check(re.search(r"^volume:   disk, kiln partition p4: 8192 KiB in 128-byte pieces; epoch 1$", out, re.M), "fs disk", out)
+    check(re.search(r"^volume:   disk, kiln partition p4: 8072 KiB used of 8192 KiB, 4096-byte blocks; 63 segments, \d+ free$", out, re.M),
+          "fs disk", out)
     check(re.search(rf"^contents: 2 files \({size + 12} bytes\), 1 directory;", out, re.M), "fs disk contents", out)
     out = m.run("nvme")
     f = re.search(r"\); \d+ blocks? read, (\d+) written, all to p4 \(kiln data\)$", out, re.M)
@@ -457,26 +458,47 @@ def test_disk_fs(m, st):
 def test_disk_fs_restart(m, st):
     """The disk fs restarts from what is on the disk; the NVMe driver's
     restart (test_nvme_restart, before) lost nothing and needed no rewrite;
-    and a log that fills compacts onto the disk, which a restart replays."""
+    overwriting a file many times over the volume's size checkpoints and
+    reuses its segments, which a restart rolls forward from; and a big file
+    goes to the disk and back in 256 KiB calls."""
     out = m.run("fs disk")
-    check(re.search(r"^since:    0 compactions, 1 disk driver restarts \(nothing lost\); \d+ block calls, buffer lent 2 times$", out, re.M),
+    check(re.search(r"^since:    \d+ chunks, \d+ checkpoints, \d+ segments cleaned; 1 disk driver restarts \(nothing lost\); "
+                    r"\d+ block calls, buffer lent 2 times$", out, re.M),
           "the nvme restart (and the buffer lent to the new driver)", out)
     start = len(m.text())
     check(m.run("fs disk crash").endswith("fs disk crash: E_DEAD\n"), "fs disk crash")
     since(m, start, r"kiln: restarted task 17 'diskfs'")
-    since(m, start, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: 2 files, 1 directory, \d+ bytes\n")
+    since(m, start, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: 2 files, 1 directory, \d+ bytes\n")
     check(m.run("cat /disk/note") == "on the disk\n", "the note after a restart")
-    # Two pieces a write, 32767 pieces a region: 17000 writes fill it.
+    # Two blocks a write, 2016 blocks in the volume: 17000 writes go round
+    # it many times.
     out = m.run("fs disk churn /disk/churn 17000", timeout=120)
-    check(re.fullmatch(r"fs churn: 17000 writes in \d+ ms\n", out), "churn on the disk", out)
-    out = m.run("fs disk")
-    check(re.search(r"^since:    1 compactions", out, re.M) and re.search(r"epoch 2$", out, re.M), "no compaction", out)
+    f = re.fullmatch(r"fs churn: 17000 writes in (\d+) ms\n", out)
+    check(f, "churn on the disk", out)
+    st.info.append(f"diskfs: 17000 overwrites (with the log on the NVMe disk) in {f[1]} ms")
+    i = fs_info(m, "fs disk")
+    check(i["checkpoints"] >= 10 and i["since"] < 17000, f"no checkpoints: {i}")
     start = len(m.text())
     m.run("fs disk crash")
-    since(m, start, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ records in \d+ us: 3 files, 1 directory")
+    f = since(m, start, r"diskfs: mounted the disk's kiln partition \(p4\): replayed (\d+) chunks in \d+ us: 3 files, 1 directory")
+    check(int(f[1]) == i["since"], f"replayed {f[1]} chunks, {i['since']} were written since the checkpoint")
     out = m.run("cat /disk/churn")
-    check(re.match(r"pass +17000 of +17000\.+\n$", out), "the last write after compaction and a restart", out)
+    check(re.match(r"pass +17000 of +17000\.+\n$", out), "the last write after checkpoints and a restart", out)
     m.run("rm /disk/churn")
+    out = m.run("fs fill /disk/big 2500", timeout=60)
+    f = re.fullmatch(r"fs fill: 2500 KiB written in (\d+) ms, read back in (\d+) ms: ok\n", out)
+    check(f, "a 2.5 MB file on the disk", out)
+    st.info.append(f"diskfs: a 2500 KiB file written in {f[1]} ms, read back in {f[2]} ms")
+    start = len(m.text())
+    m.run("fs disk crash")
+    since(m, start, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: 3 files, 1 directory, \d+ bytes")
+    check(m.run("stat /disk/big").startswith("/disk/big: file, 2560000 bytes"), "the big file after a restart")
+    out = m.run("cp /disk/big /disk/big2")
+    check(out == "cp: 2560000 bytes\n", "cp of the big file", out)
+    out = m.run("fs disk")
+    check(re.search(r"^contents: 4 files \(\d+ bytes\)", out, re.M), "4 files", out)
+    m.run("rm /disk/big2")
+    m.run("rm /disk/big")
 
 
 def test_nvme_unchanged(m, st):
@@ -1732,21 +1754,26 @@ def test_wasm(m, st):
 # ---------------------------------------------------------------------------
 
 
-def fs_info(m):
-    """`fs`, as {field: value}: seq, region, head, records, files, dirs,
-    bytes, blocks, compactions, rewrites, and the mount line."""
-    out = m.run("fs")
+def fs_info(m, cmd="fs"):
+    """`fs` (or `fs disk`), as {field: value}: segs, free, head, seq,
+    checkpoint, since (chunks since it), live, files, bytes, dirs, nodes,
+    next_ino, chunks, checkpoints, cleaned, adopted (ramdisk restarts), and
+    the mount line."""
+    out = m.run(cmd)
     f = {}
     for rx, keys in (
-        (r"epoch (\d+)", ["seq"]),
-        (r"log:\s+region (\d), (\d+) of (\d+) pieces used \(\d+%\), (\d+) records", ["region", "head", "region_pieces", "records"]),
-        (r"contents: (\d+) files? \((\d+) bytes\), (\d+) director(?:y|ies); (\d+) of 2048 data blocks; next inode (\d+)",
-         ["files", "bytes", "dirs", "blocks", "next_ino"]),
-        (r"since:\s+(\d+) compactions, (\d+) ramdisk restarts written back", ["compactions", "rewrites"]),
+        (r"(\d+) segments, (\d+) free", ["segs", "free"]),
+        (r"log:\s+head at block (\d+), chunk (\d+); checkpoint (\d+), (\d+) chunks since; (\d+) blocks live",
+         ["head", "seq", "checkpoint", "since", "live"]),
+        (r"contents: (\d+) files? \((\d+) bytes\), (\d+) director(?:y|ies); (\d+) of 4096 nodes; next inode (\d+)",
+         ["files", "bytes", "dirs", "nodes", "next_ino"]),
+        (r"since:\s+(\d+) chunks, (\d+) checkpoints, (\d+) segments cleaned", ["chunks", "checkpoints", "cleaned"]),
     ):
         g = re.search(rx, out)
         check(g, f"fs report has no match for {rx!r}", out)
         f.update(zip(keys, map(int, g.groups())))
+    g = re.search(r"(\d+) ramdisk restarts", out)
+    f["adopted"] = int(g[1]) if g else 0
     g = re.search(r"mount:\s+(.*)", out)
     f["mount"] = g[1] if g else ""
     return f
@@ -1767,12 +1794,13 @@ def since(m, start, pattern, timeout=15):
 
 
 def fs_crash(m):
-    """Crash the fs server; returns how many records the new one replayed."""
+    """Crash the fs server; returns how many chunks the new one replayed,
+    and its mount line's summary."""
     start = len(m.text())
     out = m.run("fs crash")
     check("fs crash: E_DEAD" in out, "fs crash", out)
     since(m, start, r"kiln: restarted task 13 'fs'")
-    return since(m, start, r"fs: mounted: replayed (\d+) records in \d+ us: (.*)\n")
+    return since(m, start, r"fs: mounted: replayed (\d+) chunks in \d+ us: (.*)\n")
 
 
 def test_fs(m, st):
@@ -1781,9 +1809,8 @@ def test_fs(m, st):
     i = fs_info(m)
     # /bin/hello.kx, /bin/filter.kx and /etc/init, as the build put them.
     sizes = sum(os.path.getsize(f) for f in ("build/kx/hello.kx", "build/kx/filter.kx", "initrd/etc/init"))
-    check((i["files"], i["dirs"], i["bytes"], i["next_ino"]) == (3, 2, sizes, 7) and i["mount"].startswith("replayed"),
-          f"not the initial ramdisk's volume: {i}")
-    st.initrd_records = i["records"]
+    check((i["files"], i["dirs"], i["bytes"], i["next_ino"]) == (3, 2, sizes, 7) and i["mount"].startswith("replayed 0 chunks"),
+          f"not the initial ramdisk's volume (which ends with a checkpoint): {i}")
     m.run("mkdir docs")
     m.run("echo hello world > docs/a.txt")
     m.run("echo second line >> docs/a.txt")
@@ -1821,7 +1848,7 @@ def test_fs(m, st):
     check(re.fullmatch(r"\s+24  a\.txt\n", out), "rm left entries behind", out)
     i = fs_info(m)
     check((i["files"], i["dirs"], i["bytes"]) == (4, 3, 24 + sizes), f"volume contents {i}")
-    check(i["records"] > 0 and i["head"] >= i["records"], f"nothing logged: {i}")
+    check(i["chunks"] > 0 and i["since"] > 0, f"nothing logged: {i}")
 
 
 def test_fs_redirect_pipelines(m, st):
@@ -1882,13 +1909,14 @@ def test_fs_confinement(m, st):
 
 
 def test_fs_restart(m, st):
-    """The fs server dies; the restarted one replays the log from the
-    ramdisk, and handles from before (glaze's current directory, opened by
-    the old instance) still work: their badges are inode numbers."""
+    """The fs server dies; the restarted one mounts the volume on the
+    ramdisk again, rolling forward the chunks since the checkpoint, and
+    handles from before (glaze's current directory, opened by the old
+    instance) still work: their badges are inode numbers."""
     before = fs_info(m)
     m.run("cd docs")
     f = fs_crash(m)
-    check(int(f[1]) == before["records"], f"replayed {f[1]} records, the log had {before['records']}")
+    check(int(f[1]) == before["since"], f"replayed {f[1]} chunks, {before['since']} were written since the checkpoint")
     want = f"{before['files']} files, {before['dirs']} directories, {before['bytes']} bytes"
     check(f[2] == want, f"after the restart: {f[2]}, expected {want}")
     check(m.run("cat a.txt") == "hello world\nsecond line\n", "the old cwd handle stopped working")
@@ -1896,14 +1924,17 @@ def test_fs_restart(m, st):
     m.run("cd /")
     check(m.run("cat docs/a.txt").endswith("after restart\n"), "writing after the restart")
     after = fs_info(m)
-    check(after["mount"].startswith(f"replayed {before['records']} records"), f"mount line {after['mount']!r}")
+    check(after["mount"].startswith(f"replayed {before['since']} chunks"), f"mount line {after['mount']!r}")
     check(after["next_ino"] == before["next_ino"], f"next inode {after['next_ino']} != {before['next_ino']}")
 
 
-def test_fs_compaction(m, st):
-    """Overwriting a file thousands of times fills the 2 MiB log region:
-    it compacts by itself into the other one, the file stays right, and a
-    restart replays the short new log."""
+def test_fs_cleaning(m, st):
+    """Overwriting a file thousands of times goes round the 4 MiB ramdisk
+    many times: checkpoints free the segments it leaves dead, the file stays
+    right, and a restart rolls forward only what came after the last
+    checkpoint. Files far past the old limits (64 KiB a file, 1 MiB in all)
+    go in 256 KiB calls. Deleting every other small file leaves segments
+    half live, which `fs compact` cleans."""
     before = fs_info(m)
     out = m.run("fs churn docs/churn 9000", 60)
     f = re.fullmatch(r"fs churn: 9000 writes in (\d+) ms\n", out)
@@ -1912,38 +1943,81 @@ def test_fs_compaction(m, st):
     out = m.run("cat docs/churn")
     check(out.startswith("pass     9000 of     9000....") and len(out) == 193, "the last write isn't what's there", out)
     i = fs_info(m)
-    check(i["compactions"] >= before["compactions"] + 1, f"no compaction: {i}")
-    check(i["seq"] > before["seq"] and i["region"] != before["region"] or i["compactions"] >= 2, f"epoch/region {i}")
-    check(i["records"] < 9000 and i["head"] < i["region_pieces"], f"log {i}")
+    check(i["checkpoints"] >= before["checkpoints"] + 5 and i["since"] < 9000, f"no checkpoints: {i}")
     f = fs_crash(m)
-    check(int(f[1]) == i["records"], f"replayed {f[1]}, the log had {i['records']}")
+    check(int(f[1]) == i["since"], f"replayed {f[1]}, {i['since']} were written since the checkpoint")
     check(m.run("cat docs/churn").startswith("pass     9000 of     9000"), "after the restart")
-    out = m.run("fs compact")
-    f = re.fullmatch(r"fs compact: (\d+) records in (\d+) pieces\n", out)
-    # The initial ramdisk's records (the programs in /bin are most of
-    # them), and a few for what the tests wrote.
-    want = st.initrd_records + 10
-    check(f and int(f[1]) < want, f"fs compact: more than {want} records", out)
-    check(m.run("cat docs/a.txt").endswith("after restart\n"), "compaction lost data")
     m.run("rm docs/churn")
+    out = m.run("fs fill docs/big 1000", 60)
+    f = re.fullmatch(r"fs fill: 1000 KiB written in (\d+) ms, read back in (\d+) ms: ok\n", out)
+    check(f, "a 1 MB file on the ramdisk", out)
+    st.info.append(f"fs: a 1000 KiB file written in {f[1]} ms, read back in {f[2]} ms")
+    out = m.run("cp docs/big docs/big2")
+    check(out == "cp: 1024000 bytes\n", "cp of a big file", out)
+    i = fs_info(m)
+    check(i["bytes"] > 2_000_000, f"over 2 MB in files: {i}")
+    f = fs_crash(m)
+    check(m.run("stat docs/big2").startswith("docs/big2: file, 1024000 bytes"), "the copy after a restart")
+    m.run("rm docs/big2")
+    m.run("rm docs/big")
+    for n in range(48):
+        m.run(f"echo small file {n} > docs/s{n}")
+    for n in range(0, 48, 2):
+        m.run(f"rm docs/s{n}")
+    out = m.run("fs compact")
+    f = re.fullmatch(r"fs compact: cleaned (\d+) segments; (\d+) of 31 free\n", out)
+    check(f and int(f[1]) >= 1, "fs compact cleaned nothing", out)
+    after = fs_info(m)
+    check(after["cleaned"] >= int(f[1]), f"cleaned count {after}")
+    check(m.run("cat docs/a.txt").endswith("after restart\n"), "cleaning lost data")
+    check(m.run("cat docs/s47") == "small file 47\n", "cleaning lost a small file")
+    f = fs_crash(m)
+    check(m.run("cat docs/s45") == "small file 45\n", "after cleaning and a restart")
+    for n in range(1, 48, 2):
+        m.run(f"rm docs/s{n}")
+    # The memory a big read or write goes through: it must be there, be
+    # writable to be read into, and hold what is asked. Through a handle to
+    # a file longer than the memory, so only the range check can refuse.
+    m.run("fs fill docs/r 20")
+    out = m.run("call 12 OPEN =0 docs/r")
+    f = re.search(r"reply handle in slot (\d+)\n", out)
+    check(f, "OPEN gave no handle", out)
+    fh = int(f[1])
+    rw = int(re.fullmatch(r"shm: 4 pages in slot (\d+), mapped at 0x600000000\n", m.run("shm new 4"))[1])
+    ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} grant"))[1])
+    for args, want in (("", "E_BADHANDLE"), (f" +{ro}", "E_PERM"), (f" +{rw}", "E_INVAL")):
+        out = m.run(f"call {fh} READ_MEM =0 =16385 =0{args}")
+        check(f"READ_MEM (13): {want}" in out, f"READ_MEM{args}: expected {want}", out)
+    # The fs server closes what it is passed: more calls than it has slots.
+    for i in range(50):
+        out = m.run(f"call {fh} READ_MEM ={i * 64} =16384 =0 +{rw}")
+        check("READ_MEM (13): ok" in out and "reply args[0] = 16384" in out, f"READ_MEM {i} of 50", out)
+    m.run(f"close {ro}")
+    m.run(f"close {fh}")
+    m.run("shm free")
+    m.run("rm docs/r")
 
 
 def test_fs_ramdisk(m, st):
-    """glaze may read the ramdisk but not write it (the kernel checks the
-    right). When the ramdisk dies it loses the log, and the fs server writes
-    the volume back from memory; a later fs restart replays that."""
+    """glaze may read the ramdisk but not write it or take its storage (the
+    kernel checks the right). When the ramdisk dies, the fs server, which
+    holds its storage, gives it to the new one: nothing is lost, and a
+    later fs restart finds it all."""
     out = m.run("call 13 WRITE =0")
     check("E_PERM" in out, "glaze wrote the ramdisk", out)
+    for label in ("STORAGE", "ADOPT"):
+        out = m.run(f"call 13 {label}")
+        check("E_PERM" in out, f"glaze could {label} the ramdisk's storage", out)
     out = m.run("call 13 READ =0")
     check("call 13 READ (2): ok" in out, "glaze can't read the ramdisk", out)
     start = len(m.text())
     m.run("call 13 CRASH")
     since(m, start, r"kiln: restarted task 12 'ramdisk'")
     out = m.run("ls docs")
-    since(m, start, r"fs: the ramdisk restarted and lost the log; wrote the volume back \(\d+ records\)")
+    since(m, start, r"fs: the ramdisk restarted; gave it back its storage \(4096 KiB, nothing lost\)")
     check("a.txt" in out and "loud" in out, "ls after the ramdisk restart", out)
     i = fs_info(m)
-    check(i["rewrites"] == 1, f"rewrites {i}")
+    check(i["adopted"] == 1, f"ramdisk restarts {i}")
     f = fs_crash(m)
     want = f"{i['files']} files, {i['dirs']} directories, {i['bytes']} bytes"
     check(f[2] == want, f"after both restarts: {f[2]}, expected {want}")
@@ -1951,10 +2025,11 @@ def test_fs_ramdisk(m, st):
 
 
 def test_fs_trace(m, st):
-    """Tracing shows a file write turn into ramdisk writes."""
+    """Tracing shows a file write: glaze's calls to the fs server, and none
+    from it to the ramdisk, whose storage it writes as memory."""
     out = m.run("trace echo hi > docs/t")
-    check(re.search(r"glaze\s+call\s+fs OPEN_RW", out) and re.search(r"fs\s+call\s+ramdisk WRITE", out)
-          and re.search(r"glaze\s+call\s+fs APPEND", out), "trace of a file write", out)
+    check(re.search(r"glaze\s+call\s+fs OPEN_RW", out) and re.search(r"glaze\s+call\s+fs APPEND", out)
+          and not re.search(r"fs\s+call\s+ramdisk", out), "trace of a file write", out)
     m.run("rm docs/t")
 
 
@@ -2178,7 +2253,7 @@ TESTS = [
     test_fs_redirect_pipelines,
     test_fs_confinement,
     test_fs_restart,
-    test_fs_compaction,
+    test_fs_cleaning,
     test_fs_ramdisk,
     test_fs_trace,
     test_spawn,

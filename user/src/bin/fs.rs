@@ -10,19 +10,20 @@
 //! write right on the handle it goes through, so read-only stays
 //! read-only all the way down). Paths can't go up (`..`), so a directory
 //! handle reaches only its own subtree. Inode numbers are never reused,
-//! so handles survive this server's restarts: the new instance replays the
-//! log and every badge means what it meant.
+//! so handles survive this server's restarts: the new instance mounts the
+//! volume again and every badge means what it meant.
 //!
-//! If the ramdisk restarts (its endpoint's epoch changes), its contents
-//! are gone; the volume is still here in memory, so the next request writes
-//! it all back first (a compaction). A disk keeps its contents when its
-//! driver restarts (it says so, `BLK_PERSISTENT`), so then nothing is
-//! written back: a write the driver died doing is replayed to the new one
-//! by the kernel.
+//! The ramdisk's storage is memory objects this server maps (`BLK_STORAGE`)
+//! and uses directly. If the ramdisk restarts (its endpoint's epoch
+//! changes), this server still holds the storage, and gives it to the new
+//! ramdisk (`BLK_ADOPT`): nothing is lost. On a disk, blocks move through a
+//! buffer lent to the driver; a disk keeps its contents when its driver
+//! restarts (it says so, `BLK_PERSISTENT`), and a write the driver died
+//! doing is replayed to the new one by the kernel.
 #![no_std]
 #![no_main]
 
-use abi::fs::{self, Disk, Info, Volume, KIND_DIR, KIND_FILE, PIECE};
+use abi::fs::{self, BLOCK, Block, Disk, Info, Volume, KIND_DIR, KIND_FILE, PIECE};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use ulib::*;
 
@@ -40,69 +41,114 @@ fn me() -> &'static str {
     if on_disk() { "diskfs" } else { "fs" }
 }
 
-/// The most of a kiln partition the disk fs uses: the volume holds at most
-/// 1 MiB of data, so a log of 16 MiB in two regions is plenty, and a
-/// partition of any size (the laptop's free space is 127 GiB) mounts as
-/// quickly as a small one.
-const DISK_PIECES_MAX: u64 = (16 << 20) / PIECE as u64;
-
-/// The device, through `H_FS_BLOCK`: the ramdisk (block protocol), or the
-/// disk's kiln partition (the disk protocol's PART labels, which take the
-/// same messages).
-struct Blk;
-
-/// The labels for INFO, READ and WRITE.
-fn labels() -> (u64, u64, u64) {
-    if on_disk() { (DISK_PART_INFO, DISK_PART_READ, DISK_PART_WRITE) } else { (BLK_INFO, BLK_READ, BLK_WRITE) }
-}
-
-/// The device's INFO: size in pieces (as this server uses it), flags, and
-/// the partition number on a disk.
+/// The device's INFO: size in bytes, flags, and the partition number on a
+/// disk.
 fn dev_info() -> Result<(u64, u64, u64), u64> {
-    let mut m = Message::new(labels().0);
+    let mut m = Message::new(if on_disk() { DISK_PART_INFO } else { BLK_INFO });
     blk(&mut m)?;
     if m.args[1] != PIECE as u64 {
         return Err(E_INVAL);
     }
-    // On a disk, whole blocks only: pieces move a block at a time.
-    let pieces = if on_disk() { m.args[0].min(DISK_PIECES_MAX) / PER_BLOCK * PER_BLOCK } else { m.args[0] };
-    Ok((pieces, m.args[2], m.args[3]))
+    Ok((m.args[0] * PIECE as u64, m.args[2], m.args[3]))
 }
 
-/// Pieces in a disk block.
-const PER_BLOCK: u64 = (DISK_BLOCK / PIECE) as u64;
 /// Blocks in the window.
 const WINDOW: u64 = 16;
+/// The ramdisk's storage objects, at most.
+const RAM_OBJECTS: usize = 8;
+const RAM_OBJECT: u64 = BLK_OBJECT_PAGES * 4096;
 
-/// diskfs's buffer, lent to the NVMe driver (`DISK_PART_BUF`): a window
+/// The device, through `H_FS_BLOCK`.
+///
+/// The ramdisk: its storage objects, mapped.
+///
+/// A disk: a buffer lent to the NVMe driver (`DISK_PART_BUF`), a window
 /// onto `valid` consecutive blocks of the partition from `start`, as they
 /// are on the disk. Reads fill it `WINDOW` blocks at a time (mounting reads
-/// the log in order); a piece write changes the piece in it and writes its
-/// block back whole.
-struct Window {
+/// the log in order); a write of up to `WINDOW` blocks goes through it in
+/// one call, and leaves it holding them.
+struct Dev {
+    ram_h: [u64; RAM_OBJECTS],
+    ram_va: [u64; RAM_OBJECTS],
+    ram_n: usize,
     h: u64,
     va: u64,
     start: u64,
     valid: u64,
-    /// The partition's size in blocks, as this server uses it.
+    /// The device's size in blocks.
     blocks: u64,
     /// Block calls, and times the buffer was lent again (a new driver).
     calls: u64,
     lends: u64,
 }
 
-struct WinCell(core::cell::UnsafeCell<Window>);
-unsafe impl Sync for WinCell {}
-static WIN: WinCell =
-    WinCell(core::cell::UnsafeCell::new(Window { h: 0, va: 0, start: 0, valid: 0, blocks: 0, calls: 0, lends: 0 }));
+struct DevCell(core::cell::UnsafeCell<Dev>);
+unsafe impl Sync for DevCell {}
+static DEV: DevCell = DevCell(core::cell::UnsafeCell::new(Dev {
+    ram_h: [0; RAM_OBJECTS],
+    ram_va: [0; RAM_OBJECTS],
+    ram_n: 0,
+    h: 0,
+    va: 0,
+    start: 0,
+    valid: 0,
+    blocks: 0,
+    calls: 0,
+    lends: 0,
+}));
 
-fn win() -> &'static mut Window {
-    unsafe { &mut *WIN.0.get() }
+fn dev() -> &'static mut Dev {
+    unsafe { &mut *DEV.0.get() }
+}
+
+/// Map the ramdisk's storage (once: then it is mine as much as its).
+fn ram_storage() -> Result<(), u64> {
+    let d = dev();
+    if d.ram_n != 0 {
+        return Ok(());
+    }
+    let mut i = 0;
+    loop {
+        let mut m = Message::new(BLK_STORAGE);
+        m.args[0] = i as u64;
+        blk(&mut m)?;
+        let total = (m.args[0] as usize).min(RAM_OBJECTS);
+        for k in 0..2 {
+            let h = m.handles[k] as u64;
+            if h == 0 {
+                continue;
+            }
+            let o = i * 2 + k;
+            let va = if o < total { mem_map(h) } else { E_INVAL };
+            if is_err(va) {
+                handle_close(h);
+                return Err(va);
+            }
+            (d.ram_h[o], d.ram_va[o]) = (h, va);
+        }
+        i += 1;
+        if i * 2 >= total {
+            d.ram_n = total;
+            return Ok(());
+        }
+    }
+}
+
+/// Give a restarted ramdisk the storage back.
+fn ram_adopt() -> Result<(), u64> {
+    let d = dev();
+    for i in 0..d.ram_n.div_ceil(2) {
+        let mut m = Message::new(BLK_ADOPT);
+        m.args[0] = i as u64;
+        m.handles = [d.ram_h[i * 2] as u32, if i * 2 + 1 < d.ram_n { d.ram_h[i * 2 + 1] as u32 } else { 0 }];
+        blk(&mut m)?;
+    }
+    Ok(())
 }
 
 /// Lend the driver my buffer (making it the first time).
 fn lend() -> Result<(), u64> {
-    let w = win();
+    let w = dev();
     if w.h == 0 {
         let h = mem_create(WINDOW);
         if is_err(h) {
@@ -128,10 +174,13 @@ fn lend() -> Result<(), u64> {
 /// A block call for `n` blocks from `first`, at block `at` of the window.
 /// A driver that has restarted has no buffer: lend it again and retry.
 fn block_call(label: u64, first: u64, n: u64, at: u64) -> Result<(), u64> {
+    if dev().h == 0 {
+        lend()?;
+    }
     for _ in 0..2 {
         let mut m = Message::new(label);
         m.args = [first, n, at, 0];
-        win().calls += 1;
+        dev().calls += 1;
         match blk(&mut m) {
             Err(E_BADHANDLE) => lend()?,
             r => return r,
@@ -140,63 +189,74 @@ fn block_call(label: u64, first: u64, n: u64, at: u64) -> Result<(), u64> {
     Err(E_BADHANDLE)
 }
 
-/// Make sure block `b` is in the window; returns where its bytes are.
-fn window_block(b: u64) -> Result<*mut u8, u64> {
-    let w = win();
-    if w.h == 0 {
-        lend()?;
+impl Dev {
+    fn window(&self, i: u64) -> *mut u8 {
+        (self.va + i * BLOCK as u64) as *mut u8
     }
-    if !(w.start <= b && b < w.start + w.valid) {
-        if b >= w.blocks {
-            return Err(E_INVAL);
-        }
-        w.valid = 0;
-        let n = WINDOW.min(w.blocks - b);
-        block_call(DISK_PART_READ_BLOCKS, b, n, 0)?;
-        (w.start, w.valid) = (b, n);
+
+    fn ram(&self, b: u64) -> *mut u8 {
+        let at = b * BLOCK as u64;
+        (self.ram_va[(at / RAM_OBJECT) as usize] + at % RAM_OBJECT) as *mut u8
     }
-    Ok((w.va + (b - w.start) * DISK_BLOCK as u64) as *mut u8)
 }
 
+/// The device as the volume sees it.
+struct Blk;
+
 impl Disk for Blk {
-    fn pieces(&mut self) -> u64 {
-        let pieces = dev_info().map_or(0, |i| i.0); // mount refuses a device this small
-        win().blocks = pieces / PER_BLOCK;
-        win().valid = 0;
-        pieces
-    }
-    fn read(&mut self, piece: u64, buf: &mut [u8; PIECE]) -> Result<(), u64> {
-        if on_disk() {
-            let at = window_block(piece / PER_BLOCK)?;
-            let off = (piece % PER_BLOCK) as usize * PIECE;
-            unsafe { core::ptr::copy_nonoverlapping(at.add(off), buf.as_mut_ptr(), PIECE) };
-            return Ok(());
+    fn blocks(&mut self) -> u64 {
+        let d = dev();
+        d.valid = 0;
+        d.blocks = 0;
+        if !on_disk() && ram_storage().is_err() {
+            return 0;
         }
-        let mut m = Message::new(labels().1);
-        m.args[0] = piece;
-        blk(&mut m)?;
-        if m.len != PIECE as u64 {
+        let bytes = dev_info().map_or(0, |i| i.0); // mount refuses a device this small
+        d.blocks = if on_disk() { bytes / BLOCK as u64 } else { (bytes / BLOCK as u64).min(d.ram_n as u64 * BLK_OBJECT_PAGES) };
+        d.blocks
+    }
+
+    fn read(&mut self, b: u64, out: &mut Block) -> Result<(), u64> {
+        let d = dev();
+        if b >= d.blocks {
             return Err(E_INVAL);
         }
-        buf.copy_from_slice(&m.data[..PIECE]);
+        if !on_disk() {
+            unsafe { core::ptr::copy_nonoverlapping(d.ram(b), out.as_mut_ptr(), BLOCK) };
+            return Ok(());
+        }
+        if !(d.start <= b && b < d.start + d.valid) {
+            d.valid = 0;
+            let n = WINDOW.min(d.blocks - b);
+            block_call(DISK_PART_READ_BLOCKS, b, n, 0)?;
+            (d.start, d.valid) = (b, n);
+        }
+        unsafe { core::ptr::copy_nonoverlapping(d.window(b - d.start), out.as_mut_ptr(), BLOCK) };
         Ok(())
     }
-    fn write(&mut self, piece: u64, buf: &[u8; PIECE]) -> Result<(), u64> {
-        if on_disk() {
-            let b = piece / PER_BLOCK;
-            let at = window_block(b)?;
-            let off = (piece % PER_BLOCK) as usize * PIECE;
-            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), at.add(off), PIECE) };
-            let r = block_call(DISK_PART_WRITE_BLOCKS, b, 1, b - win().start);
-            if r.is_err() {
-                win().valid = 0; // what the block holds now is anyone's guess
-            }
-            return r;
+
+    fn write(&mut self, first: u64, data: &[Block]) -> Result<(), u64> {
+        let d = dev();
+        let n = data.len() as u64;
+        if first + n > d.blocks {
+            return Err(E_INVAL);
         }
-        let mut m = Message::new(labels().2);
-        m.args[0] = piece;
-        m.set_bytes(buf);
-        blk(&mut m)
+        if !on_disk() {
+            for (i, blk) in data.iter().enumerate() {
+                unsafe { core::ptr::copy_nonoverlapping(blk.as_ptr(), d.ram(first + i as u64), BLOCK) };
+            }
+            return Ok(());
+        }
+        for part in 0..n.div_ceil(WINDOW) {
+            let (at, k) = (part * WINDOW, WINDOW.min(n - part * WINDOW));
+            d.valid = 0; // until the write is done, what it holds is anyone's guess
+            for i in 0..k {
+                unsafe { core::ptr::copy_nonoverlapping(data[(at + i) as usize].as_ptr(), d.window(i), BLOCK) };
+            }
+            block_call(DISK_PART_WRITE_BLOCKS, first + at, k, 0)?;
+            (d.start, d.valid) = (first + at, k);
+        }
+        Ok(())
     }
 }
 
@@ -218,9 +278,9 @@ struct Fs {
     mounted: bool,
     epoch: u64,
     mount_us: u64,
-    /// Times the ramdisk restarted and the volume was written back.
-    rewrites: u64,
-    /// Times the device's server restarted (a disk: nothing to write back).
+    /// Times the ramdisk restarted and took its storage back from me.
+    adopted: u64,
+    /// Times the device's server restarted.
     restarts: u64,
     /// The device keeps its contents across its server's restarts.
     persistent: bool,
@@ -245,7 +305,7 @@ fn main() {
     }
     // All zeroes is an empty Volume, and mem_alloc's pages are zeroed.
     let vol = unsafe { &mut *(va as *mut Volume) };
-    let mut fs = Fs { vol, mounted: false, epoch: 0, mount_us: 0, rewrites: 0, restarts: 0, persistent: false, part: 0, failed: 0 };
+    let mut fs = Fs { vol, mounted: false, epoch: 0, mount_us: 0, adopted: 0, restarts: 0, persistent: false, part: 0, failed: 0 };
     fs.mount();
     let mut m = Message::new(0);
     loop {
@@ -253,12 +313,14 @@ fn main() {
         if is_err(r) {
             continue;
         }
-        for &h in m.handles.iter().filter(|&&h| h != 0) {
-            handle_close(h as u64); // nothing here takes handles
-        }
+        // Only READ_MEM and WRITE_MEM take a handle, for the call.
+        let got = m.handles;
         m.handles = [0, 0];
         fs.check_disk();
-        let minted = fs.serve(&mut m);
+        let minted = fs.serve(&mut m, got[0] as u64);
+        for h in got.into_iter().filter(|&h| h != 0) {
+            handle_close(h as u64);
+        }
         if r != 0 {
             m.handles[0] = minted as u32;
             if reply(r, &m) == E_NOSPACE {
@@ -307,10 +369,10 @@ impl Fs {
         };
         let place = core::str::from_utf8(place.bytes()).unwrap_or("?");
         if i.formatted {
-            println!("{}: made a new volume on {} ({} KiB)", me(), place, i.pieces * PIECE as u64 / 1024);
+            println!("{}: made a new volume on {} ({} KiB)", me(), place, i.blocks * BLOCK as u64 / 1024);
         } else {
             println!(
-                "{}: mounted{}{}: replayed {} records in {} us: {} file{}, {} director{}, {} bytes{}",
+                "{}: mounted{}{}: replayed {} chunks in {} us: {} file{}, {} director{}, {} bytes{}",
                 me(),
                 if on_disk() { " " } else { "" },
                 if on_disk() { place } else { "" },
@@ -326,8 +388,8 @@ impl Fs {
         }
     }
 
-    /// If the ramdisk restarted, it has lost the log: write the volume back.
-    /// (A disk hasn't: nothing to do.)
+    /// If the ramdisk restarted, give it back its storage, which I hold.
+    /// (A disk keeps its own: nothing to do.)
     fn check_disk(&mut self) {
         if !self.mounted {
             self.mount();
@@ -342,18 +404,19 @@ impl Fs {
         if self.persistent {
             return;
         }
-        match self.vol.compact(&mut Blk) {
+        match ram_adopt() {
             Ok(()) => {
-                self.rewrites += 1;
-                println!("fs: the ramdisk restarted and lost the log; wrote the volume back ({} records)", self.vol.info().records);
+                self.adopted += 1;
+                println!("fs: the ramdisk restarted; gave it back its storage ({} KiB, nothing lost)", dev().blocks * BLOCK as u64 / 1024);
             }
-            Err(e) => println!("fs: the ramdisk restarted; writing the volume back failed: {}", err_name(e)),
+            // I still have it all; only what glaze reads is stale.
+            Err(e) => println!("fs: the ramdisk restarted; giving it back its storage failed: {}", err_name(e)),
         }
     }
 
     /// Answer `m` in place (label 0 or an error). Returns a handle to pass
     /// back with the reply, or 0.
-    fn serve(&mut self, m: &mut Message) -> u64 {
+    fn serve(&mut self, m: &mut Message, mem: u64) -> u64 {
         let label = m.label;
         let mut minted = 0;
         let r = if !self.mounted {
@@ -361,7 +424,7 @@ impl Fs {
         } else if m.badge > u32::MAX as u64 {
             Err(E_INVAL)
         } else {
-            self.op(label, m.badge as u32, m, &mut minted)
+            self.op(label, m.badge as u32, m, mem, &mut minted)
         };
         if label != FS_READ && label != FS_LIST && label != FS_INFO {
             m.len = 0;
@@ -376,7 +439,7 @@ impl Fs {
         minted
     }
 
-    fn op(&mut self, label: u64, ino: u32, m: &mut Message, minted: &mut u64) -> Result<(), u64> {
+    fn op(&mut self, label: u64, ino: u32, m: &mut Message, mem: u64, minted: &mut u64) -> Result<(), u64> {
         let vol = &mut *self.vol;
         let mut d = Blk;
         match label {
@@ -388,7 +451,7 @@ impl Fs {
                     0 => MSG_DATA,
                     n => (n as usize).min(MSG_DATA),
                 };
-                let n = vol.read(ino, m.args[0], &mut m.data[..want])?;
+                let n = vol.read(&mut d, ino, m.args[0], &mut m.data[..want])?;
                 m.len = n as u64;
                 Ok(())
             }
@@ -435,17 +498,41 @@ impl Fs {
                 vol.stat(ino)?; // any live handle may ask
                 let mut w = Line::new();
                 let i = vol.info();
-                if !info_line(&mut w, &i, m.args[0], self.mount_us, self.rewrites, self.restarts, self.part) {
+                if !info_line(&mut w, &i, m.args[0], self.mount_us, self.adopted, self.restarts, self.part) {
                     return Err(E_NOENT);
                 }
                 m.set_bytes(w.bytes());
                 Ok(())
             }
             FS_COMPACT => {
-                vol.compact(&mut d)?;
+                m.args[0] = vol.compact(&mut d)?;
                 let i = vol.info();
-                m.args[0] = i.records;
-                m.args[1] = i.head;
+                m.args[1] = i.free_segs;
+                m.args[2] = i.segs;
+                Ok(())
+            }
+            FS_READ_MEM | FS_WRITE_MEM => {
+                let write = label == FS_WRITE_MEM;
+                let [off, len, at, _] = m.args;
+                let mut hi = HandleInfo::default();
+                if mem == 0 || handle_info(mem, &mut hi) != 0 || hi.kind != HANDLE_MEMORY {
+                    return Err(E_BADHANDLE);
+                }
+                if !write && hi.rights & R_MEM_WRITE == 0 {
+                    return Err(E_PERM);
+                }
+                let end = at.checked_add(len).ok_or(E_INVAL)?;
+                if end > hi.badge * 4096 {
+                    return Err(E_INVAL);
+                }
+                let va = mem_map(mem);
+                if is_err(va) {
+                    return Err(va);
+                }
+                let buf = unsafe { core::slice::from_raw_parts_mut((va + at) as *mut u8, len as usize) };
+                let r = if write { vol.write(&mut d, ino, off, buf).map(|_| len) } else { vol.read(&mut d, ino, off, buf).map(|n| n as u64) };
+                mem_unmap(va);
+                m.args[0] = r?;
                 Ok(())
             }
             FS_CRASH => {
@@ -492,63 +579,70 @@ fn put_stat(m: &mut Message, st: &fs::Stat) {
 
 fn stop_text(i: &Info) -> &'static str {
     match i.stop {
-        fs::STOP_TORN => "; erased a torn record at the end",
-        fs::STOP_BAD => "; erased a bad record (the log stops there)",
+        fs::STOP_TORN => "; left a torn chunk behind at the end",
+        fs::STOP_BAD => "; left a bad chunk behind (the log stops there)",
         _ => "",
     }
 }
 
 /// Line `n` of the volume report.
-fn info_line(w: &mut Line, i: &Info, n: u64, mount_us: u64, rewrites: u64, restarts: u64, part: u64) -> bool {
+fn info_line(w: &mut Line, i: &Info, n: u64, mount_us: u64, adopted: u64, restarts: u64, part: u64) -> bool {
     use core::fmt::Write;
+    let kib = i.blocks * BLOCK as u64 / 1024;
     let _ = match n {
         0 if on_disk() => write!(
             w,
-            "volume:   disk, kiln partition p{}: {} KiB in {}-byte pieces; epoch {}",
+            "volume:   disk, kiln partition p{}: {} KiB used of {} KiB, {}-byte blocks; {} segments, {} free",
             part,
-            i.pieces * PIECE as u64 / 1024,
-            PIECE,
-            i.seq
+            kib,
+            dev().blocks * BLOCK as u64 / 1024,
+            BLOCK,
+            i.segs,
+            i.free_segs
         ),
-        0 => write!(
-            w,
-            "volume:   ramdisk, {} KiB in {}-byte pieces; epoch {}",
-            i.pieces * PIECE as u64 / 1024,
-            PIECE,
-            i.seq
-        ),
+        0 => write!(w, "volume:   ramdisk, {} KiB, {}-byte blocks; {} segments, {} free", kib, BLOCK, i.segs, i.free_segs),
         1 => write!(
             w,
-            "log:      region {}, {} of {} pieces used ({}%), {} records",
-            i.region,
+            "log:      head at block {}, chunk {}; checkpoint {}, {} chunks since; {} blocks live ({}%)",
             i.head,
-            i.region_pieces,
-            i.head * 100 / i.region_pieces.max(1),
-            i.records
+            i.seq,
+            i.checkpoint,
+            i.since_checkpoint,
+            i.live,
+            i.live * 100 / (i.segs * fs::SEG_BLOCKS).max(1)
         ),
         2 => write!(
             w,
-            "contents: {} file{} ({} bytes), {} director{}; {} of {} data blocks; next inode {}",
+            "contents: {} file{} ({} bytes), {} director{}; {} of {} nodes; next inode {}",
             i.files,
             plural(i.files, "", "s"),
             i.bytes,
             i.dirs,
             plural(i.dirs, "y", "ies"),
-            i.blocks_used,
-            fs::DATA_BLOCKS,
+            i.nodes,
+            fs::MAX_NODES,
             i.next_ino
         ),
         3 if i.formatted => write!(w, "mount:    made a new volume"),
-        3 => write!(w, "mount:    replayed {} records in {} us{}", i.replayed, mount_us, stop_text(i)),
+        3 => write!(w, "mount:    replayed {} chunks in {} us{}", i.replayed, mount_us, stop_text(i)),
         4 if on_disk() => write!(
             w,
-            "since:    {} compactions, {} disk driver restarts (nothing lost); {} block calls, buffer lent {} times",
-            i.compactions,
+            "since:    {} chunks, {} checkpoints, {} segments cleaned; {} disk driver restarts (nothing lost); {} block calls, buffer lent {} times",
+            i.chunks,
+            i.checkpoints,
+            i.cleaned,
             restarts,
-            win().calls,
-            win().lends
+            dev().calls,
+            dev().lends
         ),
-        4 => write!(w, "since:    {} compactions, {} ramdisk restarts written back", i.compactions, rewrites),
+        4 => write!(
+            w,
+            "since:    {} chunks, {} checkpoints, {} segments cleaned; {} ramdisk restarts (nothing lost)",
+            i.chunks,
+            i.checkpoints,
+            i.cleaned,
+            adopted
+        ),
         _ => return false,
     };
     true

@@ -113,7 +113,7 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   the volume on the kiln partition, writes a file, copies a program there
   and powers off; the second finds both and runs the program, then QEMU
   is killed while a file is being overwritten 20000 times; the third
-  mounts what the log holds (erasing the record the kill cut short) with
+  mounts what the log holds (leaving behind the chunk the kill cut short) with
   the file holding one whole write. Nothing outside the partition changes;
 - a disk without a kiln partition, like the development laptop's: the
   disk fs has nothing to mount, `/disk` refuses writes, and the image is
@@ -198,24 +198,38 @@ past its limit. `poweroff` checks that power-off went through the ACPI
 server, not the kernel's QEMU-only fallback.
 
 The file system's volume code (`abi::fs`) has host tests on a disk in
-memory that can lose power after any number of piece writes
-(`tools/kx/tests/fs.rs`). The main one runs a workload that fills the log
-and compacts several times by itself, crashes it at every one of its
-writes in turn (several hundred points), and remounts: each time, exactly
-the operations that had returned are there, and the volume goes on
-working. Others check a torn record at the end is erased, a flipped bit
-or a bad record stops the replay there, losing the newer superblock falls
-back to the log before the last compaction, a removed node's inode number
-is never handed out again (across compaction and remount), holes and
-truncation read zeroes, and a full volume refuses writes without logging
-anything. In QEMU, `fs` through `fs_trace` check files, directories,
-redirects and the errors, pipelines into and out of files, that `..` is
-refused and a copy of the root without `WRITE` (and everything opened
-through it) can't write, that handles from before an fs restart still work
-after the replay, that 9000 overwrites compact the log and survive a
-restart, that glaze can read but not write the ramdisk, that the volume
-outlives a ramdisk restart (written back from the fs server's memory) and
-then an fs restart too, and the trace of a file write.
+memory that can lose power after any number of 4 KiB block writes, so a
+run of blocks can stop part way (`tools/kx/tests/fs.rs`). The main one runs
+a workload on a 1.25 MiB volume that checkpoints and cleans by itself,
+crashes it at every one of its block writes in turn (over a thousand
+points), and remounts: each time, exactly the operations that had returned
+are there, the segment counts the volume keeps match a recount from
+scratch, and the volume goes on working. Another runs random writes,
+truncations, checkpoints and remounts over files reaching the double
+indirect blocks against a model, auditing the counts after every step and
+checking a remount rebuilds the same ones; others check a 6 MiB file, a
+cleaner that has to move live blocks to make room (a 1 MiB file
+overwritten at random on a 3 MiB volume until the device has been written
+over ten times), a full volume (refusing writes, then emptied: a deletion
+or a cut can always go), all 4096 nodes, a torn chunk left behind, a
+flipped bit or a chunk that doesn't apply stopping the roll-forward there
+(a header that fails its CRC, a second entry of a name), a checkpoint whose
+blocks fail their CRCs refused, an indirect block a truncate left alone in
+a segment moved when the segment is cleaned, losing the newer checkpoint falling back to the older one and the log
+after it, a removed node's inode number never handed out again, and holes
+and truncation reading zeroes. In QEMU, `fs` through `fs_trace` check
+files, directories, redirects and the errors, pipelines into and out of
+files, that `..` is refused and a copy of the root without `WRITE` (and
+everything opened through it) can't write, that handles from before an fs
+restart still work after it, that a restart rolls forward exactly the
+chunks since the checkpoint, that 9000 overwrites go round the ramdisk
+many times on checkpoints alone, that a 1 MB file and its copy (twice the
+old limit for all files) go in and out in 256 KiB calls, that deleting
+every other small file leaves segments `fs compact` cleans, that a big
+read refuses a missing, read-only or too small buffer, that glaze can read
+but not write the ramdisk or take its storage, that the volume outlives a
+ramdisk restart (the fs server gives it back its storage) and then an fs
+restart too, and the trace of a file write (no messages to the ramdisk).
 
 The NVMe driver's command building and GPT parsing (`abi::nvme`,
 `abi::gpt`) have host tests (`tools/kx/tests/nvme.rs`): command and
@@ -248,8 +262,10 @@ blocks read through a buffer glaze lends, with a block past either end, a
 read-only buffer and block writes refused, and diskfs's own buffer
 unaffected), `disk_fs_restart` that the disk fs restarts from the disk,
 that the driver's restart cost it nothing but lending its buffer again,
-and that 17000 overwrites compact its
-log onto the disk and survive another restart, and `nvme_unchanged` that
+that 17000 overwrites, many times the volume's size, checkpoint and reuse
+its segments and survive another restart, and that a 2.5 MB file goes to
+the disk and back in 256 KiB calls, survives a restart and copies, and
+`nvme_unchanged` that
 the image, which QEMU would let the driver write anywhere, is byte for byte
 what the harness made outside the kiln partition.
 
@@ -334,11 +350,11 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `<command> \| <filter> [args] [\| …]` | runs a glaze command with its output going through filter servers by IPC, ending at the console: `upper`, `rev` (reverses each line), `grep <text>`, `wc`. `ps \| grep recv \| wc`, `help \| grep trace \| upper` |
 | `cat` | prints the lines you type until ^C, so `cat \| rev` makes the keyboard a source |
 | `ls [path]`, `cat <path>`, `stat <path>` | list a directory, print a file, show a node's kind, size and inode number. Paths starting with `/disk` are on the disk's volume, other paths starting with `/` from the root, others from the current directory; there is no `..` |
-| `cp <file> <new file>` | copy a file, a message at a time, on one volume or between them: `cp /bin/hello.kx /disk/hello.kx`, then `run /disk/hello.kx` after a reboot |
+| `cp <file> <new file>` | copy a file, 256 KiB a call through a memory object, on one volume or between them: `cp /bin/hello.kx /disk/hello.kx`, then `run /disk/hello.kx` after a reboot |
 | `mkdir <path>`, `rm <path>` | make a directory, remove a file or an empty directory |
 | `<command> > <file>`, `<command> >> <file>` | write (or append) any command's output to a file, pipelines included: `ps \| grep recv > procs`, `cat procs \| wc`, `wasm run primes 50 >> out` |
 | `cd [path]`, `cd +<slot>`, `pwd` | change the current directory: a handle to it (writable only if the one it was opened through was); `cd /` goes back to the root; `cd +slot` uses a directory handle glaze holds, such as a read-only copy of the root made with `dup 12 call grant` |
-| `fs [disk] [compact\|crash\|churn <file> <n>]` | the volume's report (with `disk`, the disk volume's): the log's region, use and epoch, the contents, how the last mount went, compactions; `compact` compacts the log now; `crash` kills the fs server, which replays the log when it restarts; `churn` overwrites a file `n` times |
+| `fs [disk] [compact\|crash\|churn <file> <n>\|fill <file> <KiB>]` | the volume's report (with `disk`, the disk volume's): its size and free segments, the head of the log, the checkpoint and the chunks since, the blocks live, the contents, how the last mount went, and the chunks, checkpoints and cleaning since; `compact` checkpoints and cleans the segments at most half live now; `crash` kills the fs server, which mounts the volume again when it restarts; `churn` overwrites a file `n` times; `fill` writes a file of that size, 256 KiB a call, and reads it back to check it |
 | `wasm [list]` | the WebAssembly modules glaze carries: `hello`, `fib`, `primes`, `traps` (ways to fail) and `ops` (374 integer operations checked against V8's answers) |
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
@@ -355,7 +371,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
-| `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards. `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
+| `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards, and the slots of any handles the reply carried (`call 12 OPEN =0 notes` opens a file). `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
 | `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme and diskfs endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
@@ -376,7 +392,7 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
   src/pci.rs      BAR decoding, the capability walk, class names (tested on the host)
-  src/fs.rs       the file system's volume: log records, replay, compaction (tested on the host)
+  src/fs.rs       the file system's volume: a log of chunks, checkpoints, roll-forward, cleaning (tested on the host)
   src/nvme.rs     NVMe registers, commands and the whitelist with its one writable range (tested on the host)
   src/gpt.rs      the GUID partition table (tested on the host)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
@@ -406,7 +422,7 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 9)
   xhci.rs     xHCI host controller driver and USB boot keyboards (task 10)
   acpi.rs     the ACPI server (task 11): uACPI's kernel API, events, the report
-  ramdisk.rs  4 MiB of memory as a block device (task 12)
+  ramdisk.rs  4 MiB of memory as a block device (task 12), its storage shared with the fs server
   fs.rs       the fs server (task 13): abi::fs over the fs protocol, its log on the ramdisk;
               also the disk fs (task 17), its log on the disk's kiln partition
   nvme.rs     the NVMe driver (task 14): Identify, the GPT, reads, and writes to the kiln partition,
@@ -958,13 +974,15 @@ At start the server prints one line: how long the namespace took to load,
 how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
-**Files.** The file system is two servers. The `ramdisk` (task 12) serves
-4 MiB of memory over the block protocol, one 128-byte piece per message,
-starting out with the initial ramdisk's volume (see Spawning tasks). The
-`fs` server (task 13) keeps the volume (`abi::fs`) and serves the fs
-protocol. Only the fs server may write the ramdisk (`R_BLK_WRITE`); glaze
-may read it. The same program runs again as the disk fs (task 17, below),
-with a second volume on the disk.
+**Files.** The file system is two servers. The `ramdisk` (task 12) holds
+4 MiB of memory, four memory objects of 1 MiB, starting out with the
+initial ramdisk's volume (see Spawning tasks), and serves it over the
+block protocol: glaze may read it a 128-byte piece at a time. The `fs`
+server (task 13) serves the fs protocol. It asks the ramdisk for handles
+to its storage (`BLK_STORAGE`, which only it may, `R_BLK_WRITE`) and maps
+them, so it reads and writes the device as memory, with no message per
+block. The same program runs again as the disk fs (task 17, below), with a
+second volume on the disk.
 
 Every handle to the fs server names one file or directory: its badge is
 the node's inode number. Opening a path through a directory handle mints
@@ -978,30 +996,55 @@ directory handle reaches only what is below it: hand a task `/home/x`
 and it has that subtree, nothing else. glaze's root handle comes from the
 boot manifest (badge 1, the root). `APPEND` is label 1, the console's
 `WRITE`, so a file handle takes any task's output: `>` just points glaze's
-output at one, and a pipeline's last filter writes into it.
+output at one, and a pipeline's last filter writes into it. A message
+holds 192 bytes, so big reads and writes go through memory instead:
+`READ_MEM` and `WRITE_MEM` carry a memory object, which the server maps
+for that call only, and move up to all of it (glaze's `cp` and `fs fill`
+use 256 KiB). It must be writable to be read into.
 
-The volume is a log. The device has two superblocks, then two regions:
-the log, and a spare. Every change is one record (a 32-byte header with
-a CRC-32, up to 512 bytes of data, padded to whole pieces): create a node,
-write bytes, truncate, unlink. A record goes to the disk before the change
-is made in memory, so whatever a client was told happened survives a
-crash. Mounting replays the log; it stops at the first piece that isn't a
-record of this epoch, and a record a crash cut short (its checksum fails)
-is erased, so the next record can't run into its leftovers. When the log
-fills, the server writes the whole volume as fresh records into the spare
-region under a new epoch, and then the other superblock, one piece, which
-switches to it; until then the old log is untouched. Inode numbers only go
-up (the superblock carries the next one across compactions), so a handle
-never comes to name someone else's file.
+The volume is log-structured, after Sprite LFS. The device is 4 KiB
+blocks: two checkpoint slots, then segments of 32 blocks (128 KiB), which
+the log runs through. Every change is one *chunk*: a header block and up
+to 15 payload blocks after it in one segment. The payload is file data and
+the indirect blocks that point to it; the header holds the sequence
+number, where the next chunk goes, up to 16 inodes (a node's name, parent,
+size and block pointers: 16 direct, one indirect and one double indirect,
+so a file can reach 4 GiB), the truncations and deletions it makes, and a
+CRC-32 of itself and of each payload block. A chunk goes to the disk
+before the change is made in memory, so whatever a client was told
+happened survives a crash; a big write is several chunks, each atomic.
+Nothing is overwritten in place: a new version of a block goes at the
+head of the log, with new versions of the indirect blocks on its path
+and of the inode, and the old ones are dead. Only metadata is kept in
+memory (up to 4096 nodes, the live-block count of every segment, and a
+cache of 32 blocks); file data stays on the device.
+
+A *checkpoint* writes the node table and the segment counts into the log,
+then the checkpoint block naming them, into the slot the last one didn't
+use: until that one block is written, the old checkpoint stands. Mounting
+reads the newer valid one and rolls the log forward from its head,
+applying each chunk with the next sequence number whose checksums hold;
+it stops at the first that isn't there, at one a crash cut short (a
+payload checksum fails) or at one that doesn't apply, and goes on in a
+fresh segment, so what is left of that chunk is never read again. A
+segment is reused only if it held nothing live at the last checkpoint, so
+a roll-forward never finds its log overwritten. When few segments are
+free, a checkpoint frees those whose blocks have all died, and the
+*cleaner* copies the live blocks of the emptiest segments to the head and
+checkpoints again. Some segments are always kept back for that, so a full
+volume refuses writes but can still checkpoint, clean, and take a
+deletion or a cut. Inode numbers only go up (the checkpoint carries the
+next one), so a handle never comes to name someone else's file.
 
 The fs server can crash and restart without its clients noticing: the new
-instance replays the log from the ramdisk, and every badge still names the
-same node (`fs crash`; glaze's current directory keeps working). Reads,
-writes and opens are replayed to it if it died answering them (`UNLINK`
-and `APPEND` are not: doing them twice is different). If the ramdisk
-restarts, its contents are gone, but the volume is still in the fs
-server's memory: it notices the ramdisk's endpoint epoch change and
-writes everything back before the next request.
+instance mounts the volume again, and every badge still names the same
+node (`fs crash`; glaze's current directory keeps working). Reads, writes
+and opens are replayed to it if it died answering them (`UNLINK` and
+`APPEND` are not: doing them twice is different, nor `READ_MEM` and
+`WRITE_MEM`, which carry a handle: the client sends those again). If the
+ramdisk restarts, the fs server still holds its storage: it notices the
+ramdisk's endpoint epoch change and hands the objects to the new ramdisk
+(`BLK_ADOPT`), which serves the same bytes again, so nothing is lost.
 
 **Disks.** The `nvme` driver (task 14) reads the whole disk and writes
 one partition, the first of kiln's own type (`gpt::KILN_DATA`, a GUID made
@@ -1027,32 +1070,31 @@ driver dies, the kernel turns the controller's bus mastering off and
 releases it, and the new driver resets it and starts again.
 
 The kiln partition is the disk fs's device. `DISK_PART_INFO`, `READ` and
-`WRITE` take the block protocol's messages, so the fs program runs on it
-unchanged as the disk fs (task 17), which alone has the write right
-(`R_DISK_WRITE`). Writing a piece reads its block (unless the driver has
-it already), changes the piece and writes the block back with Force Unit
-Access: the reply comes when the data is on the medium, which is the
-promise the volume's log needs, and a block is written whole or not at
-all, so the pieces next to it are never torn. The volume uses the first
-16 MiB of the partition, which is more than a volume of 1 MiB of data
-needs, so a partition of any size mounts as quickly as a small one.
+`WRITE` take the block protocol's messages, a piece at a time (glaze reads
+the partition with them); the fs program, as the disk fs (task 17), which
+alone has the write right (`R_DISK_WRITE`), moves whole blocks (below).
+Every block is written with Force Unit Access: the reply comes when the
+data is on the medium, which is the promise the volume's log needs, and a
+block is written whole or not at all. The volume uses up to the first
+4 GiB of the partition; mounting reads only the checkpoint and the log
+after it, so a big partition mounts as quickly as a small one.
 glaze shows the volume as `/disk`: its own root handle to the disk fs
 (slot 16), next to the ramdisk's. Files there survive a reboot, and a
-crash at any moment loses at most the record being written. If the driver
-restarts, the disk fs writes nothing back (the disk, unlike the ramdisk,
-still holds the log; it says so, `BLK_PERSISTENT`), and a write the driver
-died doing is replayed to the new one by the kernel.
+crash at any moment loses at most the chunk being written. If the driver
+restarts, the disk fs has nothing to do (the disk still holds the volume;
+it says so, `BLK_PERSISTENT`) but lend its buffer again, and a write the
+driver died doing is replayed to the new one by the kernel.
 
-Pieces of 128 bytes in 192-byte messages would make mounting a long log
-slow, so the disk fs moves whole 4 KiB blocks instead, through shared
-memory. It lends the driver a memory object of 16 pages
+Pieces of 128 bytes in 192-byte messages would be slow, so the disk fs
+moves whole 4 KiB blocks, through shared memory. It lends the driver a memory object of 16 pages
 (`DISK_PART_BUF`); `DISK_PART_READ_BLOCKS` and `DISK_PART_WRITE_BLOCKS`
 then name blocks of the partition and of that buffer, and the driver
 copies between the buffer and its DMA page, one command per block (a
 block is written whole or not at all). The buffer is a window onto 16
-blocks of the partition: mounting reads the log 16 blocks a call, and a
-piece write changes the piece in the window and writes its block back.
-Replaying 2195 records takes 9 calls and about 4 ms under KVM. The driver
+blocks of the partition: reads fill it 16 blocks a call, and a chunk, at
+most 16 blocks, is written in one call. Under KVM, 17000 overwrites take
+about a second, and a 2.5 MB file is written in about 20 ms and read back
+in about 25. The driver
 keeps one buffer per client badge and maps only writable objects of up to
 64 pages, so glaze, which can lend one too and read blocks with it,
 can't make diskfs's reads land in, or its writes come from, memory glaze
@@ -1110,14 +1152,19 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   the global lock (`_GLK`). The ACPI server is trusted with the power,
   the embedded controller and whatever ports and firmware memory the AML
   uses, outside what the kernel keeps for itself.
-- Files: each volume is held whole in its server's memory, its device
-  holding only the log. The ramdisk's volume is lost at a reboot;
-  `/disk` survives one, but exists only where the disk has a kiln data
-  partition (the test disk does; the laptop's doesn't, and making one
-  there is the next step on real hardware). Each volume: at most 256 nodes, 64 KiB per file and 1 MiB of data in all;
-  names up to 48 printable ASCII characters; no rename, links,
-  timestamps or permissions beyond the handle's rights. A write larger
-  than 512 bytes is several records, each atomic, not the whole.
+- Files: the ramdisk's volume is lost at a reboot (or if the ramdisk and
+  the fs server both die); `/disk` survives one, but exists only where
+  the disk has a kiln data partition (the test disk does; the laptop's
+  doesn't, and making one there is the next step on real hardware). Each
+  volume: at most 4096 nodes and 4 GiB of device, files up to 4 GiB; the
+  ramdisk's 4 MiB fills at about 2.5 MB of files, as some segments are
+  kept back for the cleaner and it can't pack a volume tight; names up
+  to 48 printable ASCII characters; no rename, links, timestamps or
+  permissions beyond the handle's rights. A write of more than 15 blocks
+  (or 13, past the direct blocks) is several chunks, each atomic, not the
+  whole. Small writes cost a chunk each (a header, the block, and its
+  indirect blocks): nothing gathers them. The cleaner picks the emptiest
+  segment, not the oldest or coldest.
 - NVMe: writes only to the first kiln data partition, a block per
   piece written, each with Force Unit Access (simple and safe, slow on a
   real disk); the first controller and its first active namespace only;
@@ -1126,7 +1173,7 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   not mounted (no FAT or other file systems).
 - The boot tasks, their endpoints and their handles are fixed in the boot
   manifest. Up to 15 more tasks can be spawned at run time, from programs
-  of at most 64 KiB (the file system's file limit), with at most 49
+  of at most 1 MiB (the kernel's limit), with at most 49
   run-time endpoints. Spawned tasks are never restarted, are not counted
   against any memory limit (each may take up to `HEAP_MAX` with
   `mem_alloc`), and outlive their spawner: task handles can't be passed,
