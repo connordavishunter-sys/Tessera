@@ -4,3 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+# The build script turns kiln.kconfig and .config into abi::config.
+[build-dependencies]
+kconfig = { path = "../tools/config" }

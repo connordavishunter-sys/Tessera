@@ -177,9 +177,9 @@ pub fn init(bi: &BootInfo) {
     arch::write_cr3(k);
 
     let (free, _) = frame_stats();
-    kprintln!("kiln: {} MiB free in {} regions, kernel page table at {:#x}", free / 256, regions, k);
+    kinfo!("kiln: {} MiB free in {} regions, kernel page table at {:#x}", free / 256, regions, k);
     match pool {
-        Some(p) => kprintln!("kiln: DMA pool: {} KiB at {:#x}", want / 1024, p),
+        Some(p) => kinfo!("kiln: DMA pool: {} KiB at {:#x}", want / 1024, p),
         None => kprintln!("kiln: no DMA pool: no {} KiB of free memory below {} MiB", want / 1024, DMA_POOL_LIMIT >> 20),
     }
 }

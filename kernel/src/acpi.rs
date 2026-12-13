@@ -101,7 +101,7 @@ pub fn init(rsdp_pa: u64) {
             kprintln!("kiln: ACPI: ignoring the {} table at {:#x}: {:?}", name(sig), pa, e);
         }
     }
-    kprintln!(
+    kinfo!(
         "kiln: ACPI {} ({}), {} with {} tables",
         if rsdp.revision >= 2 { "2.0+" } else { "1.0" },
         name(&a.oem).trim_end(),
@@ -116,42 +116,42 @@ fn log(a: &Acpi) {
     use abi::acpi::{Polarity, Trigger};
     match &a.madt {
         Some(m) => {
-            kprint!("kiln: ACPI MADT: {} CPUs", m.cpus);
+            kinfo_print!("kiln: ACPI MADT: {} CPUs", m.cpus);
             for io in m.ioapics() {
-                kprint!(", I/O APIC {} at {:#x} (GSI {}+)", io.id, io.addr, io.gsi_base);
+                kinfo_print!(", I/O APIC {} at {:#x} (GSI {}+)", io.id, io.addr, io.gsi_base);
             }
             for o in m.overrides() {
                 let r = m.isa_route(o.irq);
                 let pol = if r.polarity == Polarity::Low { "low" } else { "high" };
                 let trig = if r.trigger == Trigger::Level { "level" } else { "edge" };
-                kprint!(", IRQ {} -> GSI {} ({} {})", o.irq, r.gsi, trig, pol);
+                kinfo_print!(", IRQ {} -> GSI {} ({} {})", o.irq, r.gsi, trig, pol);
             }
-            kprintln!();
+            kinfo!();
         }
         None => kprintln!("kiln: ACPI: no MADT; interrupts go through the 8259 PIC"),
     }
     match &a.fadt {
         Some(f) => {
-            kprint!("kiln: ACPI FADT: SCI IRQ {}", f.sci_irq);
+            kinfo_print!("kiln: ACPI FADT: SCI IRQ {}", f.sci_irq);
             if let Some((port, wide)) = f.pm_timer {
-                kprint!(", PM timer at port {:#x} ({}-bit)", port, if wide { 32 } else { 24 });
+                kinfo_print!(", PM timer at port {:#x} ({}-bit)", port, if wide { 32 } else { 24 });
             }
             match f.reset {
-                Some((g, v)) => kprint!(", reset: {:#x} to {} {:#x}", v, space(g.space), g.address),
-                None => kprint!(", no reset register"),
+                Some((g, v)) => kinfo_print!(", reset: {:#x} to {} {:#x}", v, space(g.space), g.address),
+                None => kinfo_print!(", no reset register"),
             }
-            kprintln!(", {}", if f.has_8042() { "8042 present" } else { "no 8042" });
+            kinfo!(", {}", if f.has_8042() { "8042 present" } else { "no 8042" });
         }
         None => kprintln!("kiln: ACPI: no FADT"),
     }
     if let Some(m) = &a.mcfg {
         for e in m.entries() {
-            kprint!("kiln: ACPI MCFG: PCI segment {} configuration space at {:#x}, buses {}-{}", e.segment, e.base, e.bus_start, e.bus_end);
-            kprintln!();
+            kinfo_print!("kiln: ACPI MCFG: PCI segment {} configuration space at {:#x}, buses {}-{}", e.segment, e.base, e.bus_start, e.bus_end);
+            kinfo!();
         }
     }
     if let Some(h) = a.hpet {
-        kprintln!("kiln: ACPI HPET at {:#x}", h);
+        kinfo!("kiln: ACPI HPET at {:#x}", h);
     }
 }
 

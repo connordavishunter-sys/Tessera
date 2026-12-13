@@ -1,0 +1,175 @@
+# kiln's build options. `make config` (a menu in the terminal) and
+# `make xconfig` (a window) edit them and save `.config`; the format is
+# described in tools/config/src/lib.rs. The Makefile reads `.config` for
+# what it builds and how it runs QEMU, and the kernel and programs see
+# every option as a constant in `abi::config`.
+
+mainmenu "kiln configuration"
+
+menu "Running in QEMU"
+
+config QEMU_MEMORY
+    string "Guest memory (QEMU -m)"
+    default "256M"
+    help
+      How much memory the virtual machine gets, as QEMU's -m takes it:
+      256M, 1G, ... The kernel uses what the firmware's memory map
+      gives it. `make MEMORY=...` overrides this for one run.
+
+config QEMU_KVM
+    bool "Use KVM (hardware virtualization)"
+    default n
+    help
+      Run make run, make test and make boot-test under KVM: much faster,
+      but it needs /dev/kvm. Without it QEMU emulates the CPU (TCG).
+      `make KVM=1` or `KVM=0` overrides this for one run.
+
+choice QEMU_CPU
+    prompt "CPU model"
+    default QEMU_CPU_AUTO
+    help
+      The CPU QEMU shows the guest.
+
+config QEMU_CPU_AUTO
+    bool "The accelerator's default (host under KVM, qemu64 + SMEP + SMAP under TCG)"
+
+config QEMU_CPU_MAX
+    bool "max: every feature QEMU can give"
+
+config QEMU_CPU_CUSTOM
+    bool "A model I name"
+
+endchoice
+
+config QEMU_CPU_MODEL
+    string "CPU model (QEMU -cpu)"
+    default "qemu64,+smep,+smap"
+    depends on QEMU_CPU_CUSTOM
+    help
+      Passed to QEMU's -cpu as it is, e.g. Skylake-Client or
+      qemu64,+smep,+smap. kiln needs x86-64 with NX.
+
+config QEMU_SERIAL_ONLY
+    bool "make run without a window (serial console only)"
+    default n
+    help
+      Make `make run` what `make run-serial` is: no QEMU window, the
+      serial console in the terminal (quit with Ctrl-A then X).
+
+endmenu
+
+menu "Programs"
+
+comment "Boot programs: the kernel starts these at boot"
+
+config PROG_WASM
+    bool "WebAssembly runtime (wasm)"
+    default y
+    help
+      The wasm server, which runs WebAssembly modules for glaze's
+      `wasm` command. Without it, `wasm run` answers E_DEAD.
+
+config PROG_EDU
+    bool "edu device driver (edu)"
+    default y
+    help
+      A driver for QEMU's edu test device (-device edu): an example of
+      a user-space PCI driver with MSI interrupts.
+
+config PROG_XHCI
+    bool "USB keyboards (xhci)"
+    default y
+    help
+      The xHCI USB driver, for boot-protocol USB keyboards. Without it
+      the console reads only a PS/2 keyboard and the serial port.
+
+config PROG_ACPI
+    bool "ACPI power (acpi)"
+    default y
+    help
+      The ACPI server (uACPI): power-off through \_S5, the power button,
+      the lid, batteries. Without it the kernel can only power off a
+      machine whose S5 sleep type it knows (QEMU's).
+
+config PROG_NVME
+    bool "NVMe disk driver and the disk fs (nvme, diskfs)"
+    default y
+    help
+      The NVMe driver and the second fs server on the disk's kiln data
+      partition (/disk). Without them there is no /disk.
+
+comment "The initial ramdisk's /bin: programs run and spawn load"
+
+config INITRD_HELLO
+    bool "hello (the test program)"
+    default y
+
+config INITRD_FILTER
+    bool "filter (upper, rev, grep, wc; init's 'shout' service)"
+    default y
+    help
+      The filter program, for pipelines started at run time and for
+      the 'shout' service /etc/init starts. Without it init says it
+      can't start it.
+
+endmenu
+
+menu "File system"
+
+config RAMDISK_MIB
+    int "Ramdisk size (MiB)"
+    range 2 6
+    default 4
+    help
+      The ramdisk's memory, in 1 MiB memory objects, which the volume
+      in it fills to about two thirds (the rest is kept for the
+      cleaner). The initial ramdisk image is made for this size. At
+      most 6: the fs server maps every object, and a task holds at
+      most 8 mappings (one more is for the buffers cp and fill lend).
+
+config FS_CACHE_BLOCKS
+    int "Volume block cache (4 KiB blocks)"
+    range 8 256
+    default 32
+    help
+      Blocks each fs server keeps in memory: indirect blocks and recent
+      data. Each block is 4 KiB of the server's memory.
+
+endmenu
+
+menu "Kernel"
+
+config KERNEL_TIMESLICE_MS
+    int "Scheduler time slice (ms)"
+    range 1 100
+    default 10
+    help
+      How long a task runs before the next ready one of its priority
+      gets the CPU.
+
+config IPC_TRACE_RING
+    int "IPC trace ring (events)"
+    range 16 4096
+    default 256
+    help
+      How many of the last traced IPC events the kernel keeps for
+      glaze's `trace` (each is 64 bytes of kernel memory).
+
+choice KERNEL_LOG
+    prompt "Kernel log"
+    default KERNEL_LOG_NORMAL
+    help
+      What the kernel prints on the serial port and the screen.
+
+config KERNEL_LOG_QUIET
+    bool "Quiet: only problems (faults, panics, what failed)"
+
+config KERNEL_LOG_NORMAL
+    bool "Normal: also the hardware found and tasks started"
+
+config KERNEL_LOG_VERBOSE
+    bool "Verbose: also every call refused for lack of rights"
+
+endchoice
+
+endmenu

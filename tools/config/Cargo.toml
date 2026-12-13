@@ -1,0 +1,17 @@
+[package]
+name = "kconfig"
+version = "0.1.0"
+edition = "2024"
+description = "kiln's build configuration: the kiln.kconfig parser, .config and abi::config, and the terminal menu"
+
+# std only: abi's build script uses this crate, so whatever it depends on,
+# every kiln crate's lockfile would list. The window front end, which needs
+# egui, is tools/xconfig.
+[dependencies]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "kconfig"
+path = "src/bin/kconfig.rs"

@@ -94,3 +94,24 @@ macro_rules! kprintln {
     () => { $crate::kprint!("\n") };
     ($($t:tt)*) => {{ $crate::kprint!($($t)*); $crate::kprint!("\n"); }};
 }
+
+/// `kprint!` for what the kernel found and did, as opposed to what went
+/// wrong: left out when kiln.kconfig's `KERNEL_LOG` is quiet.
+#[macro_export]
+macro_rules! kinfo_print {
+    ($($t:tt)*) => {
+        if !abi::config::KERNEL_LOG_QUIET {
+            $crate::kprint!($($t)*)
+        }
+    };
+}
+
+/// `kprintln!` for what the kernel found and did (see `kinfo_print!`).
+#[macro_export]
+macro_rules! kinfo {
+    ($($t:tt)*) => {
+        if !abi::config::KERNEL_LOG_QUIET {
+            $crate::kprintln!($($t)*)
+        }
+    };
+}

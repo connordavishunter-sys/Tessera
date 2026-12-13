@@ -53,7 +53,58 @@ You need:
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer + PS/2 keyboard), serial log in this terminal
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
+make config     # the build options, in a menu in the terminal
+make xconfig    # the same in a window, with buttons that build, run and test
 ```
+
+### Configuration
+
+`kiln.kconfig` declares the build options, in a small dialect of Linux's
+Kconfig: menus, `bool`, `int` (with a `range`) and `string` options, a
+`choice` of one of several, `default`, `depends on` (`!`, `&&`, `||`,
+`SYM = value`) and `help`. The choices are saved in `.config`, which is not
+in git. Two front ends edit it, and both use the same core
+(`tools/config/src/lib.rs`), which parses the file, applies dependencies and
+choices, and reads and writes `.config`:
+
+- `make config`: a terminal menu that uses only std. The terminal goes raw
+  through `stty` and the drawing is ANSI escapes. Keys: arrows (or hjkl) to
+  move, Enter to open a menu or change an option, Space to toggle, `y` or
+  `n` to set, `d` for the default, `?` for help, `s` to save, `q` to quit
+  (it asks before throwing away changes).
+- `make xconfig`: a window (egui, `tools/xconfig`). The menus are on the
+  left, the options in the middle and the selected option's help on the
+  right. Changed options are bold, each with a button that puts back its
+  default. Save, Revert and Defaults are along the top. The build bar runs
+  `make`, `make run`, `make run-serial`, `make test`, `make kx-test` or
+  `make clean`, saving first, and shows their output as it comes, with a
+  Stop button. `xconfig --open "Programs"` starts on a menu.
+
+`make defconfig` resets every option to its default. Every `make` first
+brings `.config` up to date with `kiln.kconfig`. A new option gets its
+default, and a line that names no option, or a value that doesn't fit, is
+dropped with a warning. `.config` is rewritten only when its content
+changes, so nothing rebuilds for nothing. The tools also run outside make:
+`tools/config/target/release/kconfig show` prints every value, `diff` the
+ones that aren't defaults, and `check` validates.
+
+The options reach the build two ways. The Makefile includes `.config`
+(`KILN_NAME=value` lines). abi's build script turns it into constants in
+`abi::config` (`abi::config::RAMDISK_MIB`, `PROG_WASM`...), which the kernel
+and the programs use:
+
+| Menu | Options |
+| --- | --- |
+| Running in QEMU | guest memory, KVM, the CPU model (the accelerator's default, `max`, or one you name), `make run` without a window |
+| Programs | which optional boot programs are on the ESP and started (wasm, edu, xhci, acpi, nvme with the disk fs); hello and filter in the initial ramdisk |
+| File system | the ramdisk's size (2 to 6 MiB, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
+| Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
+
+The kernel starts only the boot programs the configuration keeps, and
+doesn't look for the others on the ESP, so calls to their endpoints get
+E_DEAD. `KVM=1` or `MEMORY=...` on the command line still override the
+configuration for one run. The tests expect the defaults: `make test`
+prints which options differ before it starts.
 
 `make run` gives you two consoles. The QEMU window shows the framebuffer,
 and the terminal shows the serial port, which also carries the kernel log.
@@ -422,7 +473,7 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 9)
   xhci.rs     xHCI host controller driver and USB boot keyboards (task 10)
   acpi.rs     the ACPI server (task 11): uACPI's kernel API, events, the report
-  ramdisk.rs  4 MiB of memory as a block device (task 12), its storage shared with the fs server
+  ramdisk.rs  memory as a block device (task 12; 4 MiB by default), its storage shared with the fs server
   fs.rs       the fs server (task 13): abi::fs over the fs protocol, its log on the ramdisk;
               also the disk fs (task 17), its log on the disk's kiln partition
   nvme.rs     the NVMe driver (task 14): Identify, the GPT, reads, and writes to the kiln partition,
@@ -440,6 +491,9 @@ tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 tools/boot_test.py boots altered ESPs (missing or corrupt files)
 tools/kx/          host tools: elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk), and the tests
+tools/config/      the configuration's core (kiln.kconfig, .config, abi::config) and the terminal menu (kconfig)
+tools/xconfig/     the configuration in a window (egui), with make's targets
+kiln.kconfig       the build options (see Configuration)
 user/pie.ld        linker script: static position-independent programs, a page per segment
 ```
 
@@ -455,11 +509,12 @@ They are then copied onto the ESP:
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
 build/esp/kiln/*.kx              the boot programs: console, ping, glaze, filter, wasm, edu, xhci, acpi, ramdisk, fs, nvme, names, init
+                                 (wasm, edu, xhci, acpi and nvme unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /bin/hello.kx, /bin/filter.kx and /etc/init
 ```
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
-programs in `SPAWNED` and `INITRD_BIN` (Makefile) to `/bin` and the files
+programs in `INITRD_BIN` (Makefile; the configuration picks them) to `/bin` and the files
 under `initrd/` to the same paths, with `abi::fs` itself, so the volume is
 exactly what the fs server mounts. To change a program, replace its `.kx`
 file (or rebuild `initrd.img`); neither the loader nor the kernel needs
@@ -522,7 +577,7 @@ struct definitions. It does the following:
   double fault on its own IST stack, which panics and names the task. NMI and
   machine checks also get an IST stack, because they can arrive in the first
   instructions of `syscall_entry`, before it has left the user stack.
-- **Scheduling.** Preemptive round-robin with 10 ms time slices, and
+- **Scheduling.** Preemptive round-robin with 10 ms time slices (`KERNEL_TIMESLICE_MS`), and
   *tickless*: there is no periodic timer interrupt. The TSC is the clock
   (kernel time is in nanoseconds), and the local APIC timer is armed in
   one-shot mode for the next moment the kernel has to act: the earliest
@@ -834,7 +889,7 @@ kernel replays it for a restarted server, a reply comes too late, or an
 interrupt arrives. Events carry a sequence number, a TSC timestamp, the
 client and server tasks, the badge, the label, `args[0]` and the client's
 call number, which ties a call's events together. They go into one ring of
-the last 256 events in the kernel.
+the last 256 events in the kernel (`IPC_TRACE_RING`).
 
 Tracing is a capability like everything else: a handle with the `trace`
 right turns it on for its endpoint and reads that endpoint's events, from
@@ -1017,7 +1072,7 @@ Nothing is overwritten in place: a new version of a block goes at the
 head of the log, with new versions of the indirect blocks on its path
 and of the inode, and the old ones are dead. Only metadata is kept in
 memory (up to 4096 nodes, the live-block count of every segment, and a
-cache of 32 blocks); file data stays on the device.
+cache of 32 blocks by default, `FS_CACHE_BLOCKS`); file data stays on the device.
 
 A *checkpoint* writes the node table and the segment counts into the log,
 then the checkpoint block naming them, into the slot the last one didn't

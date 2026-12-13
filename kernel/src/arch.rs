@@ -378,7 +378,7 @@ fn init_ioapics() {
         for i in 0..a.inputs {
             ioapic_write(&a, 0x10 + 2 * i, 1 << 16); // masked
         }
-        kprintln!("kiln: I/O APIC {} at {:#x}: GSI {}-{}", io.id, io.addr, a.gsi_base, a.gsi_base + a.inputs - 1);
+        kinfo!("kiln: I/O APIC {} at {:#x}: GSI {}-{}", io.id, io.addr, a.gsi_base, a.gsi_base + a.inputs - 1);
         list[*n] = Some(a);
         *n += 1;
     }
@@ -438,7 +438,7 @@ pub fn sci_enable(irq: u8) -> bool {
     let gsi = ROUTES.get()[irq as usize];
     if let Some(io) = ioapic_for(gsi) {
         let v = ioapic_read(&io, 0x10 + 2 * (gsi - io.gsi_base));
-        kprintln!(
+        kinfo!(
             "kiln: SCI: IRQ {} on GSI {}, {}, active {}",
             irq,
             gsi,
@@ -810,7 +810,7 @@ fn init_protection() {
     write_cr4(cr4);
     *SMAP.get() = smap;
     let on = |b| if b { "on" } else { "off (not supported by this CPU)" };
-    kprintln!(
+    kinfo!(
         "kiln: NX {}, SMEP {}, SMAP {}, kernel write protection on",
         on(nx_enabled()),
         on(smep),
@@ -866,7 +866,7 @@ fn init_random() {
     *HAS_RDRAND.get() = ecx & (1 << 30) != 0 && rdrand().is_some();
     *RNG.get() = rdtsc();
     let source = if *HAS_RDRAND.get() { "RDRAND" } else { "the TSC (no RDRAND on this CPU)" };
-    kprintln!("kiln: task load addresses are random, from {}", source);
+    kinfo!("kiln: task load addresses are random, from {}", source);
 }
 
 /// A random 64-bit number.
@@ -898,7 +898,7 @@ pub fn init() {
     init_pic();
     init_timer();
     let c = CLOCK.get();
-    kprintln!(
+    kinfo!(
         "kiln: GDT/TSS/IDT loaded, syscall/sysret on, device IRQs through {}",
         if ioapic_mode() { "the I/O APIC" } else { "the 8259 PIC (no ACPI MADT)" }
     );
@@ -908,7 +908,7 @@ pub fn init() {
         TscSource::Pit => "measured against the PIT",
         TscSource::PmTimer => "measured against the ACPI PM timer",
     };
-    kprintln!(
+    kinfo!(
         "kiln: tickless: TSC {} MHz ({}), LAPIC timer {} kHz (one-shot)",
         c.tsc_hz / 1_000_000,
         source,

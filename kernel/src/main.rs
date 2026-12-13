@@ -72,11 +72,11 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
     // From here on the log is on the screen too (the loader of this version
     // has mapped the framebuffer for us).
     fbcon::init(&bi.fb);
-    kprintln!(
+    kinfo!(
         "kiln: framebuffer {}x{}, kernel log on screen until the console starts",
         bi.fb.width, bi.fb.height
     );
-    kprintln!(
+    kinfo!(
         "kiln: kernel image at {:#x} (phys {:#x}, {} KiB), {} boot modules",
         bi.kernel_virt, bi.kernel_phys, bi.kernel_pages * 4, bi.module_count
     );

@@ -1,0 +1,9 @@
+[package]
+name = "xconfig"
+version = "0.1.0"
+edition = "2024"
+description = "kiln's build configuration in a window: the options of kiln.kconfig, and make's targets"
+
+[dependencies]
+kconfig = { path = "../config" }
+eframe = "0.38"

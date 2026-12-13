@@ -264,7 +264,7 @@ fn init_guard_pages() {
     for s in KSTACKS.get().iter() {
         mm::unmap_kernel_page(s.guard.as_ptr() as u64);
     }
-    kprintln!("kiln: {} kernel stacks of {} KiB, each above an unmapped guard page", MAX_TASKS, KSTACK_SIZE / 1024);
+    kinfo!("kiln: {} kernel stacks of {} KiB, each above an unmapped guard page", MAX_TASKS, KSTACK_SIZE / 1024);
 }
 
 /// The task whose kernel-stack guard page contains `addr`, if any.
@@ -486,7 +486,7 @@ fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bo
 fn spawn_with(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bool, restart: bool) {
     load_task(tid, name, image, driver, pci, restart);
     let t = &k().tasks[tid];
-    kprintln!("kiln: started task {} '{}' ({} pages) at {:#x}", tid, name, t.user_pages, t.base);
+    kinfo!("kiln: started task {} '{}' ({} pages) at {:#x}", tid, name, t.user_pages, t.base);
 }
 
 /// Load a task without saying so (the caller does).
@@ -542,7 +542,7 @@ pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64
     }
     k().spawned += 1;
     let t = &k().tasks[tid];
-    kprintln!("kiln: task {} '{}' spawned task {} '{}' ({} pages) at {:#x}", parent, name(parent), tid, name(tid), t.user_pages, t.base);
+    kinfo!("kiln: task {} '{}' spawned task {} '{}' ({} pages) at {:#x}", parent, name(parent), tid, name(tid), t.user_pages, t.base);
     Ok(tid)
 }
 
@@ -584,20 +584,33 @@ pub fn init(bi: &BootInfo) {
     let (first, last) = (TID_FILTERS[0].0, TID_FILTERS[TID_FILTERS.len() - 1].0);
     announce(first, last);
     // The rest start two lines' worth at a time (`ps` has the details).
-    load_task(TID_WASM, "wasm", module(bi, "wasm"), false, false, true);
+    // Those kiln.kconfig turns off aren't loaded (or looked for): calls to
+    // their endpoints get E_DEAD.
+    use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_WASM, PROG_XHCI};
+    if PROG_WASM {
+        load_task(TID_WASM, "wasm", module(bi, "wasm"), false, false, true);
+    }
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
-    load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
+    if PROG_EDU {
+        load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
+    }
     // The USB driver: PCI only; it types into the console through IPC.
-    load_task(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
-    k().tasks[TID_ACPI].acpi = true;
-    load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
+    if PROG_XHCI {
+        load_task(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
+    }
+    if PROG_ACPI {
+        k().tasks[TID_ACPI].acpi = true;
+        load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
+    }
     announce(TID_WASM, TID_ACPI);
     // The file system: a ramdisk holding the bytes, and the fs server,
     // which keeps its log there. Neither is a driver.
     load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
     load_task(TID_FS, "fs", module(bi, "fs"), false, false, true);
-    // The NVMe driver: PCI only, read-only.
-    load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
+    // The NVMe driver: PCI only.
+    if PROG_NVME {
+        load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
+    }
     // The name server, and init, which starts the services the initial
     // ramdisk lists (and may spawn tasks, as glaze may).
     load_task(TID_NAMES, "names", module(bi, "names"), false, false, true);
@@ -606,18 +619,20 @@ pub fn init(bi: &BootInfo) {
     load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
     // The disk fs: the same program as the fs server, on the NVMe driver's
     // kiln partition.
-    load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
+    if PROG_NVME {
+        load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
+    }
     announce(TID_RAMDISK, TID_DISKFS);
 }
 
-/// One line for boot tasks `first` to `last`: the boot log must fit a
-/// small screen.
+/// One line for boot tasks `first` to `last` (those loaded): the boot log
+/// must fit a small screen.
 fn announce(first: usize, last: usize) {
-    kprint!("kiln: started tasks {}-{}", first, last);
-    for tid in first..=last {
-        kprint!(" '{}' at {:#x}", name(tid), k().tasks[tid].base);
+    kinfo_print!("kiln: started tasks {}-{}", first, last);
+    for tid in (first..=last).filter(|&t| k().tasks[t].state != State::Free) {
+        kinfo_print!(" '{}' at {:#x}", name(tid), k().tasks[tid].base);
     }
-    kprintln!();
+    kinfo!();
 }
 
 /// Enter the first task (idle); interrupts take it from there.
@@ -626,7 +641,7 @@ pub fn start() -> ! {
     kk.current = 0;
     kk.tasks[0].state = State::Running;
     arch::set_kernel_stack(kstack_top(0));
-    kprintln!("kiln: starting scheduler");
+    kinfo!("kiln: starting scheduler");
     let mut boot_rsp = 0u64;
     unsafe { switch_context(&mut boot_rsp, kk.tasks[0].ksp) };
     unreachable!()
@@ -681,8 +696,9 @@ pub fn schedule() {
     unsafe { switch_context(old, new) };
 }
 
-/// The longest a task runs while another one is ready.
-const SLICE_NS: u64 = 10_000_000;
+/// The longest a task runs while another one is ready
+/// (`KERNEL_TIMESLICE_MS` in kiln.kconfig).
+const SLICE_NS: u64 = abi::config::KERNEL_TIMESLICE_MS * 1_000_000;
 const NEVER: u64 = u64::MAX;
 
 /// The one-shot timer went off: wake whoever's timeout or sleep is over,

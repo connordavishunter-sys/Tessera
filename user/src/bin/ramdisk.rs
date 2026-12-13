@@ -1,4 +1,5 @@
-//! The ramdisk: 4 MiB of memory served as a block device (`PROTO_BLOCK`).
+//! The ramdisk: memory served as a block device (`PROTO_BLOCK`), 4 MiB
+//! unless kiln.kconfig's `RAMDISK_MIB` says otherwise.
 //! It holds the file system's log.
 //!
 //! The storage is `OBJECTS` memory objects of 1 MiB. The fs server asks
@@ -23,7 +24,7 @@ use ulib::*;
 
 ulib::entry!(main);
 
-const OBJECTS: usize = 4;
+const OBJECTS: usize = abi::config::RAMDISK_MIB as usize;
 const OBJECT: usize = BLK_OBJECT_PAGES as usize * 4096;
 const SIZE: usize = OBJECTS * OBJECT;
 const PIECES: u64 = (SIZE / PIECE) as u64;

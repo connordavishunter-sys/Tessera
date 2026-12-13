@@ -6,13 +6,41 @@
 #   make test       boot headless and drive glaze through tools/qemu_test.py
 #   make boot-test  boot from broken ESPs (missing/corrupt files): tools/boot_test.py
 #   make kx-test    host tests of the KX format, validator and converter
+#   make config     the build options, in a menu in the terminal
+#   make xconfig    the build options in a window, with buttons for make's targets
+#   make defconfig  every option back to its default
 #
-# Add KVM=1 to run, run-serial, test or boot-test to use hardware
-# virtualization (needs /dev/kvm) with the host's CPU model.
+# The options (kiln.kconfig) are saved in .config, which this file reads:
+# QEMU's memory, KVM and CPU, which programs the ESP and the initial ramdisk
+# hold, and how they run. The kernel and the programs see them as constants
+# (abi::config). Every make brings .config up to date with kiln.kconfig
+# first, so a new option starts at its default.
+#
+# Add KVM=1 (or 0) to run, run-serial, test or boot-test to override the
+# configured choice for one run, and MEMORY=... likewise.
+
+KCONFIG := tools/config/target/release/kconfig
+XCONFIG := tools/xconfig/target/release/xconfig
+CONFIG_GOALS := config xconfig defconfig kconfig-tool clean
+
+# Not for the goals that make or remove .config themselves.
+ifneq ($(filter-out $(CONFIG_GOALS),$(or $(MAKECMDGOALS),all)),)
+-include .config
+# Rewritten only when what it says changes (an option added to kiln.kconfig,
+# a hand edit to tidy), so the crates don't rebuild for nothing; make then
+# reads it again.
+.config: FORCE | kconfig-tool
+	@$(KCONFIG) olddefconfig
+endif
 
 QEMU   ?= qemu-system-x86_64
-MEMORY ?= 256M
-KVM    ?= 0
+MEMORY ?= $(or $(KILN_QEMU_MEMORY),256M)
+KVM    ?= $(if $(filter y,$(KILN_QEMU_KVM)),1,0)
+ifeq ($(KILN_QEMU_CPU),QEMU_CPU_MAX)
+QEMU_CPU ?= max
+else ifeq ($(KILN_QEMU_CPU),QEMU_CPU_CUSTOM)
+QEMU_CPU ?= $(KILN_QEMU_CPU_MODEL)
+endif
 # Under KVM, the PIC and IOAPIC are emulated in QEMU (kernel-irqchip=split)
 # rather than in the host kernel. With the in-kernel irqchip, a QEMU built
 # with io_uring support (as distribution packages often are) misses main-loop
@@ -42,13 +70,19 @@ OVMF_VARS ?= $(word 2,$(subst :, ,$(OVMF_PAIR)))
 
 USER_DIR   := user/target/x86_64-unknown-none/release
 KX_TOOLS   := tools/kx/target/release
+# Every program is built; the ESP holds the boot programs .config keeps (the
+# kernel starts those, and doesn't look for the others).
 PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init
+optional    = $(if $(filter y,$(KILN_$(1))),$(2))
+BOOT_PROGRAMS := console ping glaze filter $(call optional,PROG_WASM,wasm) $(call optional,PROG_EDU,edu) \
+  $(call optional,PROG_XHCI,xhci) $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init
 # Programs that only run when spawned: they live in the initial ramdisk.
 SPAWNED    := hello
 # The initial ramdisk: a kiln volume with these programs in /bin and the
-# files under initrd/ (such as /etc/init).
+# files under initrd/ (such as /etc/init), made for the configured size.
 INITRD     := build/initrd.img
-INITRD_BIN := $(SPAWNED) filter
+INITRD_BIN := $(call optional,INITRD_HELLO,hello) $(call optional,INITRD_FILTER,filter)
+RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),4) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp
@@ -59,9 +93,26 @@ QEMU_ARGS = -machine q35 -accel $(QEMU_ACCEL) -cpu $(QEMU_CPU) -m $(MEMORY) -net
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:$(ESP)
 
-.PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test
+.PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test \
+  config xconfig defconfig kconfig-tool config-note FORCE
 
 all: $(EFI)
+
+# The configuration tools: tools/config (std only) and tools/xconfig (egui).
+kconfig-tool:
+	@cd tools/config && cargo build --release --quiet
+
+config: kconfig-tool
+	@$(KCONFIG)
+
+xconfig:
+	cd tools/xconfig && cargo build --release
+	$(XCONFIG)
+
+defconfig: kconfig-tool
+	$(KCONFIG) defconfig
+
+FORCE:
 
 # The user programs are static position-independent executables, which
 # elf2kx (tools/kx) converts to the KX images the loader hands the kernel.
@@ -72,7 +123,7 @@ user: kx-tools
 	cd user && cargo build --release
 	mkdir -p build/kx
 	for p in $(PROGRAMS) $(SPAWNED); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
-	$(KX_TOOLS)/mkvol -o $(INITRD) $(foreach p,$(INITRD_BIN),build/kx/$(p).kx=/bin/$(p).kx) \
+	$(KX_TOOLS)/mkvol -o $(INITRD) --size $(RAMDISK_BYTES) $(foreach p,$(INITRD_BIN),build/kx/$(p).kx=/bin/$(p).kx) \
 	  $(foreach f,$(shell cd initrd && find . -type f | sort),initrd/$(f:./%=%)=/$(f:./%=%))
 
 kernel:
@@ -88,7 +139,7 @@ $(EFI): user kernel boot
 	cp $(BOOT_EFI) $(EFI)
 	cp $(KERNEL_ELF) $(ESP)/kiln/kernel.elf
 	rm -f $(ESP)/kiln/*.kx
-	for p in $(PROGRAMS); do cp build/kx/$$p.kx $(ESP)/kiln/ || exit 1; done
+	for p in $(BOOT_PROGRAMS); do cp build/kx/$$p.kx $(ESP)/kiln/ || exit 1; done
 	cp $(INITRD) $(ESP)/kiln/initrd.img
 
 build/OVMF_VARS.fd: | check-ovmf
@@ -98,14 +149,22 @@ build/OVMF_VARS.fd: | check-ovmf
 check-ovmf:
 	@test -n "$(OVMF_CODE)" || { echo "OVMF not found: install it (apt install ovmf / dnf install edk2-ovmf / pacman -S edk2-ovmf) or set OVMF_CODE=... OVMF_VARS=..."; exit 1; }
 
+# QEMU_SERIAL_ONLY in .config makes run what run-serial is.
+RUN_OUTPUT := $(if $(filter y,$(KILN_QEMU_SERIAL_ONLY)),-display none -serial mon:stdio,-serial stdio)
+
 run: all build/OVMF_VARS.fd
-	$(QEMU) $(QEMU_ARGS) -serial stdio
+	$(QEMU) $(QEMU_ARGS) $(RUN_OUTPUT)
 
 run-serial: all build/OVMF_VARS.fd
 	$(QEMU) $(QEMU_ARGS) -display none -serial mon:stdio
 
 kx-test: user
 	cd tools/kx && cargo test --release
+	cd tools/config && cargo test --release
+
+# The tests check the default configuration: say so if this isn't it.
+config-note: kconfig-tool
+	@$(KCONFIG) diff >/dev/null || { echo "note: .config isn't the defaults (make defconfig resets it); the tests expect them, and it sets:"; $(KCONFIG) diff; }
 
 # A fresh copy of the UEFI variable store each run, so tests start the same way.
 # TEST_ARGS goes to the runner, e.g. make test TEST_ARGS="-k crash".
@@ -115,7 +174,7 @@ boot-test: all | check-ovmf
 	python3 tools/boot_test.py --qemu $(QEMU) --accel $(QEMU_ACCEL) --cpu $(QEMU_CPU) --memory $(MEMORY) \
 	  --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) --esp $(ESP)
 
-test: all kx-test boot-test | check-ovmf
+test: config-note all kx-test boot-test | check-ovmf
 	python3 tools/wat2wasm.py --check
 	mkdir -p build
 	cp $(OVMF_VARS) build/test-OVMF_VARS.fd
@@ -127,4 +186,5 @@ clean:
 	cd kernel && cargo clean
 	cd boot && cargo clean
 	cd tools/kx && cargo clean
+	cd tools/config && cargo clean
 	rm -rf build

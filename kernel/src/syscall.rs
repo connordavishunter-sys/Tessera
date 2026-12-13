@@ -25,7 +25,8 @@ const MSG_SIZE: u64 = size_of::<Message>() as u64;
 pub fn dispatch(f: &mut TrapFrame) {
     task::k().syscalls += 1;
     let (a, b, c) = (f.rdi, f.rsi, f.rdx);
-    f.rax = match f.rax {
+    let (nr, cur) = (f.rax, task::current());
+    f.rax = match nr {
         SYS_SEND => send(a, b, c, false),
         SYS_CALL => send(a, b, c, true),
         SYS_RECV => recv(a, b, c),
@@ -71,6 +72,19 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_INITRD_READ => initrd_read(a, b, c),
         _ => E_INVAL,
     };
+    // A verbose kernel log names every system call the kernel refused for
+    // lack of a right, the protocol checks' included. (A server's own
+    // refusals travel in its reply message, so they aren't counted.)
+    if abi::config::KERNEL_LOG_VERBOSE && f.rax == E_PERM {
+        let what = match nr {
+            SYS_SEND => "send",
+            SYS_CALL => "call",
+            SYS_RECV => "recv",
+            SYS_REPLY => "reply",
+            _ => "syscall",
+        };
+        kprintln!("kiln: task {} '{}': {} {} (args {:#x}, {:#x}) refused: E_PERM", cur, task::name(cur), what, nr, a, b);
+    }
 }
 
 fn cur_pml4() -> u64 {

@@ -56,7 +56,8 @@
 //!
 //! The volume's memory (`Volume`, about 1 MiB, all zeroes when empty, so a
 //! server can use fresh pages from `mem_alloc` as one) holds the node
-//! table, the segment counts and a cache of 32 blocks.
+//! table, the segment counts and a cache of `CACHE_BLOCKS` blocks (32 by
+//! default; `FS_CACHE_BLOCKS` in kiln.kconfig).
 
 use crate::{E_EXIST, E_FULL, E_INVAL, E_IO, E_NOENT, E_NOTEMPTY};
 
@@ -97,8 +98,8 @@ pub const CHUNK_INODES: usize = 16;
 pub const CHUNK_OPS: usize = 16;
 /// An inode's size on the device.
 pub const INODE: usize = 160;
-/// Blocks the volume caches.
-pub const CACHE_BLOCKS: usize = 32;
+/// Blocks the volume caches (`FS_CACHE_BLOCKS` in kiln.kconfig).
+pub const CACHE_BLOCKS: usize = crate::config::FS_CACHE_BLOCKS as usize;
 /// Inodes per checkpoint block.
 const CP_NODES: usize = BLOCK / INODE;
 /// Payload blocks a checkpoint may have.

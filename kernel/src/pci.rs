@@ -237,7 +237,7 @@ pub fn init() {
             );
         }
     }
-    kprintln!("kiln: PCI: {} functions", p.count);
+    kinfo!("kiln: PCI: {} functions", p.count);
 }
 
 fn probe(b: u16) -> Device {
@@ -332,7 +332,7 @@ fn bridge_buses(b: u16) -> (u8, u8) {
 fn log_device(d: &Device) {
     if d.header == 1 {
         let (sec, sub) = bridge_buses(d.bdf);
-        kprintln!(
+        kinfo!(
             "kiln: PCI {:02x}:{:02x}.{} {:04x}:{:04x} {} to buses {:02x}-{:02x}",
             d.bdf >> 8,
             (d.bdf >> 3) & 31,
@@ -352,7 +352,7 @@ fn log_device(d: &Device) {
     if d.msix != 0 {
         extra[1] = ", MSI-X";
     }
-    kprintln!(
+    kinfo!(
         "kiln: PCI {:02x}:{:02x}.{} {:04x}:{:04x} {}{}{}",
         d.bdf >> 8,
         (d.bdf >> 3) & 31,
@@ -400,7 +400,7 @@ pub fn claim(tid: usize, index: usize) -> u64 {
     }
     if d.owner != tid {
         d.owner = tid;
-        kprintln!(
+        kinfo!(
             "kiln: PCI {:02x}:{:02x}.{} claimed by '{}'",
             d.bdf >> 8,
             (d.bdf >> 3) & 31,
