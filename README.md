@@ -535,24 +535,29 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
-  src/arch.rs     GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC clock,
-                  the CMOS clock (read once at boot)
+  src/arch/       what depends on the machine, one directory per architecture (as in Linux);
+                  arch/mod.rs lists what each provides
+    x86_64/mod.rs   GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC
+                    clock, the CMOS clock (read once at boot), kernel stacks and the idle wait
+    x86_64/trap.s   interrupt stubs, trap_return, switch_context
+    x86_64/trap.rs  the trap frame; exception / IRQ / syscall dispatch
+    x86_64/power.rs reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
+    x86_64/serial.rs the early console: COM1, polled
+    x86_64/linker.ld the higher-half link address
   src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
-  src/power.rs    reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
   src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
   src/firmware.rs the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
-  src/trap.s      interrupt stubs, trap_return, switch_context
-  src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks, image copies of restartable tasks
   src/shm.rs      memory objects: shared pages, their references and mappings
   src/task.rs     tasks, round-robin scheduler, KX loading, spawning, death and restart
   src/syscall.rs  system calls and synchronous IPC
   src/cap.rs      handles, endpoints (boot and run-time) and the boot manifest
   src/trace.rs    the IPC trace ring
-  src/serial.rs   kernel log output: COM1 (if there is one) and the screen
+  src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
 user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and their
-         split virtqueues) and the programs in src/bin/
+         split virtqueues; arch/x86_64.rs: the syscall instruction, rdtsc, port I/O)
+         and the programs in src/bin/
   The boot programs:
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 2)

@@ -1,10 +1,118 @@
 //! x86_64 plumbing: port I/O, GDT/TSS, IDT, the I/O APICs (or, without
 //! ACPI, the legacy PIC) for device IRQs, and the local APIC timer and TSC
-//! for time.
+//! for time. See `arch/mod.rs` for what an architecture provides.
 
 use crate::KCell;
 use core::arch::asm;
 use core::mem::size_of;
+
+pub mod power;
+mod serial;
+pub mod trap;
+
+pub use serial::{console_init, console_putc};
+pub use trap::TrapFrame;
+
+core::arch::global_asm!(include_str!("trap.s"));
+
+/// A PC: the kernel drives real devices (PCI, ACPI, USB, NVMe...).
+pub const BARE_METAL: bool = true;
+
+/// The direct map of physical memory, as the loader set it up.
+pub use abi::PHYS_OFFSET;
+
+// ---------------------------------------------------------------------------
+// Kernel stacks and context switches
+// ---------------------------------------------------------------------------
+
+/// Each task's kernel stack (above a guard page).
+pub const KSTACK_SIZE: usize = 16 * 1024;
+
+unsafe extern "C" {
+    fn trap_return();
+    /// Save the callee-saved registers on this kernel stack, store its
+    /// stack pointer at `old_rsp`, and resume the kernel stack at `new_rsp`.
+    pub fn switch_context(old_rsp: *mut u64, new_rsp: u64);
+}
+
+/// A new task's first user-mode frame: at `entry`, with stack `rsp`.
+pub fn user_frame(entry: u64, rsp: u64) -> TrapFrame {
+    TrapFrame {
+        rip: entry,
+        cs: UCODE,
+        rflags: 0x202, // IF set; IOPL 0 (port access comes from the TSS bitmap)
+        rsp,
+        ss: UDATA,
+        ..Default::default()
+    }
+}
+
+/// Build a kernel stack (top at `top`) that `switch_context` will "return"
+/// from into `trap_return`, which then `iretq`s with `tf`. Returns the
+/// stack pointer to switch to.
+pub fn init_user_kstack(top: u64, tf: TrapFrame) -> u64 {
+    push_frame(top, tf)
+}
+
+/// A kernel stack that starts kernel code `f` (the idle task), with
+/// interrupts on.
+pub fn init_kernel_kstack(top: u64, f: extern "C" fn() -> !) -> u64 {
+    let tf = TrapFrame {
+        rip: f as *const () as u64,
+        cs: KCODE,
+        rflags: 0x202,
+        rsp: top - 8,
+        ss: KDATA,
+        ..Default::default()
+    };
+    push_frame(top, tf)
+}
+
+fn push_frame(top: u64, tf: TrapFrame) -> u64 {
+    let tf_addr = top - size_of::<TrapFrame>() as u64;
+    unsafe {
+        (tf_addr as *mut TrapFrame).write(tf);
+        let mut sp = tf_addr - 8;
+        (sp as *mut u64).write(trap_return as *const () as u64);
+        for _ in 0..6 {
+            sp -= 8;
+            (sp as *mut u64).write(0); // rbp rbx r12..r15
+        }
+        sp
+    }
+}
+
+/// Make the page at kernel address `va` (a kernel stack's guard) fault.
+pub fn guard_page(va: u64) {
+    crate::mm::unmap_kernel_page(va);
+}
+
+/// The kernel runs with interrupts off; only the idle task waits for one.
+pub fn disable_interrupts() {
+    unsafe { asm!("cli", options(nomem, nostack)) };
+}
+
+/// In the idle task: sleep until an interrupt (which is handled before
+/// this returns). `sti` takes effect only after the next instruction, so an
+/// interrupt can't slip in between it and `hlt` and be slept through.
+pub fn idle() {
+    unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+}
+
+/// Stop for good (after a panic).
+pub fn halt() -> ! {
+    loop {
+        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
+
+// The page tables are the CPU's: nothing to tell it beyond `invlpg`.
+#[inline(always)]
+pub fn page_table_changed(_pml4: u64) {}
+#[inline(always)]
+pub fn kernel_page_mapped(_va: u64, _pa: u64) {}
+#[inline(always)]
+pub fn address_space_freed(_pml4: u64) {}
 
 // ---------------------------------------------------------------------------
 // Port I/O and control registers

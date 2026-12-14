@@ -8,19 +8,11 @@ pub mod console;
 pub mod font;
 pub mod virtio;
 
-use core::arch::asm;
-
-#[inline(always)]
-pub fn syscall3(n: u64, a: u64, b: u64, c: u64) -> u64 {
-    let ret;
-    // `syscall` puts the return address in rcx and rflags in r11; the kernel
-    // preserves every other register except rax.
-    unsafe {
-        asm!("syscall", inlateout("rax") n => ret, in("rdi") a, in("rsi") b, in("rdx") c,
-             lateout("rcx") _, lateout("r11") _, options(nostack))
-    };
-    ret
-}
+/// What depends on the CPU: the system call instruction, the time stamp
+/// counter, port I/O.
+#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
+mod arch;
+pub use arch::{io, rdtsc, syscall3};
 
 #[inline(always)]
 pub fn syscall(n: u64, a: u64, b: u64) -> u64 {
@@ -309,26 +301,6 @@ pub fn irq_done(irq: u64) -> u64 {
 
 pub fn map_framebuffer(fb: &mut FbMapping) -> u64 {
     syscall(SYS_MAP_FRAMEBUFFER, fb as *mut _ as u64, 0)
-}
-
-pub fn rdtsc() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-/// Port I/O. Only works in tasks the kernel granted I/O permission to.
-pub mod io {
-    use core::arch::asm;
-    pub fn outb(port: u16, v: u8) {
-        unsafe { asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack)) };
-    }
-    pub fn outw(port: u16, v: u16) {
-        unsafe { asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack)) };
-    }
-    pub fn inb(port: u16) -> u8 {
-        let v: u8;
-        unsafe { asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack)) };
-        v
-    }
 }
 
 /// Declare the program's `main`: `ulib::entry!(main);`

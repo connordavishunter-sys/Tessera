@@ -1,9 +1,8 @@
 //! Tasks, the round-robin scheduler, KX loading and task death/restart.
 
 use crate::KCell;
-use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
+use crate::arch::{self, TrapFrame};
 use crate::mm::{self, PAGE, PTE_U, PTE_W};
-use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
 use crate::trace;
 use abi::kx;
@@ -34,7 +33,7 @@ pub const TID_RNG: usize = 11;
 pub const FIRST_SPAWNED: usize = 12;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
-const KSTACK_SIZE: usize = 16 * 1024;
+const KSTACK_SIZE: usize = arch::KSTACK_SIZE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -257,7 +256,7 @@ pub fn name(tid: usize) -> &'static str {
 /// guard, so running off the bottom of the stack faults instead of silently
 /// overwriting the neighbouring task's stack. (That #PF can't be delivered on
 /// the same stack, so it becomes a double fault, which has its own IST stack
-/// and reports the overflow; see `trap::exception`.)
+/// and reports the overflow; see `arch::trap`.)
 #[repr(C, align(4096))]
 struct KStack {
     guard: [u8; PAGE as usize],
@@ -273,7 +272,7 @@ fn kstack_top(tid: usize) -> u64 {
 
 fn init_guard_pages() {
     for s in KSTACKS.get().iter() {
-        mm::unmap_kernel_page(s.guard.as_ptr() as u64);
+        arch::guard_page(s.guard.as_ptr() as u64);
     }
     kinfo!("kiln: {} kernel stacks of {} KiB, each above an unmapped guard page", MAX_TASKS, KSTACK_SIZE / 1024);
 }
@@ -286,26 +285,12 @@ pub fn stack_guard_owner(addr: u64) -> Option<usize> {
     })
 }
 
-unsafe extern "C" {
-    fn trap_return();
-    fn switch_context(old_rsp: *mut u64, new_rsp: u64);
-}
+use arch::switch_context;
 
-/// Build a kernel stack that `switch_context` will "return" from into
-/// `trap_return`, which then `iretq`s with the given frame.
+/// A kernel stack for task `tid` that enters user mode with `tf` when it is
+/// first switched to.
 fn init_kstack(tid: usize, tf: TrapFrame) -> u64 {
-    let top = kstack_top(tid);
-    let tf_addr = top - size_of::<TrapFrame>() as u64;
-    unsafe {
-        (tf_addr as *mut TrapFrame).write(tf);
-        let mut sp = tf_addr - 8;
-        (sp as *mut u64).write(trap_return as *const () as u64);
-        for _ in 0..6 {
-            sp -= 8;
-            (sp as *mut u64).write(0); // rbp rbx r12..r15
-        }
-        sp
-    }
+    arch::init_user_kstack(kstack_top(tid), tf)
 }
 
 // ---------------------------------------------------------------------------
@@ -389,27 +374,18 @@ fn spawn_idle() {
     let t = &mut k().tasks[0];
     set_name(t, "idle");
     t.pml4 = mm::kernel_pml4();
-    let tf = TrapFrame {
-        rip: idle_loop as *const () as u64,
-        cs: KCODE,
-        rflags: 0x202,
-        rsp: kstack_top(0) - 8,
-        ss: KDATA,
-        ..Default::default()
-    };
-    t.ksp = init_kstack(0, tf);
+    t.ksp = arch::init_kernel_kstack(kstack_top(0), idle_loop);
     t.state = State::Ready;
 }
 
 /// Runs when no other task is ready. With no periodic tick, idle itself
 /// hands the CPU to anything that became ready, then sleeps until an
-/// interrupt. `sti` takes effect only after the next instruction, so an
-/// interrupt can't slip in between it and `hlt` and be slept through.
+/// interrupt (`arch::idle`).
 extern "C" fn idle_loop() -> ! {
     loop {
-        unsafe { core::arch::asm!("cli") };
+        arch::disable_interrupts();
         schedule();
-        unsafe { core::arch::asm!("sti", "hlt") };
+        arch::idle();
     }
 }
 
@@ -461,14 +437,7 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
         }
     };
     t.pml4 = pml4;
-    let tf = TrapFrame {
-        rip: entry,
-        cs: UCODE,
-        rflags: 0x202, // IF set; IOPL 0 (port access comes from the TSS bitmap)
-        rsp: mm::USER_STACK_TOP - 8,
-        ss: UDATA,
-        ..Default::default()
-    };
+    let tf = arch::user_frame(entry, mm::USER_STACK_TOP - 8);
     t.ksp = init_kstack(tid, tf);
     t.fresh = true;
     t.state = State::Ready;
@@ -614,7 +583,13 @@ pub fn init(bi: &BootInfo) {
     // They are announced a few to a line (`ps` has the details).
     // Those kiln.kconfig turns off aren't loaded (or looked for): calls to
     // their endpoints get E_DEAD.
-    use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_RNG, PROG_XHCI};
+    // The drivers for PCI and ACPI devices run only on a real (or emulated)
+    // machine: user mode (arch/um) has none of those devices.
+    use abi::config as c;
+    let (PROG_ACPI, PROG_EDU, PROG_NVME, PROG_RNG, PROG_XHCI) = match arch::BARE_METAL {
+        true => (c::PROG_ACPI, c::PROG_EDU, c::PROG_NVME, c::PROG_RNG, c::PROG_XHCI),
+        false => (false, false, false, false, false),
+    };
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
     if PROG_EDU {
         load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);

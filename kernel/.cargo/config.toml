@@ -2,5 +2,5 @@
 target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
-# Higher-half kernel, linked at a fixed address (see linker.ld).
+# Higher-half kernel, linked at a fixed address (see src/arch/x86_64/linker.ld).
 rustflags = ["-C", "relocation-model=static", "-C", "code-model=kernel"]

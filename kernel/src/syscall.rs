@@ -16,7 +16,7 @@ use crate::cap::{self, Handle, Kind};
 use crate::mm::{self, PAGE, PTE_DEVICE, PTE_U, PTE_W, PTE_WC};
 use crate::task::{self, MAX_TASKS, State};
 use crate::trace;
-use crate::trap::TrapFrame;
+use crate::arch::TrapFrame;
 use abi::*;
 use core::mem::size_of;
 
@@ -24,9 +24,9 @@ const MSG_SIZE: u64 = size_of::<Message>() as u64;
 
 pub fn dispatch(f: &mut TrapFrame) {
     task::k().syscalls += 1;
-    let (a, b, c) = (f.rdi, f.rsi, f.rdx);
-    let (nr, cur) = (f.rax, task::current());
-    f.rax = match nr {
+    let (a, b, c) = f.syscall_args();
+    let (nr, cur) = (f.syscall_nr(), task::current());
+    let ret = match nr {
         SYS_SEND => send(a, b, c, false),
         SYS_CALL => send(a, b, c, true),
         SYS_RECV => recv(a, b, c),
@@ -72,10 +72,11 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_INITRD_READ => initrd_read(a, b, c),
         _ => E_INVAL,
     };
+    f.set_syscall_result(ret);
     // A verbose kernel log names every system call the kernel refused for
     // lack of a right, the protocol checks' included. (A server's own
     // refusals travel in its reply message, so they aren't counted.)
-    if abi::config::KERNEL_LOG_VERBOSE && f.rax == E_PERM {
+    if abi::config::KERNEL_LOG_VERBOSE && ret == E_PERM {
         let what = match nr {
             SYS_SEND => "send",
             SYS_CALL => "call",
@@ -490,8 +491,8 @@ fn power(op: u64) -> u64 {
         return E_PERM;
     }
     match op {
-        POWER_RESET => crate::power::reset(),
-        POWER_OFF => crate::power::power_off(),
+        POWER_RESET => arch::power::reset(),
+        POWER_OFF => arch::power::power_off(),
         _ => E_INVAL,
     }
 }

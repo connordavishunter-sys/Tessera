@@ -1,4 +1,5 @@
-//! kiln: a small x86_64 microkernel.
+//! kiln: a small microkernel, for x86_64 PCs and as a Linux process (see
+//! `arch/`).
 //!
 //! The kernel only provides
 //!   * address spaces (per-task page tables, user/kernel isolation),
@@ -12,8 +13,10 @@
 //! Concurrency model: single CPU, and the kernel always runs with interrupts
 //! disabled (all IDT entries are interrupt gates), except in the idle task.
 //! That is why the global state below can live in plain `KCell`s.
-#![no_std]
-#![no_main]
+// The bare-metal kernel has no standard library; user mode (`arch/um`) is
+// a Linux program and uses it for its system calls.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
 
 #[macro_use]
 mod serial;
@@ -25,11 +28,9 @@ mod fbcon;
 mod firmware;
 mod mm;
 mod pci;
-mod power;
 mod syscall;
 mod task;
 mod trace;
-mod trap;
 
 use abi::{BOOTINFO_MAGIC, BOOTINFO_VERSION, BootInfo};
 use core::cell::UnsafeCell;
@@ -49,8 +50,21 @@ impl<T> KCell<T> {
     }
 }
 
+/// The x86_64 loader's entry point: it jumps here with the boot info.
+#[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
+    kernel_main(bi)
+}
+
+/// User mode: a Linux program (see `arch/um`).
+#[cfg(target_os = "linux")]
+fn main() {
+    arch::um::main()
+}
+
+/// The kernel proper, once the architecture's boot code has the boot info.
+pub fn kernel_main(bi: &'static BootInfo) -> ! {
     // Before anything else, tell a machine without serial that the kernel
     // is running: a green square after the loader's (see kiln-boot's
     // `progress`). fbcon::init clears the screen a moment later.
@@ -88,8 +102,8 @@ pub extern "sysv64" fn _start(bi: &'static BootInfo) -> ! {
     task::start()
 }
 
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
+#[cfg_attr(target_os = "none", panic_handler)]
+pub fn panic(info: &core::panic::PanicInfo) -> ! {
     static PANICKING: KCell<bool> = KCell::new(false);
     if !core::mem::replace(PANICKING.get(), true) {
         // A machine without a serial port shows the panic only on screen.
@@ -103,7 +117,5 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // Under `make test`, end the run now (QEMU exit status 33) instead of
     // leaving the harness to wait for its timeout.
     arch::qemu_exit(0x10);
-    loop {
-        unsafe { core::arch::asm!("cli; hlt") };
-    }
+    arch::halt()
 }

@@ -20,7 +20,7 @@
 
 use crate::KCell;
 use crate::arch;
-use abi::{BootInfo, MAX_MEM_REGIONS, MemKind, MemRegion, PHYS_MAP_SIZE, PHYS_OFFSET};
+use abi::{BootInfo, MAX_MEM_REGIONS, MemKind, MemRegion, PHYS_MAP_SIZE};
 
 pub const PAGE: u64 = 4096;
 pub const USER_BASE: u64 = 0x40_0000;
@@ -65,7 +65,7 @@ pub const PTE_DEVICE: u64 = 1 << 9;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
 pub fn p2v<T>(pa: u64) -> *mut T {
-    (pa + PHYS_OFFSET) as *mut T
+    (pa + arch::PHYS_OFFSET) as *mut T
 }
 
 fn table(pa: u64) -> &'static mut [u64; 512] {
@@ -162,7 +162,10 @@ pub fn init(bi: &BootInfo) {
             continue;
         }
         regions += 1;
-        for i in 0..r.pages {
+        // From the top down, so the free list hands frames out in
+        // ascending order: consecutive allocations are then usually
+        // physically contiguous (user mode maps memory in such runs).
+        for i in (0..r.pages).rev() {
             let pa = r.start + i * PAGE;
             // Leave the first MiB alone and stay inside the direct map.
             if pa >= 0x10_0000 && pa + PAGE <= PHYS_MAP_SIZE && !in_pool(pa) {
@@ -222,6 +225,7 @@ pub fn map(pml4: u64, va: u64, pa: u64, flags: u64) -> bool {
         t = *e & ADDR;
     }
     table(t)[((va >> 12) & 511) as usize] = (pa & ADDR) | flags | PTE_P;
+    arch::page_table_changed(pml4);
     true
 }
 
@@ -320,6 +324,7 @@ fn map_kernel_page(va: u64, pa: u64) -> bool {
     match kernel_table(va) {
         Some(t) => {
             table(t)[((va >> 12) & 511) as usize] = (pa & ADDR) | PTE_P | PTE_W | nx();
+            arch::kernel_page_mapped(va, pa);
             true
         }
         None => false,
@@ -368,6 +373,7 @@ pub fn unmap_user_page(pml4: u64, va: u64) {
     }
     table(t)[((va >> 12) & 511) as usize] = 0;
     arch::invlpg(va);
+    arch::page_table_changed(pml4);
 }
 
 /// Is `[ptr, ptr+len)` user-accessible (and writable, if asked) in `pml4`?
@@ -402,6 +408,7 @@ pub fn table_frames(pml4: u64) -> u64 {
 }
 
 pub fn free_address_space(pml4: u64) {
+    arch::address_space_freed(pml4);
     for &l4 in &table(pml4)[..256] {
         if l4 & PTE_P == 0 {
             continue;

@@ -7,7 +7,8 @@
 
 use crate::KCell;
 use abi::acpi::{self, Fadt, Madt, Mcfg};
-use abi::{PHYS_MAP_SIZE, PHYS_OFFSET};
+use abi::PHYS_MAP_SIZE;
+use crate::arch::PHYS_OFFSET;
 
 pub struct Acpi {
     pub oem: [u8; 6],
