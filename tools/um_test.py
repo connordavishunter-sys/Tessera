@@ -33,7 +33,7 @@ def test_um_boot(m, st):
     f = m.expect(r"kiln: started tasks 1-4, 11 'console' at 0x([0-9a-f]+)\s")
     st.boot_bases = {"console": int(f[1], 16)}
     m.expect(r"kiln: starting scheduler")
-    for tid, task in ((12, "ping"), (19, "time"), (20, "glaze")):
+    for tid, task in ((13, "ping"), (20, "time"), (21, "glaze")):
         f = m.expect(rf"kiln: task 9 'init' spawned task {tid} '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
         st.boot_bases[task] = int(f[1], 16)
     m.expect(r"Type 'help' for a list of commands\.")
@@ -46,9 +46,9 @@ def test_um_ps(m, st):
     expect = {
         "idle": (0, "ready"), "console": (1, "recv-blocked"), "ramdisk": (5, "recv-blocked"),
         "fs": (6, "recv-blocked"), "names": (8, "recv-blocked"), "init": (9, "sleeping"),
-        "ping": (12, "recv-blocked"), "upper": (13, "recv-blocked"), "wc": (16, "recv-blocked"),
-        "wasm": (17, "recv-blocked"), "shout": (18, "recv-blocked"), "time": (19, "recv-blocked"),
-        "glaze": (20, "running"),
+        "ping": (13, "recv-blocked"), "upper": (14, "recv-blocked"), "wc": (17, "recv-blocked"),
+        "wasm": (18, "recv-blocked"), "shout": (19, "recv-blocked"), "time": (20, "recv-blocked"),
+        "glaze": (21, "running"),
     }
     for name, (tid, state) in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")

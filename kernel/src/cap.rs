@@ -20,7 +20,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_RNG};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_RNG, TID_VBLK};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,9 +99,10 @@ pub const EP_DISK: usize = 6;
 pub const EP_NAMES: usize = 7;
 pub const EP_DISKFS: usize = 8;
 pub const EP_RNG: usize = 9;
+pub const EP_VBLK: usize = 10;
 /// Endpoints from here on are made at run time (`ep_create`).
-pub const BOOT_EPS: usize = 10;
-pub const MAX_ENDPOINTS: usize = 64;
+pub const BOOT_EPS: usize = 11;
+pub const MAX_ENDPOINTS: usize = 65;
 
 const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_CONSOLE, &PROTO_CONSOLE),
@@ -114,6 +115,7 @@ const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_NAMES, &PROTO_NAMES),
     ep(TID_DISKFS, &PROTO_FS),
     ep(TID_RNG, &PROTO_RNG),
+    ep(TID_VBLK, &PROTO_DISK),
 ];
 
 static ENDPOINTS: KCell<[Endpoint; MAX_ENDPOINTS]> = KCell::new({
@@ -281,10 +283,11 @@ const MANIFEST: &[Grant] = &[
         badge: BADGE_INIT,
     },
     Grant { tid: TID_INIT, slot: H_INIT_FS, kind: Kind::Client, ep: EP_FS, rights: R_CALL | R_GRANT, badge: fs::ROOT as u64 },
-    // The disk fs owns its endpoint, may read and write the disk's kiln
-    // partition (and only that: the right is for the PART labels, and the
-    // driver writes nowhere else), and write to the console. glaze gets
-    // its root directory, which it shows as /disk.
+    // The disk fs owns its endpoint, may read and write the kiln partition
+    // of either disk (and only that: the right is for the PART labels, and
+    // the drivers write nowhere else), and write to the console. glaze gets
+    // its root directory, which it shows as /disk; init gets it read-only,
+    // to start programs from /disk/bin.
     Grant { tid: TID_DISKFS, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISKFS, rights: R_RECV | R_MINT, badge: 0 },
     Grant {
         tid: TID_DISKFS,
@@ -294,12 +297,25 @@ const MANIFEST: &[Grant] = &[
         rights: R_CALL | R_DISK_WRITE,
         badge: BADGE_DISKFS,
     },
+    Grant {
+        tid: TID_DISKFS,
+        slot: H_FS_VBLK,
+        kind: Kind::Client,
+        ep: EP_VBLK,
+        rights: R_CALL | R_DISK_WRITE,
+        badge: BADGE_DISKFS,
+    },
     Grant { tid: TID_DISKFS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_DISKFS },
     shell(8, EP_DISKFS, R_CALL | R_GRANT | R_TRACE | R_FS_WRITE, fs::ROOT as u64),
+    Grant { tid: TID_INIT, slot: H_INIT_DISK, kind: Kind::Client, ep: EP_DISKFS, rights: R_CALL, badge: fs::ROOT as u64 },
     // The virtio entropy driver owns its endpoint (its interrupt arrives
     // there); glaze may read from it and run its self-test.
     Grant { tid: TID_RNG, slot: H_SERVICE, kind: Kind::Owner, ep: EP_RNG, rights: R_RECV | R_MINT, badge: 0 },
     shell(9, EP_RNG, R_CALL | R_TRACE, BADGE_GLAZE),
+    // The virtio block driver: as the NVMe driver.
+    Grant { tid: TID_VBLK, slot: H_SERVICE, kind: Kind::Owner, ep: EP_VBLK, rights: R_RECV | R_MINT, badge: 0 },
+    Grant { tid: TID_VBLK, slot: H_VBLK_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_VBLK },
+    shell(10, EP_VBLK, R_CALL | R_TRACE, BADGE_GLAZE),
 ];
 
 /// Shell handle `i` (`INIT_GRANTS[i]`): what glaze gets, held by init with

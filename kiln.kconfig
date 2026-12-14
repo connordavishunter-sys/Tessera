@@ -85,11 +85,23 @@ config PROG_ACPI
       machine whose S5 sleep type it knows (QEMU's).
 
 config PROG_NVME
-    bool "NVMe disk driver and the disk fs (nvme, diskfs)"
+    bool "NVMe disk driver (nvme)"
     default y
     help
-      The NVMe driver and the second fs server on the disk's kiln data
-      partition (/disk). Without them there is no /disk.
+      The NVMe driver: reads the whole disk, and writes only its kiln
+      data partition. With it or the virtio block driver, the kernel
+      also starts the disk fs, the second fs server, on the first of the
+      two disks with a kiln data partition (/disk); with neither, there
+      is no /disk.
+
+config PROG_VBLK
+    bool "virtio block driver (vblk)"
+    default y
+    help
+      A driver for a virtio disk (-device virtio-blk-pci), on the shared
+      virtio and disk-driver libraries: the disk the tests and make run
+      use. It speaks the same protocol as the NVMe driver, and the disk
+      fs prefers its disk when both have a kiln data partition.
 
 config PROG_RNG
     bool "virtio entropy driver (rng)"

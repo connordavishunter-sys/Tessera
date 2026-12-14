@@ -176,7 +176,8 @@ fn run(cmdline: &str) {
         "rng" => rng(parts.next()),
         "time" => time(parts),
         "usb" => usb(parts.next()),
-        "nvme" => nvme(parts),
+        "nvme" => disk("nvme", H_DISK, parts),
+        "vblk" => disk("vblk", H_VBLK, parts),
         "acpi" => acpi(parts.next()),
         "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(ms) => {
@@ -430,6 +431,7 @@ fn help() {
     println!("  nvme read <lba> show a block of the disk (the driver only reads)");
     println!("  nvme sum <lba> <n>  checksum n blocks (FNV-1a), and how long reading them took");
     println!("  nvme crash      crash the NVMe driver (the kernel resets it, it starts again)");
+    println!("  vblk [...]      the virtio disk, as nvme: read, sum and crash too");
     println!("  acpi [check]    power: S5, power button, embedded controller, lid, AC, batteries;");
     println!("                  check: what the kernel refuses the ACPI server");
     println!("  crash [what]    fault on purpose; the kernel kills and restarts glaze:");
@@ -860,7 +862,7 @@ fn crash(what: &str) {
 // ---------------------------------------------------------------------------
 
 /// The handles glaze traces through, and each one's read cursor.
-const NT: usize = 13;
+const NT: usize = 14;
 const TRACED: [(u64, &str); NT] = [
     (H_CONSOLE, "console"),
     (H_PING, "ping"),
@@ -875,6 +877,7 @@ const TRACED: [(u64, &str); NT] = [
     (H_DISKFS, "diskfs"),
     (H_RNG, "rng"),
     (H_TIME, "time"),
+    (H_VBLK, "vblk"),
 ];
 static CURSORS: [core::sync::atomic::AtomicU64; NT] = [const { core::sync::atomic::AtomicU64::new(0) }; NT];
 
@@ -1077,15 +1080,17 @@ fn usb(what: Option<&str>) {
     }
 }
 
-fn nvme<'a>(mut parts: impl Iterator<Item = &'a str>) {
+/// `nvme` and `vblk`: a disk driver (`PROTO_DISK`), called `name`, through
+/// handle `h`.
+fn disk<'a>(name: &str, h: u64, mut parts: impl Iterator<Item = &'a str>) {
     match parts.next() {
         None => {
             for n in 0.. {
                 let mut m = Message::new(DISK_LIST);
                 m.args[0] = n;
-                let r = call_timeout(H_DISK, &mut m, 5000);
+                let r = call_timeout(h, &mut m, 5000);
                 if is_err(r) {
-                    println!("nvme: {}", err_name(r));
+                    println!("{}: {}", name, err_name(r));
                     return;
                 }
                 if m.label != 0 {
@@ -1096,11 +1101,11 @@ fn nvme<'a>(mut parts: impl Iterator<Item = &'a str>) {
         }
         Some("crash") => {
             let mut m = Message::new(DISK_CRASH);
-            println!("nvme crash: {}", err_name(call_timeout(H_DISK, &mut m, 10_000)));
+            println!("{} crash: {}", name, err_name(call_timeout(h, &mut m, 10_000)));
         }
         Some("read") => {
             let Some(lba) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-                println!("usage: nvme read <lba>");
+                println!("usage: {} read <lba>", name);
                 return;
             };
             // Ask for nothing first: the reply says the block size.
@@ -1108,27 +1113,27 @@ fn nvme<'a>(mut parts: impl Iterator<Item = &'a str>) {
                 *m = Message::new(DISK_READ);
                 m.args[0] = at;
                 m.args[1] = len as u64;
-                let r = call_timeout(H_DISK, m, 5000);
+                let r = call_timeout(h, m, 5000);
                 if is_err(r) { r } else { m.label }
             };
             let mut m = Message::new(0);
             let r = read(0, 0, &mut m);
             if is_err(r) {
-                println!("nvme read {}: {}", lba, err_name(r));
+                println!("{} read {}: {}", name, lba, err_name(r));
                 return;
             }
             let bs = m.args[0];
             // The block in message-sized pieces; at most 512 bytes shown.
             let size = bs.min(512) as usize;
             if bs > 512 {
-                println!("nvme read {}: blocks are {} bytes; the first 512:", lba, bs);
+                println!("{} read {}: blocks are {} bytes; the first 512:", name, lba, bs);
             }
             let mut block = [0u8; 512];
             let mut got = 0;
             while got < size {
                 let r = read(lba.saturating_mul(bs) + got as u64, size - got, &mut m);
                 if is_err(r) || m.len == 0 {
-                    println!("nvme read {}: {}", lba, err_name(r));
+                    println!("{} read {}: {}", name, lba, err_name(r));
                     return;
                 }
                 let b = m.bytes();
@@ -1155,39 +1160,39 @@ fn nvme<'a>(mut parts: impl Iterator<Item = &'a str>) {
         }
         Some("sum") => {
             let (Some(lba), Some(n)) = (parts.next().and_then(|s| s.parse::<u64>().ok()), parts.next().and_then(|s| s.parse::<u64>().ok())) else {
-                println!("usage: nvme sum <lba> <blocks>");
+                println!("usage: {} sum <lba> <blocks>", name);
                 return;
             };
             // FNV-1a over the blocks' bytes, read in message-sized pieces.
             let mut m = Message::new(DISK_READ);
-            let r = call_timeout(H_DISK, &mut m, 5000);
+            let r = call_timeout(h, &mut m, 5000);
             let r = if is_err(r) { r } else { m.label };
             if is_err(r) {
-                println!("nvme sum: {}", err_name(r));
+                println!("{} sum: {}", name, err_name(r));
                 return;
             }
             let bs = m.args[0];
             let (mut at, end) = (lba.saturating_mul(bs), lba.saturating_add(n).saturating_mul(bs));
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
             let t0 = now_ns();
             while at < end {
                 let mut m = Message::new(DISK_READ);
                 m.args[0] = at;
                 m.args[1] = (end - at) as u64;
-                let r = call_timeout(H_DISK, &mut m, 5000);
+                let r = call_timeout(h, &mut m, 5000);
                 let r = if is_err(r) { r } else { m.label };
                 if is_err(r) || m.len == 0 {
-                    println!("nvme sum: block {}: {}", at / bs, err_name(r));
+                    println!("{} sum: block {}: {}", name, at / bs, err_name(r));
                     return;
                 }
                 for &b in m.bytes() {
-                    h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                    sum = (sum ^ b as u64).wrapping_mul(0x100_0000_01b3);
                 }
                 at += m.len;
             }
-            println!("nvme sum: {} blocks from {}: fnv1a {:016x} in {} ms", n, lba, h, ms_since(t0));
+            println!("{} sum: {} blocks from {}: fnv1a {:016x} in {} ms", name, n, lba, sum, ms_since(t0));
         }
-        Some(_) => println!("usage: nvme [read <lba> | sum <lba> <blocks> | crash]"),
+        Some(_) => println!("usage: {} [read <lba> | sum <lba> <blocks> | crash]", name),
     }
 }
 

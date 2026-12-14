@@ -405,3 +405,63 @@ impl Ring {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The block device (type 2)
+//
+// One request is a chain of three buffers: a header the device reads
+// (`BlkHeader`), the data (the device writes it for a read, reads it for a
+// write; none for a flush), and a status byte the device writes. Sectors
+// are always 512 bytes, whatever block size the device suggests.
+
+/// Features: the device is read-only; it has a write cache that FLUSH
+/// empties.
+pub const BLK_F_RO: u64 = 1 << 5;
+pub const BLK_F_FLUSH: u64 = 1 << 9;
+/// The device configuration's capacity, in sectors (a u64 at offset 0).
+pub const BLK_CFG_CAPACITY: u32 = 0;
+pub const SECTOR: u64 = 512;
+
+/// Request types: read, write, flush, and the device's serial number.
+pub const BLK_T_IN: u32 = 0;
+pub const BLK_T_OUT: u32 = 1;
+pub const BLK_T_FLUSH: u32 = 4;
+pub const BLK_T_GET_ID: u32 = 8;
+/// Bytes of a GET_ID reply: the serial, NUL padded if shorter.
+pub const BLK_ID_BYTES: u32 = 20;
+
+/// The status byte: done, failed, or a request the device doesn't know.
+pub const BLK_S_OK: u8 = 0;
+pub const BLK_S_IOERR: u8 = 1;
+pub const BLK_S_UNSUPP: u8 = 2;
+
+/// A request's header, as the device reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlkHeader {
+    pub kind: u32,
+    pub reserved: u32,
+    pub sector: u64,
+}
+
+/// May a driver send request `h` with `len` bytes of data? Reads of whole
+/// sectors, the serial number, a flush; and writes of whole sectors lying
+/// wholly inside `writable` (its first and last sector), only if there is
+/// one. Nothing else: a request type the driver doesn't use (discard,
+/// write zeroes...) would change the disk too.
+pub fn blk_allowed(h: &BlkHeader, len: u32, writable: Option<(u64, u64)>) -> bool {
+    let whole = len != 0 && len as u64 % SECTOR == 0;
+    match h.kind {
+        BLK_T_IN => whole,
+        BLK_T_GET_ID => len == BLK_ID_BYTES && h.sector == 0,
+        BLK_T_FLUSH => len == 0 && h.sector == 0,
+        BLK_T_OUT => {
+            let Some((first, last)) = writable else { return false };
+            whole
+                && first <= last
+                && h.sector >= first
+                && h.sector.checked_add(len as u64 / SECTOR - 1).is_some_and(|end| end <= last)
+        }
+        _ => false,
+    }
+}

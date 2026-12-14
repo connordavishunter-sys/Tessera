@@ -8,7 +8,7 @@ use crate::trace;
 use abi::kx;
 use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
-pub const MAX_TASKS: usize = 34;
+pub const MAX_TASKS: usize = 35;
 
 // Where the boot tasks go in the task table. Only the kernel knows these:
 // tasks reach each other through handles, never by task id.
@@ -28,9 +28,11 @@ pub const TID_INIT: usize = 9;
 pub const TID_DISKFS: usize = 10;
 /// The virtio entropy driver.
 pub const TID_RNG: usize = 11;
+/// The virtio block driver.
+pub const TID_VBLK: usize = 12;
 /// Slots from here on are for spawned tasks. (A boot task's slot is never
 /// given to one, even if it couldn't be restarted: its endpoints name it.)
-pub const FIRST_SPAWNED: usize = 12;
+pub const FIRST_SPAWNED: usize = 13;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = arch::KSTACK_SIZE;
@@ -588,9 +590,9 @@ pub fn init(bi: &BootInfo) {
     // The drivers for PCI and ACPI devices run only on a real (or emulated)
     // machine: user mode (arch/um) has none of those devices.
     use abi::config as c;
-    let (prog_acpi, prog_edu, prog_nvme, prog_rng, prog_xhci) = match arch::BARE_METAL {
-        true => (c::PROG_ACPI, c::PROG_EDU, c::PROG_NVME, c::PROG_RNG, c::PROG_XHCI),
-        false => (false, false, false, false, false),
+    let (prog_acpi, prog_edu, prog_nvme, prog_rng, prog_vblk, prog_xhci) = match arch::BARE_METAL {
+        true => (c::PROG_ACPI, c::PROG_EDU, c::PROG_NVME, c::PROG_RNG, c::PROG_VBLK, c::PROG_XHCI),
+        false => (false, false, false, false, false, false),
     };
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
     if prog_edu {
@@ -613,9 +615,12 @@ pub fn init(bi: &BootInfo) {
     // which keeps its log there. Neither is a driver.
     load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
     load_task(TID_FS, "fs", module(bi, "fs"), false, false, true);
-    // The NVMe driver: PCI only.
+    // The disk drivers: PCI only.
     if prog_nvme {
         load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
+    }
+    if prog_vblk {
+        load_task(TID_VBLK, "vblk", module(bi, "vblk"), false, true, true);
     }
     // The name server, and init, which starts the services the initial
     // ramdisk lists, glaze among them (so it may spawn tasks, and may let
@@ -623,12 +628,12 @@ pub fn init(bi: &BootInfo) {
     load_task(TID_NAMES, "names", module(bi, "names"), false, false, true);
     k().tasks[TID_INIT].may_spawn = true;
     load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
-    // The disk fs: the same program as the fs server, on the NVMe driver's
-    // kiln partition.
-    if prog_nvme {
+    // The disk fs: the same program as the fs server, on the kiln
+    // partition of a disk one of the drivers has.
+    if prog_nvme || prog_vblk {
         load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
     }
-    announce("5-10", &[TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS]);
+    announce("5-10, 12", &[TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_VBLK]);
 }
 
 /// One line for boot tasks `tids` (those loaded), called `which`: the boot

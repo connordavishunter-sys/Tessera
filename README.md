@@ -4,15 +4,17 @@ kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
 glaze shell, the filter servers that glaze chains into pipelines, a
 WebAssembly runtime, a log-structured file system, a name server, init and
-the drivers (USB keyboards, ACPI, an NVMe driver, a virtio entropy driver
-on a shared virtio library) and a time service are ordinary user-mode
+the drivers (USB keyboards, ACPI, NVMe and virtio disks on a shared
+disk-driver library, a virtio entropy driver, the virtio ones on a shared
+virtio library) and a time service are ordinary user-mode
 tasks that talk over message passing. The kernel starts only the drivers,
 the servers and init. init starts the rest from the file system: glaze,
 ping, the filters, the wasm runtime and the time service come from the initial ramdisk the
 loader reads, each with the handles `/etc/init` gives it, and the kernel
-restarts them if they crash. glaze spawns more programs at run time, from the
-ramdisk or from `/disk`, a volume on the disk's kiln partition that survives
-a reboot. The NVMe driver writes that partition and nothing else.
+restarts them if they crash; a program in `/disk/bin` takes the place of the
+ramdisk's. glaze spawns more programs at run time, from the
+ramdisk or from `/disk`, a volume on a disk's kiln partition that survives
+a reboot. The disk drivers write that partition and nothing else.
 
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
@@ -70,6 +72,8 @@ You need:
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer + PS/2 keyboard), serial log in this terminal
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
+                # both give QEMU a virtio disk, build/disk.img, made once and kept:
+                # /disk lives there (rm it for a fresh one; DISK=... for another)
 make config     # the build options, in a menu in the terminal
 make xconfig    # the same in a window, with buttons that build, run and test
 ```
@@ -144,7 +148,7 @@ and the programs use:
 | Menu | Options |
 | --- | --- |
 | Running in QEMU | guest memory, KVM, the CPU model (the accelerator's default, `max`, or one you name), `make run` without a window |
-| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme with the disk fs, rng); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
+| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme, rng, vblk; the disk fs comes with either disk driver); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
 | File system | the ramdisk's size (2 to 6 MiB, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
 | Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
 
@@ -211,8 +215,10 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   up and the fs server makes a new, empty volume, but init says it has no
   `/etc/init` and starts nothing: there is no shell;
 - files on the disk across three boots of one disk image: the first makes
-  the volume on the kiln partition, writes a file, copies a program there
-  and powers off; the second finds both and runs the program, then QEMU
+  the volume on the NVMe disk's kiln partition (there is no virtio disk), writes a
+  file, copies a program and ping there and powers off; the second finds them,
+  init starts ping from `/disk/bin` (and the rest from the ramdisk), it
+  runs the program, then QEMU
   is killed while a file is being overwritten 20000 times; the third
   mounts what the log holds (leaving behind the chunk the kill cut short) with
   the file holding one whole write. Nothing outside the partition changes;
@@ -399,16 +405,25 @@ on its namespace, and never at all without a range. A test also checks
 that the kiln data type's GUID reads as sfdisk writes it. The GPT tests use a table made by sfdisk
 (`tools/kx/tests/gpt/`): partitions, names, GUIDs, and the free space
 between and after them as `sfdisk -F` gives it, and both checksums
-refusing damage. The main suite gives QEMU an NVMe disk: an image laid out
-like the laptop's (two EFI system partitions, one named TESSERA, a Linux
-one, free space after) plus an 8 MiB kiln data partition in that free
-space, made fresh by sfdisk for each run. `nvme` checks
-the report (MSI-X, with interrupts arriving), `nvme_read` the protective
-MBR, marked blocks and a read past the end, `nvme_sum` that hundreds of
-blocks read in a row (so the 64-entry queues wrap around several times)
-checksum to what the image holds, `nvme_restart` that the
-driver's death releases the controller and the restarted driver resets it
-and reads the table again, `disk_fs` the volume on the kiln partition
+refusing damage. The virtio block device's whitelist (`abi::virtio::blk_allowed`,
+`tools/kx/tests/virtio.rs`) is tried the same way: reads of whole sectors,
+the serial number and a flush get through, every other request type
+(discard, write zeroes, secure erase...) doesn't, and a write only of whole
+sectors wholly inside the range, never past either edge or wrapping.
+
+The main suite gives QEMU two disks, an NVMe one and a virtio one, each an
+image laid out like the laptop's (two EFI system partitions, one named
+TESSERA, a Linux one, free space after) plus an 8 MiB kiln data partition in
+that free space, made fresh by sfdisk for each run. Both drivers go through
+the same checks: `nvme` and `vblk` check
+the report (MSI-X, with interrupts arriving), `nvme_read` and `vblk_read` the
+protective MBR, marked blocks and a read past the end, `nvme_sum` and
+`vblk_sum` that hundreds of
+blocks read in a row (so the queues wrap around several times)
+checksum to what the image holds, `nvme_restart` and `vblk_restart` that the
+driver's death releases the device and the restarted driver resets it
+and reads the table again. The disk fs takes the virtio disk (both have a
+kiln partition; virtio comes first): `disk_fs` checks the volume there
 (files, a program copied there and run from it, `/diskette` staying on the
 ramdisk, the driver counting its writes, glaze's own handle to the driver
 refused `PART_WRITE`, a piece past the partition's end refused, and whole
@@ -419,9 +434,11 @@ that the driver's restart cost it nothing but lending its buffer again,
 that 17000 overwrites, many times the volume's size, checkpoint and reuse
 its segments and survive another restart, and that a 2.5 MB file goes to
 the disk and back in 256 KiB calls, survives a restart and copies, and
-`nvme_unchanged` that
-the image, which QEMU would let the driver write anywhere, is byte for byte
-what the harness made outside the kiln partition.
+`disks_unchanged` that
+the virtio image, which QEMU would let the driver write anywhere, is byte for byte
+what the harness made outside the kiln partition, and the NVMe image is
+byte for byte what it was (nothing wrote to it). The disk fs on NVMe is
+checked by the boot tests (three boots of one NVMe disk, below).
 
 The main suite's `shm` test shares a memory object between glaze and
 spawned tasks: a child given a read-only copy of the handle sees glaze's
@@ -536,12 +553,13 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards, and the slots of any handles the reply carried (`call 12 OPEN =0 notes` opens a file). `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng and time endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng, time and vblk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
 | `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
+| `vblk [read <lba>\|sum <lba> <n>\|crash]` | the virtio disk, as `nvme` shows the NVMe one: the device (features, its queue, interrupts, flushes), its serial number and size, blocks read and written, the partitions and free space |
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
 | `time [<when>]`, `time set <when>`, `time crash` | the time now (and whether it came from the CMOS clock or a `set`); the date of `<when>`, which is seconds since 1970 (any i64, so 292 billion BC to 292 billion AD) or a date, `YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC\|AD]`, shown as seconds; `set` sets the clock (`time set 500 BC`), which runs on from there; `crash` kills the time service, and the restarted one has forgotten |
@@ -555,7 +573,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 ```
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
-  src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings
+  src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings, and
+                  the block device's requests with their whitelist (tested on the host)
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
   src/time.rs     dates BC and AD for any i64 of seconds, and the CMOS clock's registers (tested on the host)
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
@@ -595,8 +614,9 @@ kernel/  the microkernel
   src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
 user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and their
-         split virtqueues; arch/x86_64.rs: the syscall instruction, rdtsc, port I/O)
-         and the programs in src/bin/
+         split virtqueues; disk.rs: what disk drivers share (the GPT, the kiln partition,
+         lent buffers, the disk protocol); arch/x86_64.rs: the syscall instruction,
+         rdtsc, port I/O) and the programs in src/bin/
   The boot programs:
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 2)
@@ -604,18 +624,19 @@ user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and the
   acpi.rs     the ACPI server (task 4): uACPI's kernel API, events, the report
   ramdisk.rs  memory as a block device (task 5; 4 MiB by default), its storage shared with the fs server
   fs.rs       the fs server (task 6): abi::fs over the fs protocol, its log on the ramdisk;
-              also the disk fs (task 10), its log on the disk's kiln partition
-  nvme.rs     the NVMe driver (task 7): Identify, the GPT, reads, and writes to the kiln partition,
-              in pieces or whole blocks through buffers its clients lend it
+              also the disk fs (task 10), its log on a disk's kiln partition (virtio's first, else NVMe's)
+  nvme.rs     the NVMe driver (task 7), on ulib::disk: the controller, Identify and its queues
   names.rs    the name server (task 8)
-  init.rs     init (task 9): starts the services /etc/init lists, with the handles it gives each
+  init.rs     init (task 9): starts the services /etc/init lists (from /disk/bin if there,
+              else the ramdisk's /bin), with the handles it gives each
   rng.rs      the virtio entropy driver (task 11), on ulib::virtio
-  In the initial ramdisk, started by init (tasks 12-20, in /etc/init's order):
-  ping.rs     IPC echo server (task 12)
-  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 13-16, and shout)
-  wasm.rs     the WebAssembly runtime server (task 17)
-  time.rs     the time service (task 19)
-  glaze.rs    the glaze shell (task 20)
+  vblk.rs     the virtio block driver (task 12), on ulib::virtio and ulib::disk
+  In the initial ramdisk, started by init (tasks 13-21, in /etc/init's order):
+  ping.rs     IPC echo server (task 13)
+  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 14-17, and shout)
+  wasm.rs     the WebAssembly runtime server (task 18)
+  time.rs     the time service (task 20)
+  glaze.rs    the glaze shell (task 21)
   hello.rs    the test program, for run and start
 initrd/      files for the initial ramdisk besides the programs: etc/init
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
@@ -645,8 +666,8 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng
-                                 (edu, xhci, acpi, nvme and rng unless the configuration leaves them out)
+build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng, vblk
+                                 (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init and, in /bin,
                                  glaze, ping, filter, time, wasm and hello (wasm and hello unless left out)
 ```
@@ -980,10 +1001,16 @@ wasm and hello; the loader reads it, the kernel hands it to whoever asks
 mounts it instead of a new volume. `init` (task 9) reads `/etc/init`, where
 each entry names a service, its protocol, a program, options and arguments.
 For each it makes an endpoint, and spawns the program with the handles the
-entry gives it. `N=self` is the owner handle of its own endpoint. `N=@name`
+entry gives it. The program is `/disk/bin/<program>.kx` if the disk volume
+has it, else the initial ramdisk's `/bin/<program>.kx`: init holds its own
+read-only handle to `/disk` (`H_INIT_DISK`), so a newer build of a
+service, or a program too big for the ramdisk, can live on the disk, and
+`init: started ... from /disk` says which ones did. With no disk volume
+(no disk driver, no kiln partition, or user mode) the disk fs isn't there
+or answers at once, and everything comes from the ramdisk. `N=self` is the owner handle of its own endpoint. `N=@name`
 is one of the handles init holds only to pass on: the shell's (its console
 with `POWER`, edu, usb, acpi, the root directory with `WRITE`, the ramdisk,
-the disk, the name server with `REGISTER`, `/disk`, rng), each given to init with
+the disk, the name server with `REGISTER`, `/disk`, rng, the virtio disk), each given to init with
 `GRANT` added. `N=service` is a new client handle to the endpoint of a
 service listed above, badged with this service's name. Each can be narrowed
 (`/call,trace`). `restart` makes the task restartable, and `spawn` lets it
@@ -1109,7 +1136,7 @@ names each function by vendor and class (`01:00.0 10de:2860 NVIDIA VGA
 display controller`), gives each bridge's bus range, and says when nothing
 answers behind a bridge (an empty slot, or a device that is powered off).
 Anyone may list the devices (`pci_info`); a task with the PCI privilege
-(only the drivers `edu`, `xhci`, `nvme` and `rng`, tasks 2, 3, 7 and 11,
+(only the drivers `edu`, `xhci`, `nvme`, `rng` and `vblk`, tasks 2, 3, 7, 11 and 12,
 which have no I/O ports or ISA IRQs) may also:
 
 - claim a device, which no other task can then claim;
@@ -1166,7 +1193,7 @@ notify, three rounds over.
 **Time.** The kernel reads the CMOS clock once at boot (twice over, until
 two reads agree, so an update between registers can't give a time that
 never was), and `sysinfo` reports what it said and when. The `time`
-service (task 19, started by init) counts on from there with the kernel's
+service (task 20, started by init) counts on from there with the kernel's
 uptime, to the nanosecond. It also shows dates for any i64 of seconds since
 1970, from 292277022658 BC to 292277026596 AD, in the proleptic Gregorian
 calendar (today's leap years carried back, as ISO 8601 does) with years
@@ -1317,7 +1344,14 @@ ramdisk restarts, the fs server still holds its storage: it notices the
 ramdisk's endpoint epoch change and hands the objects to the new ramdisk
 (`BLK_ADOPT`), which serves the same bytes again, so nothing is lost.
 
-**Disks.** The `nvme` driver (task 7) reads the whole disk and writes
+**Disks.** Two drivers serve disks: `nvme` (task 7) for an NVMe
+controller and `vblk` (task 12) for a virtio disk. Everything that
+doesn't depend on the device is one library both are built on,
+`ulib::disk`: the partition table, finding the kiln partition, the buffers
+clients lend, the report and the disk protocol's server loop. A driver
+supplies a `Device`: its size, "move these blocks between the disk and
+this DMA page", what its interrupt looks like, and the first lines of its
+report. Each driver reads the whole disk and writes
 one partition, the first of kiln's own type (`gpt::KILN_DATA`, a GUID made
 for kiln), and nothing else, three times over: the only labels that write
 (`DISK_PART_WRITE`) address that partition in 128-byte pieces and refuse
@@ -1325,9 +1359,14 @@ a piece past its end; every command the driver sends goes through one
 function that refuses anything `abi::nvme::allowed` doesn't let through
 (Identify, the number of queues, creating and deleting its I/O queue,
 Read, and Write with Force Unit Access to blocks wholly inside the
-partition, which the driver hands it as the only writable range); and one
-function builds the Write. On a disk without a kiln partition, such as the
-development laptop's until one is made, nothing is ever written. It resets the first NVMe controller, sets up an admin queue and one I/O
+partition, which the library hands it as the only writable range); and one
+function builds the Write. The virtio driver has the same guard,
+`abi::virtio::blk_allowed`: reads, the serial number, a flush, and writes
+of whole sectors inside the range, nothing else (no discard, no write
+zeroes). On a disk without a kiln partition, such as the
+development laptop's until one is made, nothing is ever written.
+
+The NVMe driver resets the first NVMe controller, sets up an admin queue and one I/O
 queue pair of 64 entries, reads Identify for the controller (the serial
 number is left out) and the first active namespace, and then the GUID
 partition table: the header, with its checksum, and the entries, with
@@ -1340,17 +1379,30 @@ a block at a time (blocks of 512 bytes to 4 KiB, no metadata). If the
 driver dies, the kernel turns the controller's bus mastering off and
 releases it, and the new driver resets it and starts again.
 
-The kiln partition is the disk fs's device. `DISK_PART_INFO`, `READ` and
+The virtio driver sets up the first virtio block device on `ulib::virtio`
+(one queue of up to 16 entries, MSI-X), asks it for its serial number,
+and sends each request as a chain of three buffers: the header, the data,
+and the status byte the device writes. Sectors are 512 bytes. A request
+is waited for by watching the used ring, one at a time. A device with a
+write cache (QEMU's has one) gets a flush after every write, so a write is
+on the medium when the reply comes, as with NVMe's Force Unit Access; a
+read-only device is never written.
+
+The kiln partition is the disk fs's device. The disk fs holds a handle to
+each driver and mounts the first kiln partition it finds, the virtio
+disk's before the NVMe disk's: a driver that isn't running, or has no
+disk, answers at once, so on the laptop it is the NVMe disk, and under
+QEMU (`make run`, and the tests) the virtio one. `DISK_PART_INFO`, `READ` and
 `WRITE` take the block protocol's messages, a piece at a time (glaze reads
 the partition with them); the fs program, as the disk fs (task 10), which
 alone has the write right (`R_DISK_WRITE`), moves whole blocks (below).
-Every block is written with Force Unit Access: the reply comes when the
+Every block is written with Force Unit Access (NVMe) or followed by a flush (virtio): the reply comes when the
 data is on the medium, which is the promise the volume's log needs, and a
 block is written whole or not at all. The volume uses up to the first
 4 GiB of the partition; mounting reads only the checkpoint and the log
 after it, so a big partition mounts as quickly as a small one.
 glaze shows the volume as `/disk`: its own root handle to the disk fs
-(slot 16), next to the ramdisk's. Files there survive a reboot, and a
+(slot 16), next to the ramdisk's; init gets one too, read-only (below). Files there survive a reboot, and a
 crash at any moment loses at most the chunk being written. If the driver
 restarts, the disk fs has nothing to do (the disk still holds the volume;
 it says so, `BLK_PERSISTENT`) but lend its buffer again, and a write the
@@ -1446,6 +1498,11 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   one block per command, one command at a time; blocks up to 4 KiB without
   metadata; no flush, trim or write cache use. Other partitions are listed,
   not mounted (no FAT or other file systems).
+- virtio disks: the first device only; one request at a time (a 4 KiB
+  block is one request, plus a flush after each write); no discard or
+  write zeroes. The disk fs takes one disk, the first with a kiln
+  partition (virtio before NVMe); the other's partition is left alone.
+  User mode has no disk yet.
 - The boot tasks (the drivers, the servers and init), their endpoints and
   their handles are fixed in the boot manifest. 22 tasks can be spawned,
   init's nine among them, from programs of at most 1 MiB (the kernel's

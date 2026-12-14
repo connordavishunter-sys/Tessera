@@ -5,6 +5,7 @@
 pub use abi::*;
 
 pub mod console;
+pub mod disk;
 pub mod font;
 pub mod virtio;
 

@@ -7,14 +7,17 @@ times, update the README.
 
 ## Before the GUI
 
-1. **virtio library** (`user/`). Modern virtio-pci only (`disable-legacy=on`):
+1. **virtio library** (`user/`). *Done.* Modern virtio-pci only (`disable-legacy=on`):
    capability parsing, feature negotiation, split virtqueues in DMA memory,
    and an MSI-X vector per queue. First device: virtio-rng (one queue).
 2. **virtio-blk, and programs on disk.** A block driver speaking the same
    protocol as nvme, so fs and `/disk` run on either. It becomes the
    default test disk. Then step 2 of the current work: init mounts `/disk`
    and prefers `/disk/bin`, falling back to the initial ramdisk. Fonts and
-   icons will need more room than the ramdisk's ~2.5 MB.
+   icons will need more room than the ramdisk's ~2.5 MB. *Done:* `vblk`
+   and `nvme` share `ulib::disk`; the disk fs takes the virtio disk's kiln
+   partition before the NVMe one's; `make run` keeps a virtio disk in
+   `build/disk.img`.
 3. **FPU/SSE in user programs.** The kernel saves and restores FPU state
    (XSAVE) on task switches. The user targets are no longer soft-float.
    Blending, scaling and font rasterising need it.
@@ -53,6 +56,8 @@ times, update the README.
     device's vsync), and the date and time from the CMOS RTC.
 
 Helpful along the way, not blocking:
+- a disk in user mode (`make run-um`): a file on the host as the disk, so
+  `/disk` and programs on disk work there too;
 - rename and timestamps in the file system;
 - 9p sharing with the host, to push in builds and assets without a new
   image;
