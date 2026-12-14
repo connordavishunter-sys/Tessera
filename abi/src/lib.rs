@@ -16,6 +16,7 @@ pub mod time;
 pub mod kx;
 pub mod fs;
 pub mod gpt;
+pub mod heap;
 pub mod nvme;
 pub mod virtio;
 

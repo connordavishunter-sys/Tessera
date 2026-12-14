@@ -1468,6 +1468,33 @@ def test_fpu(m, st):
     check(text.count("hello: fpu: sum of 1/k^2 = 1.644924, 2/3 = 0.666667\n") == 5, "floating point", text)
 
 
+def test_heap(m, st):
+    """Programs have a heap (`alloc`): a vector of 100000, strings, a map
+    and thousands of boxes of random sizes, all checked and dropped; the
+    second pass reuses the first's memory; the kernel gets it all back when
+    the task ends. Asking for more than a task may have: `try_reserve`
+    refuses, a plain allocation panics, and the task ends with status 101."""
+    m.run("run hello")  # glaze's buffer for loading programs: made the first time
+    before = free_kib(m)
+    out = m.run("run hello heap", timeout=60)
+    passes = re.findall(r"hello: heap: pass (\d): (.+?); (\d+) bytes in use, (\d+) KiB from the kernel, "
+                        r"peak (\d+) KiB, (\d+) allocations, (\d+) frees\n", out)
+    check(len(passes) == 2, "two passes", out)
+    for p in passes:
+        check(p[1] == "all there", f"pass {p[0]}: what was stored came back wrong", out)
+        check(p[2] == "0", f"pass {p[0]}: bytes left in use", out)
+        check(p[5] == p[6], f"pass {p[0]}: allocations and frees differ", out)
+    check(int(passes[0][3]) >= int(passes[0][4]) > 1000, "the peak", out)
+    check(passes[1][3] == passes[0][3], "the second pass took more memory from the kernel", out)
+    check(re.search(r"run: task \d+ 'hello' exited with 0\n$", out), "exit status", out)
+    check(free_kib(m) == before, "the heap's memory wasn't freed with the task")
+    out = m.run("run hello heap oom", timeout=30)
+    check("hello: heap: try_reserve of 128 MiB: refused\n" in out, "try_reserve", out)
+    check(re.search(r"panic: panicked at .+\nmemory allocation of 134217728 bytes failed\n", out), "the panic", out)
+    check("got" not in out and re.search(r"run: task \d+ 'hello' exited with 101\n$", out), "a panic's exit status", out)
+    check(free_kib(m) == before, "leaked memory")
+
+
 def test_ipc_timeouts(m, st):
     out = m.run("timeout")
     E_TIMEOUT = (1 << 64) - 6
@@ -2589,6 +2616,7 @@ TESTS = [
     test_ping_ipc,
     test_syscall_preserves_registers,
     test_fpu,
+    test_heap,
     test_ipc_timeouts,
     test_protocols,
     test_handle_passing,

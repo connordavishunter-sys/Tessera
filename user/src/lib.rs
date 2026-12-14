@@ -1,12 +1,17 @@
 //! ulib: the user-space runtime. System call wrappers, a console client,
-//! port I/O for drivers, and the program entry/panic glue.
+//! port I/O for drivers, the heap (`alloc`), and the program entry/panic
+//! glue.
 #![no_std]
+
+/// `Vec`, `Box`, `String` and the rest, on ulib's heap (`heap`).
+pub extern crate alloc;
 
 pub use abi::*;
 
 pub mod console;
 pub mod disk;
 pub mod font;
+pub mod heap;
 pub mod virtio;
 
 /// What depends on the CPU: the system call instruction, the time stamp
@@ -317,16 +322,27 @@ macro_rules! entry {
     };
 }
 
+/// The exit status of a task that panicked (Rust's own for a panic).
+pub const EXIT_PANIC: u8 = 101;
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("panic: {}", info);
-    exit()
+    exit_with(EXIT_PANIC)
 }
 
-/// Named by the unwind tables of the prebuilt `core`, which is built for
-/// unwinding; kiln's programs abort on panic instead, so it is never called.
+/// Named by the unwind tables of the prebuilt `core` and `alloc`, which are
+/// built for unwinding; kiln's programs abort on panic instead (the panic
+/// handler ends the task), so neither is ever called.
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {}
+
+/// Called by the clean-up code of the prebuilt `alloc` to carry on
+/// unwinding: never, as above.
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_Resume() -> ! {
+    exit_with(EXIT_PANIC)
+}
 
 /// Reading whole files from the fs server, for loading programs.
 pub mod files {

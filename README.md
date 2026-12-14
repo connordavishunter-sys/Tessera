@@ -292,6 +292,19 @@ checks are the ones a driver would get read-only. In QEMU, `pci`, `edu` and `edu
 list, the edu driver's self-test, and that a driver's death turns its
 device's bus mastering and MSI off and returns its MSI slot and DMA pages.
 
+The heap (`abi::heap`) has host tests (`tools/kx/tests/heap.rs`) on memory
+from a pretend system: size classes and alignment, small blocks carved in
+order and reused, page runs split from the end and joined again from
+either side, chunks that touch joining and chunks with something else's
+pages between them staying apart, refusals (alignment above a page, a
+system with no more memory) that leave the heap working, and 20000 random
+allocations and frees, each block filled with its own byte and checked
+before it goes, after which no two free runs touch and a second round
+reuses the memory. In QEMU, `heap` runs `hello heap` twice in one task
+(the second pass takes nothing more from the kernel, and every byte comes
+back) and checks that the kernel gets it all back when the task ends,
+and that running out panics and ends the task with status 101.
+
 The virtio layouts (`abi::virtio`) have host tests (`tools/kx/tests/virtio.rs`):
 device types from modern and transitional PCI IDs, the capability walk on a
 configuration space laid out like QEMU's (the first capability of a type
@@ -557,6 +570,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng, time and vblk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
+| `run hello heap [oom]` | uses the heap (vectors, strings, a map, random boxes), checks it all and says what the heap holds; `oom` asks for more than a task may have |
 | `run hello fpu <seed> <rounds> <spins>` | (or `start`) fills the SSE or AVX registers, MXCSR and the x87 control word, and checks after each round of spinning and yielding or sleeping that they are still its own |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
@@ -618,8 +632,9 @@ kernel/  the microkernel
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
 user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and their
          split virtqueues; disk.rs: what disk drivers share (the GPT, the kiln partition,
-         lent buffers, the disk protocol); arch/x86_64.rs: the syscall instruction,
-         rdtsc, port I/O, the C memory functions) and the programs in src/bin/
+         lent buffers, the disk protocol); heap.rs: the global allocator, abi::heap on
+         mem_alloc; arch/x86_64.rs: the syscall instruction, rdtsc, port I/O, the C
+         memory functions) and the programs in src/bin/
   The boot programs:
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 2)
@@ -1066,6 +1081,20 @@ The name server holds the registrations in its own handle table, so a
 restart loses them (whoever registered must again); a name whose endpoint
 has died is dropped the next time anyone asks.
 
+**The heap.** Programs can use `alloc` (`Vec`, `Box`, `String`,
+`BTreeMap`...): ulib's global allocator (`ulib::heap`) is `abi::heap` over
+`mem_alloc`, the system call that grows a task's memory (zeroed pages from
+`0x4_0000_0000`, up to `HEAP_MAX`, 64 MiB). Requests up to 2 KiB,
+alignment included, come from eight power-of-two size classes, each a free
+list of blocks carved from whole pages; bigger ones take whole pages from
+a list of free runs kept in address order, first fit from the end of a
+run, joined again with their neighbours when freed. Rust's allocator says
+the size of a block when it frees it, so blocks carry no header. The heap
+grows by at least 64 KiB at a time and never gives memory back: the
+kernel frees it when the task ends. `try_reserve` and the like report
+running out; anything else panics, and a panic ends the task with exit
+status 101 (Rust's). The ACPI server keeps uACPI's namespace on it.
+
 **WebAssembly tasks.** The `wasm` task is a runtime server that runs WebAssembly modules sent
 to it over IPC. A client sends a module in 192-byte `CHUNK`s after a
 `BEGIN`, up to 32 KiB, then `RUN`s an export with up to three integer
@@ -1082,9 +1111,9 @@ loops, `if`, `br_table`, locals and globals, one memory of up to four 64 KiB
 pages with `memory.grow`, data segments and a start function. A module can
 import two host functions, `env.print(ptr, len)` and `env.print_i64(v)`,
 which write to the output handle. Floats, tables (`call_indirect`), multiple
-results and later proposals are refused at the check. There is no heap in
-kiln's user space, so the module, its memory and the interpreter's value,
-label, local and call stacks are fixed-size buffers. The interpreter
+results and later proposals are refused at the check. The module, its
+memory and the interpreter's value, label, local and call stacks are
+fixed-size buffers (written before programs had a heap). The interpreter
 decodes instructions in place, with a side table, built at the check, that
 gives each block's `else` and `end`; under KVM it runs about 80 million
 instructions a second.
@@ -1275,9 +1304,9 @@ kernel API, through system calls only it may use:
   while loading a table). The kernel won't map ECAM, so the server replaces
   uACPI's SystemMemory handler with one that sends those accesses through
   `pci_addr_config`, and maps everything else.
-- `mem_alloc`, a heap that only grows (any task may use it, up to 64 MiB):
-  uACPI's namespace lives there, in size classes up to 2 KiB and whole pages
-  above.
+- memory: uACPI's namespace lives on ulib's heap (see The heap, above),
+  which grows with `mem_alloc`; uACPI gives the size back when it frees,
+  as the heap needs.
 
 uACPI's locks never wait (the server is single-threaded), and its deferred
 work (GPE methods, notifications) runs from the main loop after each SCI.
@@ -1549,6 +1578,9 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   the CMOS clock) or the machine reboots. Only glaze may set it: the
   service is private, as the name server would hand out its `SET` right
   with every lookup.
+- The heap: memory goes back to the kernel only when the task ends, and
+  pages carved for small blocks stay with their size class; no alignment
+  above a page; one thread per task, so no lock.
 - Shared memory: objects of up to 1 MiB (256 pages), 64 in the system
   and 8 alive per creating task, up to 8 mappings per task; no resizing,
   no mapping part of an object, and no way to take a mapping away from a

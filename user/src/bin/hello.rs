@@ -33,6 +33,10 @@
 //!   they are all still there: other tasks ran in between, with registers
 //!   of their own. It counts the rounds in which it was preempted during
 //!   the spin (the TSC jumped by over 2 ms between two passes);
+//! - `heap [oom]`: use the heap (`Vec`, `String`, `BTreeMap`, boxes of
+//!   random sizes), check everything, drop it all, and twice say what the
+//!   heap holds; with `oom`, ask for more than a task may have, first with
+//!   `try_reserve` (refused), then with `vec!` (which panics);
 //! - anything else: echo it.
 //!
 //! What it prints goes to the console handle in slot `H_ARG_CONSOLE`.
@@ -120,7 +124,74 @@ fn main() {
             let (seed, rounds, spins) = (num(words.next()), num(words.next()), num(words.next()));
             fpu(seed, rounds, spins.max(1));
         }
+        Some("heap") => heap(words.next()),
         Some(_) => println!("hello: {}", args),
+    }
+}
+
+/// See `heap` in the list at the top.
+fn heap(arg: Option<&str>) {
+    use ulib::alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
+    if arg == Some("oom") {
+        let mut v: Vec<u8> = Vec::new();
+        let r = v.try_reserve(2 * HEAP_MAX as usize);
+        println!("hello: heap: try_reserve of {} MiB: {}", 2 * HEAP_MAX >> 20, if r.is_err() { "refused" } else { "granted" });
+        // black_box: an allocation nothing looks at may be left out.
+        let big = core::hint::black_box(vec![1u8; core::hint::black_box(2 * HEAP_MAX as usize)]);
+        println!("hello: heap: got {} bytes", big.len());
+        return;
+    }
+    for pass in 1..=2 {
+        // A growing vector: reallocated as it doubles.
+        let v: Vec<u64> = (0..100_000u64).collect();
+        let sum: u64 = v.iter().sum();
+        // Strings.
+        let mut text = String::new();
+        for i in 0..1000 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        // A map, half of it removed again.
+        let mut map = BTreeMap::new();
+        for i in 0..2000u32 {
+            map.insert(i, format!("{i:x}"));
+        }
+        map.retain(|k, _| k % 2 == 1);
+        let map_ok = map.len() == 1000 && map.get(&1999).map(String::as_str) == Some("7cf");
+        // Boxes of random sizes, freed at random, each filled with its own
+        // byte and checked before it goes.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut live: Vec<(Box<[u8]>, u8)> = Vec::new();
+        let mut boxes_ok = true;
+        for i in 0..4000u32 {
+            if live.is_empty() || rand(100) < 55 {
+                let size = 1 + if rand(10) < 8 { rand(2048) } else { rand(32 * 1024) } as usize;
+                let tag = (i % 251) as u8 + 1;
+                live.push((vec![tag; size].into_boxed_slice(), tag));
+            } else {
+                let (b, tag) = live.swap_remove(rand(live.len() as u64) as usize);
+                boxes_ok &= b.iter().all(|&c| c == tag);
+            }
+        }
+        boxes_ok &= live.iter().all(|(b, tag)| b.iter().all(|c| c == tag));
+        let ok = sum == 99_999 * 100_000 / 2 && text.len() == 8890 && map_ok && boxes_ok;
+        drop((v, text, map, live));
+        let st = ulib::heap::stats();
+        println!(
+            "hello: heap: pass {}: {}; {} bytes in use, {} KiB from the kernel, peak {} KiB, {} allocations, {} frees",
+            pass,
+            if ok { "all there" } else { "WRONG" },
+            st.in_use,
+            st.from_system >> 10,
+            st.peak >> 10,
+            st.allocs,
+            st.frees
+        );
     }
 }
 

@@ -71,7 +71,7 @@ def test_um_poweroff(m, st):
 SHARED = [
     "echo", "unknown_command", "ctrl_c_cancels_line", "help",
     "um_ps", "load_bases", "handles", "stats", "ping_ipc",
-    "syscall_preserves_registers", "ipc_timeouts", "protocols", "handle_passing", "sleep", "tickless",
+    "syscall_preserves_registers", "heap", "ipc_timeouts", "protocols", "handle_passing", "sleep", "tickless",
     "crash_restarts_glaze", "exit_restarts_glaze", "nx_stack", "wx_text", "nx_rodata", "nx_data",
     "int80_is_gone", "ipc_after_restarts", "no_leak_across_restarts", "ping_restart", "replay", "trace",
     "pipelines", "wasm", "fs", "fs_redirect_pipelines", "fs_confinement", "fs_restart", "fs_cleaning",

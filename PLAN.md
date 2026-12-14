@@ -25,8 +25,10 @@ times, update the README.
    stable hard-float target), with ulib supplying the memory functions;
    uACPI's C is no longer general-registers-only. Blending, scaling and
    font rasterising need it.
-4. **A user heap.** A global allocator in ulib on top of `mem_alloc`, so
-   programs can use `alloc` (`Vec`, `Box`).
+4. **A user heap.** *Done.* A global allocator in ulib on top of
+   `mem_alloc`, so programs can use `alloc` (`Vec`, `Box`): `abi::heap`
+   (size classes up to 2 KiB, page runs above, host-tested), which the
+   ACPI server now uses for uACPI too. A panic exits with status 101.
 5. **Shared memory for surfaces.** Objects far larger than 1 MiB (a
    1920×1080 32-bit surface is 8 MiB, and double buffering doubles that),
    more objects and mappings per task, mapping part of an object, and
