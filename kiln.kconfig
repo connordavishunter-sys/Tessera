@@ -91,6 +91,15 @@ config PROG_NVME
       The NVMe driver and the second fs server on the disk's kiln data
       partition (/disk). Without them there is no /disk.
 
+config PROG_RNG
+    bool "virtio entropy driver (rng)"
+    default y
+    help
+      A driver for a virtio entropy device (-device virtio-rng-pci): the
+      first virtio driver, on the shared virtio library. Without it, or
+      without the device, glaze's rng command gets E_DEAD or
+      E_UNSUPPORTED.
+
 comment "The initial ramdisk's /bin: init starts glaze, ping and the filters from here"
 
 config PROG_WASM

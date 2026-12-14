@@ -162,7 +162,7 @@ def free_kib(m):
 # ---------------------------------------------------------------------------
 
 
-BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init")
+BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init", "rng")
 # What the initial ramdisk's /bin holds: what init starts, and hello.
 INITRD_PROGRAMS = ("glaze", "ping", "filter", "wasm", "hello")
 # The boot programs and the initial ramdisk.
@@ -207,14 +207,14 @@ def test_boot(m, st):
     m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI-X\n")
     m.expect(r"kiln: PCI 00:04\.0 1b36:0010 Red Hat NVMe controller, MSI-X\n")
     m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
-    m.expect(r"kiln: PCI: 8 functions\n")
+    m.expect(r"kiln: PCI: 9 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
     f = m.expect(r"kiln: started task 1 'console' \(\d+ pages\) at 0x([0-9a-f]+)\s")
     st.boot_bases = {"console": int(f[1], 16)}
     m.expect(r"kiln: starting scheduler")
     # init starts the rest from the initial ramdisk, as /etc/init lists
     # them: glaze last, with handles to the servers before it.
-    for tid, task in ((11, "ping"), (18, "glaze")):
+    for tid, task in ((12, "ping"), (19, "glaze")):
         f = m.expect(rf"kiln: task 9 'init' spawned task {tid} '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
         st.boot_bases[task] = int(f[1], 16)
     m.expect(r"Type 'help' for a list of commands\.")
@@ -227,8 +227,8 @@ def test_boot(m, st):
     # The ramdisk starts with the initial ramdisk image, which the fs
     # server mounts; init starts the service /etc/init lists.
     wait_for(m, r"fs: mounted: replayed 0 chunks in \d+ us: 6 files, 2 directories, \d+ bytes\n", 20)
-    wait_for(m, r"kiln: task 9 'init' spawned task 17 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
-    wait_for(m, r"init: started 'shout' \(filter upper\) as task 17, pipe registered\n", 20)
+    wait_for(m, r"kiln: task 9 'init' spawned task 18 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
+    wait_for(m, r"init: started 'shout' \(filter upper\) as task 18, pipe registered\n", 20)
     # The disk fs (task 10) makes a new volume on the test disk's kiln
     # partition: a fresh image every run.
     wait_for(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8072 KiB\)\n", 20)
@@ -673,7 +673,7 @@ def test_acpi_power_right(m, st):
 
 def spawned(out, name):
     """The kernel's line for a task glaze spawned: its slot."""
-    f = re.search(rf"kiln: task 18 'glaze' spawned task (\d+) '{name}' \(\d+ pages\) at 0x[0-9a-f]+\n", out)
+    f = re.search(rf"kiln: task 19 'glaze' spawned task (\d+) '{name}' \(\d+ pages\) at 0x[0-9a-f]+\n", out)
     check(f, f"no spawn line for '{name}'", out)
     return int(f[1])
 
@@ -684,7 +684,7 @@ def test_spawn(m, st):
     exit, or a fault."""
     out = m.run("run hello")
     tid = spawned(out, "hello")
-    check(tid >= 19, f"spawned into slot {tid}: 11-18 are what init starts, below are the boot tasks")
+    check(tid >= 20, f"spawned into slot {tid}: 12-19 are what init starts, below are the boot tasks")
     check(re.search(r"^hello: I am 'hello', spawned at 0x[0-9a-f]+ with \d+ pages, and no arguments$", out, re.M), "hello", out)
     check(out.endswith(f"run: task {tid} 'hello' exited with 0\n"), "exit status", out)
     out = m.run("run hello exit 7")
@@ -776,7 +776,7 @@ def test_spawn_bad_images(m, st):
     changing anything."""
     before = free_kib(m)
     out = m.run("run /etc/init")
-    check(re.search(r"kiln: task 18 'glaze' could not spawn 'init': .+\n", out) and out.endswith("run: /etc/init: E_INVAL\n"),
+    check(re.search(r"kiln: task 19 'glaze' could not spawn 'init': .+\n", out) and out.endswith("run: /etc/init: E_INVAL\n"),
           "a text file was loaded", out)
     m.run("echo KX not really > docs/fake.kx")
     out = m.run("run /docs/fake.kx")
@@ -858,13 +858,13 @@ def test_restartable(m, st):
 
 
 def test_task_slots(m, st):
-    """Slots 11-32 are for spawned tasks: what init starts has 11-18 (glaze
-    is 18), so 14 more fit, and the next spawn is refused. Killing them
+    """Slots 12-33 are for spawned tasks: what init starts has 12-19 (glaze
+    is 19), so 14 more fit, and the next spawn is refused. Killing them
     frees them all."""
     before = free_kib(m)
     for j in range(1, 15):
         out = m.run("start hello forever")
-        check(out.endswith(f"start: job {j}: task {18 + j} 'hello'\n"), f"start {j}", out)
+        check(out.endswith(f"start: job {j}: task {19 + j} 'hello'\n"), f"start {j}", out)
     out = m.run("start hello forever")
     check(out == "start: hello: E_NOSPACE\n", "a 15th spawned task", out)
     for j in range(1, 15):
@@ -907,7 +907,7 @@ def test_services(m, st):
 
 
 def test_endpoint_reuse(m, st):
-    """Endpoints made at run time take slots 9-63; a dead one's slot is
+    """Endpoints made at run time take slots 10-63; a dead one's slot is
     reused once no handle names it, so starting and killing services more
     times than there are slots keeps working."""
     before = free_kib(m)
@@ -957,7 +957,7 @@ def test_restart_handles(m, st):
         check(f, f"serve #{i}", out)
         # A restart while s{i} is alive (perhaps on a recycled slot).
         start = len(m.text())
-        p = since(m, start, r"hello: probe 4: (\w+)")
+        p = since(m, start, r"hello: probe 4: (\w+)\n")
         check(p[1] == "E_DEAD", f"with s{i} running, a restart's handle reached {p[1]}, not its dead endpoint")
         check("was killed" in m.run(f"kill {f[1]}"), f"kill #{i}")
     check("was killed" in m.run(f"kill {job}"), "kill hello")
@@ -992,7 +992,11 @@ def test_pci(m, st):
     check(int(f[1], 16) >= 1 << 32, f"xHCI BAR at {f[1]}, expected above 4 GiB (OVMF puts 64-bit BARs there)")
     check(re.search(r"^ *\d+ 00:04\.0 1b36:0010 Red Hat NVMe controller  bar0 0x[0-9a-f]+ 16K  MSI-X  \[nvme\]$", out, re.M),
           "NVMe not listed as claimed by the nvme driver", out)
-    check("8 devices" in out, "not 8 devices", out)
+    # The virtio entropy device: modern only (1af4:1044), its registers in
+    # a 64-bit BAR, MSI-X.
+    check(re.search(r"^ *\d+ 00:08\.0 1af4:1044 Red Hat unclassified device .* bar4 0x[0-9a-f]+ 16K  MSI-X  \[rng\]$", out, re.M),
+          "the virtio entropy device not listed as claimed by the rng driver", out)
+    check("9 devices" in out, "not 9 devices", out)
     # Refused because glaze isn't a PCI task, whether or not someone else
     # has the device.
     for n in (0, 2):
@@ -1038,6 +1042,79 @@ def test_edu_restart(m, st):
     check(after == before, f"DMA pages in use went from {before} to {after} across the restart")
 
 
+def test_rng(m, st):
+    """The virtio entropy driver, on the virtio library: it found the
+    device, negotiated VERSION_1 and nothing else, and its self-test filled
+    the whole queue in one notify, three rounds over (the ring's indexes
+    wrap), each buffer exactly; READ gives as many bytes as asked, different
+    each time, and refuses a bad count."""
+    out = m.run("rng test", timeout=15)
+    f = re.search(r"rng: ok: virtio rng 00:08\.0, features 0x100000000/0x[0-9a-f]+; "
+                  r"queue 0: (\d+) entries, irq (\d+); 3 rounds of (\d+) reads \((\d+) bytes\), 1 notify each, (\d+) interrupts; "
+                  r"peak (\d+) in flight\n", out)
+    check(f, "rng self-test failed", out)
+    n = int(f[1])
+    check(n in (8, 16) and int(f[3]) == n, f"queue of {n} entries", out)
+    check(int(f[4]) == 3 * sum(192 - s for s in range(n)), f"{f[4]} bytes", out)
+    check(int(f[5]) >= 3, f"only {f[5]} interrupts for 3 rounds", out)
+    seen = set()
+    for want in (1, 32, 192):
+        out = m.run(f"rng {want}")
+        f = re.fullmatch(rf"rng: {want} bytes:((?: [0-9a-f]{{2}}){{{want}}})\n", out)
+        check(f, f"rng {want}", out)
+        check(want < 8 or set(f[1].split()) != {"00"}, f"rng {want} came back all zero", out)
+        seen.add(f[1])
+    check(len(seen) == 3, "two reads gave the same bytes")
+    check(m.run("rng 32") != m.run("rng 32"), "two reads of 32 bytes were the same")
+    for bad in (0, 193):
+        check(m.run(f"rng {bad}") == f"rng {bad}: E_INVAL\n", f"rng {bad} not refused")
+    check(raw(m, "call 17 READ =4")[0] == "ok", "READ through call")
+
+
+def test_rng_clients(m, st):
+    """Four tasks reading at the same time, through copies of glaze's rng
+    handle: their reads are in flight together (the driver's peak says
+    so), each answered from its own buffer: 800 reads, none zero, no two
+    alike."""
+    before = free_kib(m)
+    start = len(m.text())
+    jobs = []
+    up = re.search(r"^uptime\s+(\d+)\.(\d{3}) s", m.run("stats"), re.M)
+    at = int(up[1]) * 1000 + int(up[2]) + 1000  # a second from now: all four started by then
+    for i in range(4):
+        out = m.run(f"start +17 hello rng 4 200 {at} {300 + 400 * i}")
+        f = re.search(r"start: job (\d+): task \d+ 'hello'\n", out)
+        check(f, "start hello rng", out)
+        jobs.append(f[1])
+    words = []
+    since(m, start, r"hello: rng:(?: [0-9a-f]{8}){200}\n(?:.|\n)*hello: rng:(?: [0-9a-f]{8}){200}\n(?:.|\n)*"
+                    r"hello: rng:(?: [0-9a-f]{8}){200}\n(?:.|\n)*hello: rng:(?: [0-9a-f]{8}){200}\n", timeout=20)
+    for j in jobs:
+        out = m.run(f"wait {j} 20000", timeout=30)
+        check("exited with 0" in out, f"job {j}", out)
+    lines = re.findall(r"hello: rng:((?: [0-9a-f]{8}){200})\n", m.text()[start:])
+    check(len(lines) == 4, f"{len(lines)} of 4 readers reported", m.tail())
+    for l in lines:
+        words += l.split()
+    check("00000000" not in words, "a read came back zero")
+    check(len(set(words)) == len(words), f"{len(words) - len(set(words))} reads came back the same as another")
+    out = m.run("rng test", timeout=15)
+    f = re.search(r"peak (\d+) in flight", out)
+    check(f and int(f[1]) >= 2, "reads from different clients were never in flight together", out)
+    check(free_kib(m) == before, "leaked memory")
+
+def test_rng_restart(m, st):
+    """Crashing the rng driver: the kernel shuts the device off and releases
+    it, and the restarted driver resets it, sets its queue up again, and
+    works."""
+    start = len(m.text())
+    out = m.run("rng crash", timeout=15)
+    check("rng crash: E_DEAD" in out, "the crash call didn't fail with E_DEAD", out)
+    since(m, start, r"kiln: PCI 00:08\.0 released: its driver died \(bus mastering off, MSI off\)")
+    since(m, start, r"kiln: restarted task 11 'rng'")
+    since(m, start, r"kiln: PCI 00:08\.0 claimed by 'rng'")
+    test_rng(m, st)
+
 def test_echo(m, st):
     out = m.run("echo hello   kiln world")
     check(out == "hello kiln world\n", "echo output wrong", out)
@@ -1071,13 +1148,14 @@ def test_ps(m, st):
         "names": (8, "recv-blocked"),
         "init": (9, "sleeping"),
         "diskfs": (10, "recv-blocked"),
+        "rng": (11, "recv-blocked"),
         # Spawned by init, from the initial ramdisk, as /etc/init lists them.
-        "ping": (11, "recv-blocked"),
-        "upper": (12, "recv-blocked"),
-        "wc": (15, "recv-blocked"),
-        "wasm": (16, "recv-blocked"),
-        "shout": (17, "recv-blocked"),
-        "glaze": (18, "running"),
+        "ping": (12, "recv-blocked"),
+        "upper": (13, "recv-blocked"),
+        "wc": (16, "recv-blocked"),
+        "wasm": (17, "recv-blocked"),
+        "shout": (18, "recv-blocked"),
+        "glaze": (19, "running"),
     }
     for name, (tid, state) in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")
@@ -1124,7 +1202,7 @@ def in_glaze(st, addr):
 
 
 def expect_new_glaze_base(m, st, why, restart):
-    f = m.expect(r"kiln: restarted task 18 'glaze' at 0x([0-9a-f]+)\s")
+    f = m.expect(r"kiln: restarted task 19 'glaze' at 0x([0-9a-f]+)\s")
     m.expect(rf"\[glaze restarted by the kernel, restart #{restart}\]")
     m.expect(re.escape(PROMPT))
     base = int(f[1], 16)
@@ -1164,6 +1242,8 @@ def test_handles(m, st):
     want[15] = ("client", "'glaze'", "names", "ready", restarts["names"], ["call", "grant", "trace", "REGISTER"])
     # The disk volume's root directory (/disk).
     want[16] = ("client", "0x00000001", "fs", "ready", restarts["diskfs"], ["call", "grant", "trace", "WRITE"])
+    # The virtio entropy driver.
+    want[17] = ("client", "'glaze'", "rng", "ready", restarts["rng"], ["call", "grant", "trace"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1370,7 +1450,7 @@ def test_tickless(m, st):
 def test_crash_restarts_glaze(m, st):
     m.type("crash kernel\r")
     m.expect(r"reading kernel memory at 0xffffffff80000000")
-    m.expect(r"kiln: task 18 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
+    m.expect(r"kiln: task 19 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
     expect_new_glaze_base(m, st, "after a crash", 1)
     check("isolation is broken" not in m.text(), "user mode read kernel memory")
     rows = ps(m)
@@ -1402,7 +1482,7 @@ def test_exit_restarts_glaze(m, st):
 def test_nx_stack(m, st):
     m.type("crash nx\r")
     m.expect(r"jumping to code on the stack at 0x7fff")
-    m.expect(r"kiln: task 18 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
+    m.expect(r"kiln: task 19 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
     expect_new_glaze_base(m, st, "after an NX fault", 3)
     check("NX is not enforced" not in m.text(), "user code ran from the stack")
 
@@ -1411,7 +1491,7 @@ def test_wx_text(m, st):
     m.type("crash wx\r")
     f = m.expect(r"writing to my own code at 0x([0-9a-f]+)\.\.\.")
     check(in_glaze(st, int(f[1], 16)), f"glaze's code at {f[1]} is outside its image at {st.glaze_base:#x}")
-    m.expect(rf"kiln: task 18 'glaze' killed: page fault .*\(protection violation on write at 0x{f[1]}\)")
+    m.expect(rf"kiln: task 19 'glaze' killed: page fault .*\(protection violation on write at 0x{f[1]}\)")
     expect_new_glaze_base(m, st, "after a W^X fault", 4)
     check("text is writable" not in m.text(), "user code wrote to its own text")
 
@@ -1422,7 +1502,7 @@ def nx_image_data(m, st, kind, what, restart):
     m.type(f"crash {kind}\r")
     f = m.expect(rf"jumping to {what} data at 0x([0-9a-f]+)\.\.\.")
     check(in_glaze(st, int(f[1], 16)), f"glaze's {what} data at {f[1]} is outside its image at {st.glaze_base:#x}")
-    m.expect(rf"kiln: task 18 'glaze' killed: page fault at rip=0x{f[1]} \(instruction fetch from non-executable page")
+    m.expect(rf"kiln: task 19 'glaze' killed: page fault at rip=0x{f[1]} \(instruction fetch from non-executable page")
     expect_new_glaze_base(m, st, f"after an NX fault in {what} data", restart)
     check("it is executable" not in m.text(), f"user code ran from {what} data")
 
@@ -1439,7 +1519,7 @@ def test_int80_is_gone(m, st):
     # Every system call so far went through `syscall`; the old `int 0x80`
     # gate must no longer be reachable from user mode (#GP, error = vector*8+2).
     m.type("crash int80\r")
-    f = m.expect(r"kiln: task 18 'glaze' killed: general protection fault at rip=0x([0-9a-f]+) \(error code 0x402\)")
+    f = m.expect(r"kiln: task 19 'glaze' killed: general protection fault at rip=0x([0-9a-f]+) \(error code 0x402\)")
     check(in_glaze(st, int(f[1], 16)), f"the fault at rip={f[1]} is outside glaze's image at {st.glaze_base:#x}")
     expect_new_glaze_base(m, st, "after int 0x80", 7)
     check("int 0x80 still works" not in m.text(), "int 0x80 still enters the kernel")
@@ -1470,13 +1550,13 @@ def test_ping_restart(m, st):
     # glaze was waiting for the reply when ping died: E_DEAD, and since ping
     # took the call, glaze can't know whether it acted on it.
     out = m.run("call 2 CRASH")
-    check("kiln: task 11 'ping' killed: page fault" in out, "ping did not crash", out)
+    check("kiln: task 12 'ping' killed: page fault" in out, "ping did not crash", out)
     f = re.search(r": (\w+) \(0x[0-9a-f]+\), state now (\S+)", out)
     check(f and (f[1], f[2]) == ("E_DEAD", "uncertain"), "a call to a crashing server", out)
     # The same handle reaches the new instance (a call made before the
     # restart finishes waits for it).
     check(raw(m, "call 2 ECHO") == ("ok", "uncertain"), "ECHO after the restart")
-    check("kiln: restarted task 11 'ping'" in m.text(), "ping was not restarted")
+    check("kiln: restarted task 12 'ping'" in m.text(), "ping was not restarted")
     check(raw(m, "call 2 END")[0] == "E_PROTOCOL", "END from the uncertain state")
     check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET after the restart")
     out = m.run("ping 1000", timeout=60)
@@ -1507,7 +1587,7 @@ def test_replay(m, st):
     # sees the answer, and its handle is still in a known state.
     out, res = call("call 2 FLAKY =1 +1")
     check(out.count("killed: page fault") == 1, "ping should crash once", out)
-    check("died in a call from task 18; replaying it" in out, "no replay", out)
+    check("died in a call from task 19; replaying it" in out, "no replay", out)
     check(res == ("ok", "session"), f"a replayed call: {res}", out)
     check("reply args[0] = 1" in out, "the server should see one replay", out)
     check(ps(m)["ping"][3] == r0 + 1, "ping restarts after one replay")
@@ -2353,6 +2433,9 @@ TESTS = [
     test_pci,
     test_edu,
     test_edu_restart,
+    test_rng,
+    test_rng_clients,
+    test_rng_restart,
     test_nvme,
     test_nvme_read,
     test_nvme_sum,
@@ -2388,7 +2471,8 @@ XHCI = "qemu-xhci,id=xhci,msi=off,msix=on"
 
 
 def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,
-                 serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False, acpi_table=None, nvme=None):
+                 serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False, acpi_table=None, nvme=None,
+                 virtio_rng=True):
     """`monitor`: a Unix socket path for the HMP monitor (screendump), or None.
     `serial=False` gives the machine no COM1 at all, like most laptops.
     `debug_exit=False` leaves out the exit device, so a kernel panic halts
@@ -2407,6 +2491,8 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         # PCI devices for the drivers: edu (MSI and DMA, for the edu driver's
         # self-test) and an xHCI controller (USB, for the laptop's keyboard).
         "-device", "edu", "-device", xhci,
+        # A virtio entropy device (modern only) for the rng driver.
+        *(["-device", "virtio-rng-pci,disable-legacy=on,addr=08.0"] if virtio_rng else []),
         # A USB keyboard takes QEMU's key events (sendkey) from the PS/2 one.
         # `usb_keyboard` may also be the device's own option string.
         *(["-device", usb_keyboard if isinstance(usb_keyboard, str) else "usb-kbd,bus=xhci.0"] if usb_keyboard else []),

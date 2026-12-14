@@ -51,13 +51,15 @@ class Boot:
     """How a scenario wants to be booted, when the defaults won't do."""
 
     def __init__(self, check, args=(), monitor=False, serial=True, debug_exit=True, accel=None, cpu=None,
-                 memory=None, xhci=XHCI, usb_keyboard=False, nvme=None, again=()):
+                 memory=None, xhci=XHCI, usb_keyboard=False, nvme=None, again=(), virtio_rng=True):
         """`nvme`: a disk image to attach; `again`: checks for further boots
-        of the same machine, disk and all, one after the other."""
+        of the same machine, disk and all, one after the other;
+        `virtio_rng`: the usual virtio entropy device."""
         self.check, self.args, self.accel, self.cpu, self.memory = check, list(args), accel, cpu, memory
         self.monitor, self.serial, self.debug_exit = monitor, serial, debug_exit
         self.xhci, self.usb_keyboard = xhci, usb_keyboard
         self.nvme, self.again = nvme, list(again)
+        self.virtio_rng = virtio_rng
 
 
 def wait_serial(m, pattern, timeout):
@@ -414,7 +416,9 @@ def no_acpi(esp):
     The kernel falls back to the 8259 PIC for device IRQs (typing on serial
     needs COM1's IRQ 4), and reaches PCI configuration space through ports
     0xCF8/0xCFC: the edu driver's self-test, MSI and DMA included, still
-    passes. The ACPI server finds no DSDT, says so, and keeps answering."""
+    passes, and so does the rng driver's (its virtio capabilities read
+    through the ports). The ACPI server finds no DSDT, says so, and keeps
+    answering."""
     def check(m, t):
         m.expect(r"kiln: ACPI: no MADT; interrupts go through the 8259 PIC", t)
         m.expect(r"device IRQs through the 8259 PIC", t)
@@ -425,11 +429,56 @@ def no_acpi(esp):
         m.expect(r"\nvia-the-pic\n", 10)
         m.type("edu\r")
         m.expect(r"edu: ok: .*10! = 3628800 by MSI.*DMA 4096 bytes there and back", 15)
+        m.type("rng test\r")
+        m.expect(r"rng: ok: virtio rng 00:08\.0, .* 3 rounds of 8 reads", 15)
         # No DSDT: the ACPI server says so, and still answers.
         wait_serial(m, r"acpi: FAILED while loading the AML namespace: not found", 5)
         m.type("acpi\r")
         m.expect(r"\nacpi: FAILED while loading the AML namespace: not found\n", 10)
     return Boot(check, args=["-machine", "acpi=off"])
+
+
+def no_virtio_rng(esp):
+    """No virtio entropy device: the rng driver finds none, and answers
+    every request with E_UNSUPPORTED (and says why to a self-test)."""
+    def check(m, t):
+        expect_prompt(m, t)
+        if "claimed by 'rng'" in m.text():
+            raise TestFailure("the rng driver claimed a device\n" + m.tail())
+        m.type("rng\r")
+        m.expect(r"\nrng 32: E_UNSUPPORTED\n", 10)
+        m.type("rng test\r")
+        m.expect(r"\nrng test: E_UNSUPPORTED: no virtio entropy device \(E_UNSUPPORTED\)\n", 10)
+    return Boot(check, virtio_rng=False)
+
+
+def virtio_transitional(esp):
+    """A transitional virtio entropy device (legacy and modern, PCI device
+    ID 1af4:1005, as QEMU makes one without disable-legacy=on): the rng
+    driver takes it, through its modern capabilities."""
+    def check(m, t):
+        m.expect(r"kiln: PCI 00:08\.0 1af4:1005 Red Hat unclassified device, MSI-X\n", t)
+        expect_prompt(m, t)
+        m.type("rng test\r")
+        m.expect(r"rng: ok: virtio rng 00:08\.0, features 0x100000000/.* 3 rounds of 8 reads", 15)
+        m.type("rng 8\r")
+        m.expect(r"\nrng: 8 bytes:( [0-9a-f]{2}){8}\n", 10)
+    return Boot(check, virtio_rng=False, args=["-device", "virtio-rng-pci,disable-legacy=off,addr=08.0"])
+
+
+def virtio_rate_limited(esp):
+    """A virtio entropy device that may give 100 bytes a minute: three
+    32-byte reads get all they ask for, the fourth the 4 bytes left (the
+    device fills its buffer only part way, and the driver passes on only
+    what it wrote), and the fifth waits (glaze gives up after 10 s)."""
+    def check(m, t):
+        expect_prompt(m, t)
+        for _ in range(3):
+            m.type("rng 32\r")
+            m.expect(r"\nrng: 32 bytes:( [0-9a-f]{2}){32}\n", 10)
+        m.type("rng 32\r")
+        m.expect(r"\nrng: 4 bytes:( [0-9a-f]{2}){4}\n", 10)
+    return Boot(check, virtio_rng=False, args=["-device", "virtio-rng-pci,disable-legacy=on,addr=08.0,max-bytes=100,period=60000"])
 
 
 def pci_bridges(esp):
@@ -475,7 +524,7 @@ def loader_above_4gib(esp):
 
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_initrd,
              disk_persists, disk_without_kiln_partition, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
+             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, no_virtio_rng, virtio_transitional, virtio_rate_limited, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
 
 
 def main():
@@ -509,7 +558,7 @@ def main():
         monitor = os.path.abspath(os.path.join(d, "monitor.sock")) if boot.monitor else None
         cmd = qemu_command(args.qemu, boot.accel or args.accel, boot.cpu or args.cpu, boot.memory or args.memory, args.ovmf_code, vars_copy, esp,
                            monitor, serial=boot.serial, debug_exit=boot.debug_exit, xhci=boot.xhci,
-                           usb_keyboard=boot.usb_keyboard, nvme=boot.nvme) + boot.args
+                           usb_keyboard=boot.usb_keyboard, nvme=boot.nvme, virtio_rng=boot.virtio_rng) + boot.args
         start = time.monotonic()
         try:
             for i, check in enumerate([boot.check] + boot.again):

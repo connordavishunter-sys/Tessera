@@ -72,10 +72,11 @@ USER_DIR   := user/target/x86_64-unknown-none/release
 KX_TOOLS   := tools/kx/target/release
 # Every program is built; the ESP holds the boot programs .config keeps (the
 # kernel starts those, and doesn't look for the others).
-PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init
+PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng
 optional    = $(if $(filter y,$(KILN_$(1))),$(2))
 BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI,xhci) \
-  $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init
+  $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
+  $(call optional,PROG_RNG,rng)
 # Programs only spawned (by glaze), not started by init.
 SPAWNED    := hello
 # The initial ramdisk: a kiln volume with these programs in /bin and the
@@ -91,7 +92,8 @@ EFI        := $(ESP)/EFI/BOOT/BOOTX64.EFI
 QEMU_ARGS = -machine q35 -accel $(QEMU_ACCEL) -cpu $(QEMU_CPU) -m $(MEMORY) -net none \
   -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
-  -drive format=raw,file=fat:rw:$(ESP)
+  -drive format=raw,file=fat:rw:$(ESP) \
+  -device virtio-rng-pci,disable-legacy=on
 
 .PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test \
   config xconfig defconfig kconfig-tool config-note FORCE

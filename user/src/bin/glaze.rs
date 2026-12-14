@@ -173,6 +173,7 @@ fn run(cmdline: &str) {
         "crash" => crash(parts.next().unwrap_or("kernel")),
         "pci" => pci(parts),
         "edu" => edu(parts.next()),
+        "rng" => rng(parts.next()),
         "usb" => usb(parts.next()),
         "nvme" => nvme(parts),
         "acpi" => acpi(parts.next()),
@@ -417,6 +418,8 @@ fn help() {
     println!("  pci             list the PCI devices, their memory BARs and who claimed them");
     println!("  pci claim <n>   try to claim device n (I'm not a PCI task: refused)");
     println!("  edu [crash]     run the edu driver's self-test (QEMU -device edu), or crash it");
+    println!("  rng [n|test|crash]  n random bytes (default 32) from the virtio entropy driver,");
+    println!("                  its self-test, or crash it (QEMU -device virtio-rng-pci)");
     println!("  usb [poke]      the USB controllers and devices the xhci driver found;");
     println!("                  poke: the driver writes its MSI-X table (it should die and restart)");
     println!("  nvme            the NVMe disk: controller, namespace, partitions, free space");
@@ -848,7 +851,7 @@ fn crash(what: &str) {
 // ---------------------------------------------------------------------------
 
 /// The handles glaze traces through, and each one's read cursor.
-const NT: usize = 11;
+const NT: usize = 12;
 const TRACED: [(u64, &str); NT] = [
     (H_CONSOLE, "console"),
     (H_PING, "ping"),
@@ -861,6 +864,7 @@ const TRACED: [(u64, &str); NT] = [
     (H_BLOCK, "ramdisk"),
     (H_DISK, "nvme"),
     (H_DISKFS, "diskfs"),
+    (H_RNG, "rng"),
 ];
 static CURSORS: [core::sync::atomic::AtomicU64; NT] = [const { core::sync::atomic::AtomicU64::new(0) }; NT];
 
@@ -1194,6 +1198,37 @@ fn edu(what: Option<&str>) {
     } else {
         println!("edu: {}: {}", err_name(m.label), text);
     }
+}
+
+fn rng(what: Option<&str>) {
+    let (label, n) = match what {
+        Some("test") => (RNG_TEST, 0),
+        Some("crash") => (RNG_CRASH, 0),
+        None => (RNG_READ, 32),
+        Some(w) => match w.parse::<u64>() {
+            Ok(n) => (RNG_READ, n),
+            Err(_) => return println!("usage: rng [n|test|crash]"),
+        },
+    };
+    let mut m = Message::new(label);
+    m.args[0] = n;
+    let r = call_timeout(H_RNG, &mut m, 10_000);
+    let what = what.unwrap_or("32");
+    if is_err(r) {
+        return println!("rng {}: {}", what, err_name(r));
+    }
+    if m.label != 0 {
+        let text = core::str::from_utf8(m.bytes()).unwrap_or("?");
+        return println!("rng {}: {}{}{}", what, err_name(m.label), if text.is_empty() { "" } else { ": " }, text);
+    }
+    if label == RNG_TEST {
+        return println!("rng: ok: {}", core::str::from_utf8(m.bytes()).unwrap_or("?"));
+    }
+    print!("rng: {} bytes:", m.bytes().len());
+    for b in m.bytes() {
+        print!(" {:02x}", b);
+    }
+    println!();
 }
 
 fn task_name(tid: u8) -> [u8; 16] {

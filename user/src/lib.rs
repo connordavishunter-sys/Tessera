@@ -6,6 +6,7 @@ pub use abi::*;
 
 pub mod console;
 pub mod font;
+pub mod virtio;
 
 use core::arch::asm;
 

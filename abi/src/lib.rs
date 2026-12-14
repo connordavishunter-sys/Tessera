@@ -16,6 +16,7 @@ pub mod kx;
 pub mod fs;
 pub mod gpt;
 pub mod nvme;
+pub mod virtio;
 
 // ---------------------------------------------------------------------------
 // Loader -> kernel hand-off
@@ -319,7 +320,7 @@ pub fn err_name(v: u64) -> &'static str {
 
 /// Handles a spawner can give a new task: `SpawnArgs::handles[i]` goes to
 /// the child's slot `i + 1`.
-pub const SPAWN_HANDLES: usize = 16;
+pub const SPAWN_HANDLES: usize = 24;
 /// Longest argument string.
 pub const ARGS_MAX: usize = 128;
 /// Largest KX image `spawn` takes.
@@ -741,6 +742,8 @@ pub const H_NVME_CONSOLE: u64 = 2;
 pub const H_NAMES: u64 = 15;
 /// glaze's handle to the disk volume's root directory (`PROTO_FS`): `/disk`.
 pub const H_DISKFS: u64 = 16;
+/// glaze's handle to the virtio entropy driver (`PROTO_RNG`).
+pub const H_RNG: u64 = 17;
 /// The name server's handle to the console (WRITE).
 pub const H_NAMES_CONSOLE: u64 = 2;
 /// init's handles: the console and the name server (both to hand on to
@@ -753,7 +756,7 @@ pub const H_INIT_FS: u64 = 3;
 /// names them with an `@`, as `INIT_GRANTS` lists them.
 pub const H_INIT_SHELL: u64 = 4;
 /// The shell's handles in init's table, from `H_INIT_SHELL` on, by name.
-pub const INIT_GRANTS: [&str; 9] = ["console", "edu", "usb", "acpi", "fs", "block", "disk", "names", "diskfs"];
+pub const INIT_GRANTS: [&str; 10] = ["console", "edu", "usb", "acpi", "fs", "block", "disk", "names", "diskfs", "rng"];
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
@@ -1019,6 +1022,32 @@ pub const EDU_TEST: u64 = 1;
 /// Fault, to show that a dead driver's device is shut off and released,
 /// and claimed again by the restarted driver.
 pub const EDU_CRASH: u64 = 2;
+
+// Rng protocol, spoken by the driver for a virtio entropy device
+// (`-device virtio-rng-pci`), the first of kiln's virtio drivers.
+/// `args[0]` (1 to `MSG_DATA`) random bytes, from the device. The reply:
+/// label 0, the bytes in `data` (`len` may be less than asked: the device
+/// gives what it has); `E_INVAL` for a bad count, `E_FULL` while every
+/// queue entry is in use, `E_UNSUPPORTED` without the device.
+pub const RNG_READ: u64 = 1;
+/// Run the self-test: fill the whole queue at once, several times over,
+/// and check what comes back. The reply: label 0, or the error, with a
+/// report in `data`.
+pub const RNG_TEST: u64 = 2;
+/// Fault, to show the device reset and set up again by the restarted
+/// driver.
+pub const RNG_CRASH: u64 = 3;
+
+pub const PROTO_RNG: Protocol = Protocol {
+    name: "rng",
+    states: &["ready"],
+    labels: &[("READ", RNG_READ), ("TEST", RNG_TEST), ("CRASH", RNG_CRASH)],
+    rules: &[
+        rule(0, RNG_READ, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, RNG_TEST, OP_CALL, 0, 0),
+        rule(0, RNG_CRASH, OP_CALL, 0, 0),
+    ],
+};
 
 pub const PROTO_EDU: Protocol = Protocol {
     name: "edu",
@@ -1369,7 +1398,7 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 12] = [
+pub const PROTOCOLS: [&Protocol; 13] = [
     &PROTO_CONSOLE,
     &PROTO_PING,
     &PROTO_GLAZE,
@@ -1382,6 +1411,7 @@ pub const PROTOCOLS: [&Protocol; 12] = [
     &PROTO_FS,
     &PROTO_DISK,
     &PROTO_NAMES,
+    &PROTO_RNG,
 ];
 
 /// A protocol's index in `PROTOCOLS` (what `ep_create` takes).

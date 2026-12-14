@@ -9,7 +9,7 @@ use crate::trace;
 use abi::kx;
 use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
-pub const MAX_TASKS: usize = 33;
+pub const MAX_TASKS: usize = 34;
 
 // Where the boot tasks go in the task table. Only the kernel knows these:
 // tasks reach each other through handles, never by task id.
@@ -27,9 +27,11 @@ pub const TID_INIT: usize = 9;
 /// The disk fs: the fs program again, with its volume on the disk's kiln
 /// partition.
 pub const TID_DISKFS: usize = 10;
+/// The virtio entropy driver.
+pub const TID_RNG: usize = 11;
 /// Slots from here on are for spawned tasks. (A boot task's slot is never
 /// given to one, even if it couldn't be restarted: its endpoints name it.)
-pub const FIRST_SPAWNED: usize = 11;
+pub const FIRST_SPAWNED: usize = 12;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = 16 * 1024;
@@ -621,7 +623,7 @@ pub fn init(bi: &BootInfo) {
     // The rest start a few lines' worth at a time (`ps` has the details).
     // Those kiln.kconfig turns off aren't loaded (or looked for): calls to
     // their endpoints get E_DEAD.
-    use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_XHCI};
+    use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_RNG, PROG_XHCI};
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
     if PROG_EDU {
         load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
@@ -634,7 +636,11 @@ pub fn init(bi: &BootInfo) {
         k().tasks[TID_ACPI].acpi = true;
         load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
     }
-    announce(TID_EDU, TID_ACPI);
+    // The virtio entropy driver: PCI only.
+    if PROG_RNG {
+        load_task(TID_RNG, "rng", module(bi, "rng"), false, true, true);
+    }
+    announce("2-4, 11", &[TID_EDU, TID_XHCI, TID_ACPI, TID_RNG]);
     // The file system: a ramdisk holding the bytes, and the fs server,
     // which keeps its log there. Neither is a driver.
     load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
@@ -654,14 +660,14 @@ pub fn init(bi: &BootInfo) {
     if PROG_NVME {
         load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
     }
-    announce(TID_RAMDISK, TID_DISKFS);
+    announce("5-10", &[TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS]);
 }
 
-/// One line for boot tasks `first` to `last` (those loaded): the boot log
-/// must fit a small screen.
-fn announce(first: usize, last: usize) {
-    kinfo_print!("kiln: started tasks {}-{}", first, last);
-    for tid in (first..=last).filter(|&t| k().tasks[t].state != State::Free) {
+/// One line for boot tasks `tids` (those loaded), called `which`: the boot
+/// log must fit a small screen.
+fn announce(which: &str, tids: &[usize]) {
+    kinfo_print!("kiln: started tasks {}", which);
+    for &tid in tids.iter().filter(|&&t| k().tasks[t].state != State::Free) {
         kinfo_print!(" '{}' at {:#x}", name(tid), k().tasks[tid].base);
     }
     kinfo!();

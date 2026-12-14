@@ -4,7 +4,8 @@ kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
 glaze shell, the filter servers that glaze chains into pipelines, a
 WebAssembly runtime, a log-structured file system, a name server, init and
-the drivers (USB keyboards, ACPI, an NVMe driver) are ordinary user-mode
+the drivers (USB keyboards, ACPI, an NVMe driver, a virtio entropy driver
+on a shared virtio library) are ordinary user-mode
 tasks that talk over message passing. The kernel starts only the drivers,
 the servers and init. init starts the rest from the file system: glaze,
 ping, the filters and the wasm runtime come from the initial ramdisk the
@@ -23,14 +24,17 @@ kiln> ps
    ...
    9  init        sleeping         0.0    285         0  0x2d54f000
   10  diskfs      recv-blocked     0.0    272         0  0x1933f000
-  11  ping        recv-blocked     0.0     20         0  0x4f6cc000
-  12  upper       recv-blocked     0.0     21         0  0x2bda7000
+  11  rng         recv-blocked     0.0      8         0  0x604b000
+  12  ping        recv-blocked     0.0     20         0  0x4f6cc000
+  13  upper       recv-blocked     0.0     21         0  0x2bda7000
   ...
-  16  wasm        recv-blocked     0.0    179         0  0x1d2cf000
-  17  shout       recv-blocked     0.0     21         0  0x5fca4000
-  18  glaze       running          0.0     54         0  0x43e46000
+  17  wasm        recv-blocked     0.0    179         0  0x1d2cf000
+  18  shout       recv-blocked     0.0     21         0  0x5fca4000
+  19  glaze       running          0.0     55         0  0x43e46000
 kiln> ps | grep ping | upper
-  11  PING        RECV-BLOCKED     0.0     20         0  0X4F6CC000
+  12  PING        RECV-BLOCKED     0.0     20         0  0X4F6CC000
+kiln> rng 8
+rng: 8 bytes: 3f 9a 07 c2 51 e8 6d 14
 kiln> wasm run fib 25
 wasm: main returned 75025 (2792027 instructions)
 kiln> wasm run traps.oob
@@ -102,7 +106,7 @@ and the programs use:
 | Menu | Options |
 | --- | --- |
 | Running in QEMU | guest memory, KVM, the CPU model (the accelerator's default, `max`, or one you name), `make run` without a window |
-| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme with the disk fs); wasm and hello in the initial ramdisk (glaze, ping and filter always are) |
+| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme with the disk fs, rng); wasm and hello in the initial ramdisk (glaze, ping and filter always are) |
 | File system | the ramdisk's size (2 to 6 MiB, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
 | Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
 
@@ -196,8 +200,17 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - `acpi=off`, where OVMF's own minimal tables have no MADT, FADT or MCFG:
   device IRQs fall back to the 8259 PIC, and typing on serial still works;
   PCI configuration space is read through ports 0xCF8/0xCFC, and the edu
-  driver's self-test, MSI and DMA included, still passes; the ACPI server
-  finds no DSDT, says so, and `acpi` reports it;
+  driver's self-test, MSI and DMA included, still passes, as does the rng
+  driver's (its virtio capabilities read through the ports); the ACPI
+  server finds no DSDT, says so, and `acpi` reports it;
+- no virtio entropy device: the rng driver claims nothing and answers
+  `rng` and `rng test` with `E_UNSUPPORTED`;
+- a transitional virtio entropy device (1af4:1005, legacy and modern, as
+  QEMU makes one without `disable-legacy=on`): the rng driver drives it
+  through its modern capabilities;
+- a virtio entropy device limited to 100 bytes a minute: three 32-byte
+  reads get all they ask for and the fourth the 4 bytes left, so the device
+  fills a buffer part way and the driver passes on only what it wrote;
 - two PCIe root ports, one empty and one with an xHCI controller behind it:
   the kernel finds the device behind the bridge and reports the empty one;
 - no serial port and a full-speed (USB 1.1) keyboard on the xHCI controller,
@@ -229,6 +242,30 @@ MSI-X table and pending bits are on two pages of their own, which the test
 checks are the ones a driver would get read-only. In QEMU, `pci`, `edu` and `edu_restart` check the device
 list, the edu driver's self-test, and that a driver's death turns its
 device's bus mastering and MSI off and returns its MSI slot and DMA pages.
+
+The virtio layouts (`abi::virtio`) have host tests (`tools/kx/tests/virtio.rs`):
+device types from modern and transitional PCI IDs, the capability walk on a
+configuration space laid out like QEMU's (the first capability of a type
+wins, one naming BAR 6 or too short is skipped, a looping list ends), each
+queue's notify address and the window's end, feature negotiation (only
+VERSION_1 and what the driver asks for, never the ring features the library
+doesn't do; a legacy-only device or one that needs an IOMMU refused), ring
+layouts and their alignment for every size, and index wrap-around. The ring
+bookkeeping (`abi::virtio::Ring`) runs against a pretend device in host
+memory: 9000 rounds of batches completed in reverse (past 2^16, so the
+indexes wrap), chains of several descriptors with the right flags, every
+descriptor coming back to the free list, and a device that misbehaves (an
+id past the ring, one never submitted, a chain given back twice: skipped,
+counted, the free list intact). In QEMU,
+`rng` runs the rng driver's self-test (the whole queue filled with one
+notify, three rounds, so the ring's indexes wrap; every entry back exactly
+once, each buffer filled exactly, no two alike), reads 1, 32 and 192 bytes,
+different each time and never all zero, and checks a bad count is refused;
+`rng_clients` has four tasks (each given a copy of glaze's rng handle) read
+200 times each at the same moment: the driver reports four reads in flight
+at once, and the 800 replies are all different and none zero (each came
+from its own buffer); `rng_restart` crashes the driver, and the restarted one resets the device,
+sets its queue up again and passes all of that again.
 The main suite runs with a USB keyboard on QEMU's xHCI controller, which
 offers only MSI-X (QEMU's default). `usb_poke` has the driver write to its
 MSI-X table: the kernel maps it read-only, so the driver dies of a page
@@ -441,13 +478,14 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards, and the slots of any handles the reply carried (`call 12 OPEN =0 notes` opens a file). `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme and diskfs endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs and rng endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
 | `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
+| `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits (with status 1), and the kernel respawns it |
@@ -458,6 +496,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 ```
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
+  src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
   src/pci.rs      BAR decoding, the capability walk, class names (tested on the host)
@@ -482,7 +521,8 @@ kernel/  the microkernel
   src/trace.rs    the IPC trace ring
   src/serial.rs   kernel log output: COM1 (if there is one) and the screen
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
-user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
+user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and their
+         split virtqueues) and the programs in src/bin/
   The boot programs:
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 2)
@@ -495,11 +535,12 @@ user/    user space: ulib (lib.rs, console.rs) and the programs in src/bin/
               in pieces or whole blocks through buffers its clients lend it
   names.rs    the name server (task 8)
   init.rs     init (task 9): starts the services /etc/init lists, with the handles it gives each
-  In the initial ramdisk, started by init (tasks 11-18, in /etc/init's order):
-  ping.rs     IPC echo server (task 11)
-  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 12-15, and shout)
-  wasm.rs     the WebAssembly runtime server (task 16)
-  glaze.rs    the glaze shell (task 18)
+  rng.rs      the virtio entropy driver (task 11), on ulib::virtio
+  In the initial ramdisk, started by init (tasks 12-19, in /etc/init's order):
+  ping.rs     IPC echo server (task 12)
+  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 13-16, and shout)
+  wasm.rs     the WebAssembly runtime server (task 17)
+  glaze.rs    the glaze shell (task 19)
   hello.rs    the test program, for run and start
 initrd/      files for the initial ramdisk besides the programs: etc/init
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
@@ -528,8 +569,8 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init
-                                 (edu, xhci, acpi and nvme unless the configuration leaves them out)
+build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng
+                                 (edu, xhci, acpi, nvme and rng unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init and, in /bin,
                                  glaze, ping, filter, wasm and hello (wasm and hello unless left out)
 ```
@@ -665,7 +706,7 @@ struct definitions. It does the following:
 | 25 | `pci_msi(index, h)` | delivers the claimed device's MSI (without MSI, MSI-X entry 0) to the endpoint owned through `h`; returns the IRQ number in its messages |
 | 26 | `dma_alloc(pages, out)` | contiguous, zeroed DMA memory from the pool: its address and physical address; freed when the task dies |
 | 27–31 | `mem_alloc`, `phys_map`, `port_io`, `pci_addr_config`, `irq_done` | a heap that only grows (anyone); the rest for the ACPI server |
-| 32 | `spawn(args)` | starts a task from a KX image in the caller's memory, with a name, an argument string and up to 16 handles (each with rights it may go without); returns a task handle. With `SPAWN_RESTART` the kernel keeps a copy of the image and the handles, and restarts the task when it crashes. Tasks given the right only (init, and glaze, which init lets spawn) |
+| 32 | `spawn(args)` | starts a task from a KX image in the caller's memory, with a name, an argument string and up to 24 handles (each with rights it may go without); returns a task handle. With `SPAWN_RESTART` the kernel keeps a copy of the image and the handles, and restarts the task when it crashes. Tasks given the right only (init, and glaze, which init lets spawn) |
 | 33 | `task_wait(h, ms)` | waits for the task behind task handle `h` to end; its exit status: the code, `EXIT_FAULT` or `EXIT_KILLED` |
 | 34 | `task_kill(h)` | ends the task behind `h`, for good: a restartable task isn't restarted |
 | 35 | `task_args(buf, len)` | the argument string the caller was spawned with |
@@ -835,7 +876,7 @@ too), and a kept endpoint's owner handle can't be moved on.
 `ep_create` makes an endpoint for any protocol. It belongs to its creator,
 or to the task its owner handle is moved to, and dies with it: whoever is
 blocked on it gets `E_DEAD`, as does anyone who sends to it later, and
-`handle_info` reports it dead. Its slot (9 to 63) is reused only once no
+`handle_info` reports it dead. Its slot (10 to 63) is reused only once no
 handle names it (nor one the kernel keeps for a restart), so a handle to a
 dead endpoint can't come to reach a new one; slots are handed out round
 robin, so reuse comes late anyway.
@@ -866,7 +907,7 @@ For each it makes an endpoint, and spawns the program with the handles the
 entry gives it. `N=self` is the owner handle of its own endpoint. `N=@name`
 is one of the handles init holds only to pass on: the shell's (its console
 with `POWER`, edu, usb, acpi, the root directory with `WRITE`, the ramdisk,
-the disk, the name server with `REGISTER`, `/disk`), each given to init with
+the disk, the name server with `REGISTER`, `/disk`, rng), each given to init with
 `GRANT` added. `N=service` is a new client handle to the endpoint of a
 service listed above, badged with this service's name. Each can be narrowed
 (`/call,trace`). `restart` makes the task restartable, and `spawn` lets it
@@ -880,6 +921,7 @@ shout    pipe      filter   upper
 glaze    glaze     glaze    restart private spawn
          1=@console/call,grant,trace,POWER  2=ping/send,call,grant,trace  3=self
          4=upper/call,grant,trace,WIRE  ...  16=@diskfs/call,grant,trace,WRITE
+         17=@rng/call,grant,trace
 ```
 
 An entry with no `N=` gets its endpoint, init's console and the name server
@@ -990,8 +1032,8 @@ names each function by vendor and class (`01:00.0 10de:2860 NVIDIA VGA
 display controller`), gives each bridge's bus range, and says when nothing
 answers behind a bridge (an empty slot, or a device that is powered off).
 Anyone may list the devices (`pci_info`); a task with the PCI privilege
-(only `edu`, task 9, and `xhci`, task 10, which have no I/O ports or ISA
-IRQs) may also:
+(only the drivers `edu`, `xhci`, `nvme` and `rng`, tasks 2, 3, 7 and 11,
+which have no I/O ports or ISA IRQs) may also:
 
 - claim a device, which no other task can then claim;
 - read its configuration space and write it, except for the BARs, the
@@ -1019,7 +1061,32 @@ checks its registers through the mapped BAR, has it compute 10! and waits
 for the MSI, and has it copy a page from memory into the device and back out
 by DMA.
 
-**USB keyboards.** The `xhci` driver (task 10) takes each xHCI controller
+**virtio.** `ulib::virtio` is the part every virtio driver shares, on
+`abi::virtio`'s layouts. It drives modern virtio 1.x PCI devices (and
+transitional ones, through their modern side): it finds the device's
+vendor-specific capabilities (the common configuration, where to notify,
+the device's own configuration), maps the BARs they point into, resets the
+device, negotiates features (VERSION_1, and what the driver asks for of
+what is offered), and has its interrupt delivered: MSI-X entry 0, which
+the device's configuration changes and every queue share. Its queues are
+split virtqueues of up to 256 entries in DMA memory: a driver submits a
+chain of buffers, notifies, and on the interrupt takes back the chains the
+device has used, with how many bytes it wrote. The bookkeeping is
+`abi::virtio::Ring`, so the host tests run it too. It keeps the free
+descriptors as a list, knows which chains the device holds (a used entry
+naming any other is skipped and counted), and keeps the order the spec asks
+for with compiler fences (x86 doesn't reorder stores with stores) and a
+full fence before each notify. Packed rings, event indexes and indirect
+descriptors aren't done yet, so they are never negotiated.
+
+The first driver on it is `rng`, for a virtio entropy device (`make test`
+and `make run` add `-device virtio-rng-pci,disable-legacy=on`). Each READ
+gets a queue entry of its own and is answered when the device has filled
+it, so several clients' reads can be in flight at once; one more than the
+queue holds gets `E_FULL`. Its self-test fills the whole queue with one
+notify, three rounds over.
+
+**USB keyboards.** The `xhci` driver (task 3) takes each xHCI controller
 from the firmware (the legacy-support handoff, which also stops the
 firmware's SMIs), resets it, and gives it a command ring, one event ring
 and the device context array in DMA memory. It reads the supported-protocol
@@ -1042,7 +1109,7 @@ dropped. Hubs, mice and storage are only listed.
 
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all
 described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of
-it on the development laptop). The `acpi` server (task 11) runs it with
+it on the development laptop). The `acpi` server (task 4) runs it with
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0, a C library kept unchanged in
 `third_party/uacpi` and built with clang into that one program
 (freestanding, position independent, no SSE). The server provides uACPI's
@@ -1088,14 +1155,14 @@ At start the server prints one line: how long the namespace took to load,
 how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
-**Files.** The file system is two servers. The `ramdisk` (task 12) holds
+**Files.** The file system is two servers. The `ramdisk` (task 5) holds
 4 MiB of memory, four memory objects of 1 MiB, starting out with the
 initial ramdisk's volume (see Spawning tasks), and serves it over the
 block protocol: glaze may read it a 128-byte piece at a time. The `fs`
-server (task 13) serves the fs protocol. It asks the ramdisk for handles
+server (task 6) serves the fs protocol. It asks the ramdisk for handles
 to its storage (`BLK_STORAGE`, which only it may, `R_BLK_WRITE`) and maps
 them, so it reads and writes the device as memory, with no message per
-block. The same program runs again as the disk fs (task 17, below), with a
+block. The same program runs again as the disk fs (task 10, below), with a
 second volume on the disk.
 
 Every handle to the fs server names one file or directory: its badge is
@@ -1160,7 +1227,7 @@ ramdisk restarts, the fs server still holds its storage: it notices the
 ramdisk's endpoint epoch change and hands the objects to the new ramdisk
 (`BLK_ADOPT`), which serves the same bytes again, so nothing is lost.
 
-**Disks.** The `nvme` driver (task 14) reads the whole disk and writes
+**Disks.** The `nvme` driver (task 7) reads the whole disk and writes
 one partition, the first of kiln's own type (`gpt::KILN_DATA`, a GUID made
 for kiln), and nothing else, three times over: the only labels that write
 (`DISK_PART_WRITE`) address that partition in 128-byte pieces and refuse
@@ -1185,7 +1252,7 @@ releases it, and the new driver resets it and starts again.
 
 The kiln partition is the disk fs's device. `DISK_PART_INFO`, `READ` and
 `WRITE` take the block protocol's messages, a piece at a time (glaze reads
-the partition with them); the fs program, as the disk fs (task 17), which
+the partition with them); the fs program, as the disk fs (task 10), which
 alone has the write right (`R_DISK_WRITE`), moves whole blocks (below).
 Every block is written with Force Unit Access: the reply comes when the
 data is on the medium, which is the promise the volume's log needs, and a
@@ -1258,6 +1325,10 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   page is mapped with the rest of its page, which may hold another
   device's registers. The clock assumes a constant-rate TSC, as on any recent
   x86 CPU.
+- virtio: one driver so far (entropy); split virtqueues only (no packed
+  rings, event indexes or indirect descriptors), and one MSI-X vector for
+  a whole device, as the kernel binds entry 0 only. A device that needs
+  `ACCESS_PLATFORM` (an IOMMU) is refused, and so are legacy-only devices.
 - USB: only devices on the root ports (no hubs), and only boot-protocol
   keyboards are driven; no LEDs (caps lock's light stays off), no arrow
   or function keys, and US layout only.
@@ -1288,7 +1359,7 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 - The boot tasks (the drivers, the servers and init), their endpoints and
   their handles are fixed in the boot manifest. 22 tasks can be spawned,
   init's eight among them, from programs of at most 1 MiB (the kernel's
-  limit), with at most 55 run-time endpoints. Spawned tasks are not
+  limit), with at most 54 run-time endpoints. Spawned tasks are not
   counted against any memory limit (each may take up to `HEAP_MAX` with
   `mem_alloc`, and a restartable one's image copy is kernel memory), and
   outlive their spawner: task handles can't be passed, so once the spawner

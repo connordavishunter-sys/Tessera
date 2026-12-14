@@ -20,7 +20,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_RNG};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,8 +98,9 @@ pub const EP_FS: usize = 5;
 pub const EP_DISK: usize = 6;
 pub const EP_NAMES: usize = 7;
 pub const EP_DISKFS: usize = 8;
+pub const EP_RNG: usize = 9;
 /// Endpoints from here on are made at run time (`ep_create`).
-pub const BOOT_EPS: usize = 9;
+pub const BOOT_EPS: usize = 10;
 pub const MAX_ENDPOINTS: usize = 64;
 
 const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
@@ -112,6 +113,7 @@ const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_NVME, &PROTO_DISK),
     ep(TID_NAMES, &PROTO_NAMES),
     ep(TID_DISKFS, &PROTO_FS),
+    ep(TID_RNG, &PROTO_RNG),
 ];
 
 static ENDPOINTS: KCell<[Endpoint; MAX_ENDPOINTS]> = KCell::new({
@@ -294,6 +296,10 @@ const MANIFEST: &[Grant] = &[
     },
     Grant { tid: TID_DISKFS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_DISKFS },
     shell(8, EP_DISKFS, R_CALL | R_GRANT | R_TRACE | R_FS_WRITE, fs::ROOT as u64),
+    // The virtio entropy driver owns its endpoint (its interrupt arrives
+    // there); glaze may read from it and run its self-test.
+    Grant { tid: TID_RNG, slot: H_SERVICE, kind: Kind::Owner, ep: EP_RNG, rights: R_RECV | R_MINT, badge: 0 },
+    shell(9, EP_RNG, R_CALL | R_TRACE, BADGE_GLAZE),
 ];
 
 /// Shell handle `i` (`INIT_GRANTS[i]`): what glaze gets, held by init with

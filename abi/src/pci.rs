@@ -250,6 +250,15 @@ pub const fn bdf(bus: u8, dev: u8, func: u8) -> u16 {
     (bus as u16) << 8 | (dev as u16) << 3 | func as u16
 }
 
+/// A packed `bdf` shown as `bus:device.function` (`00:04.0`).
+pub struct ShowBdf(pub u16);
+
+impl core::fmt::Display for ShowBdf {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{:02x}:{:02x}.{}", self.0 >> 8, (self.0 >> 3) & 31, self.0 & 7)
+    }
+}
+
 /// What `pci_info` tells anyone about a device.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

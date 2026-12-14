@@ -17,6 +17,11 @@
 //!   faults);
 //! - `probe <a> <ms>`: say what handle a reaches, close it, and crash
 //!   after ms (started with -r, each restart probes it again);
+//! - `rng <slot> <n> <at> <ms>`: when the uptime reaches `at` ms (so
+//!   several started one after another read at the same time), n reads of
+//!   16 bytes from the rng driver through handle `slot`; then, after ms
+//!   more (so several don't print over each other), each read's first 4
+//!   bytes;
 //! - `lookup <name> <text>`: look a service up in the name server and send
 //!   it the text (a pipe is connected to this task's console and gets
 //!   OPEN, DATA, END; a console gets WRITE);
@@ -80,6 +85,11 @@ fn main() {
             sleep(ms);
             unsafe { core::ptr::read_volatile(0x10 as *const u8) };
         }
+        Some("rng") => {
+            let (h, n) = (num(words.next()), num(words.next()).min(RNG_MAX_READS as u64) as usize);
+            let at = num(words.next());
+            rng(h, n, at, num(words.next()));
+        }
         Some("handles") => handles(),
         Some("shm") => shm(words.next()),
         Some("power") => {
@@ -100,6 +110,29 @@ fn main() {
         },
         Some(_) => println!("hello: {}", args),
     }
+}
+
+const RNG_MAX_READS: usize = 256;
+
+fn rng(h: u64, n: usize, at: u64, ms: u64) {
+    sleep((at * 1_000_000).saturating_sub(now_ns()) / 1_000_000);
+    let mut got = [0u32; RNG_MAX_READS];
+    for g in got[..n].iter_mut() {
+        let mut m = Message::new(RNG_READ);
+        m.args[0] = 16;
+        let r = call(h, &mut m);
+        if is_err(r) || m.label != 0 || m.len != 16 {
+            println!("hello: rng: {} (label {}, {} bytes)", err_name(r), err_name(m.label), m.len);
+            exit_with(1);
+        }
+        *g = u32::from_le_bytes([m.data[0], m.data[1], m.data[2], m.data[3]]);
+    }
+    sleep(ms);
+    print!("hello: rng:");
+    for g in &got[..n] {
+        print!(" {:08x}", g);
+    }
+    println!();
 }
 
 fn handles() {
