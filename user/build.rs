@@ -16,8 +16,8 @@ fn main() {
 
 /// The ACPI server links uACPI (third_party/uacpi, C) and its glue
 /// (acpi/glue.c), built here with clang for kiln's user space: freestanding,
-/// position independent, no SSE (the kernel doesn't save those registers),
-/// no red zone.
+/// position independent, with SSE like the Rust code (the kernel saves each
+/// task's FPU and SSE registers).
 fn uacpi(dir: &str) {
     let out = std::env::var("OUT_DIR").unwrap();
     let uacpi = Path::new(dir).join("../third_party/uacpi");
@@ -33,7 +33,7 @@ fn uacpi(dir: &str) {
         let obj = Path::new(&out).join(src.file_stem().unwrap()).with_extension("o");
         let ok = Command::new("clang")
             .args(["--target=x86_64-unknown-none-elf", "-ffreestanding", "-fno-builtin", "-nostdlib", "-fPIE"])
-            .args(["-mno-red-zone", "-mgeneral-regs-only", "-fno-stack-protector", "-O2", "-std=c11"])
+            .args(["-fno-stack-protector", "-O2", "-std=c11"])
             .args(["-Wall", "-Wextra", "-Wno-unused-parameter", "-DUACPI_USE_BUILTIN_STRING", "-DUACPI_SIZED_FREES"])
             .arg("-I")
             .arg(uacpi.join("include"))

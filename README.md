@@ -4,15 +4,17 @@ kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
 glaze shell, the filter servers that glaze chains into pipelines, a
 WebAssembly runtime, a log-structured file system, a name server, init and
-the drivers (USB keyboards, ACPI, an NVMe driver, a virtio entropy driver
-on a shared virtio library) and a time service are ordinary user-mode
+the drivers (USB keyboards, ACPI, NVMe and virtio disks on a shared
+disk-driver library, a virtio entropy driver, the virtio ones on a shared
+virtio library) and a time service are ordinary user-mode
 tasks that talk over message passing. The kernel starts only the drivers,
 the servers and init. init starts the rest from the file system: glaze,
 ping, the filters, the wasm runtime and the time service come from the initial ramdisk the
 loader reads, each with the handles `/etc/init` gives it, and the kernel
-restarts them if they crash. glaze spawns more programs at run time, from the
-ramdisk or from `/disk`, a volume on the disk's kiln partition that survives
-a reboot. The NVMe driver writes that partition and nothing else.
+restarts them if they crash; a program in `/disk/bin` takes the place of the
+ramdisk's. glaze spawns more programs at run time, from the
+ramdisk or from `/disk`, a volume on a disk's kiln partition that survives
+a reboot. The disk drivers write that partition and nothing else.
 
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
@@ -57,8 +59,9 @@ kiln>
 You need:
 
 - [rustup](https://rustup.rs). Stable Rust is enough. `rust-toolchain.toml`
-  installs the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets on
-  first build.
+  installs the `x86_64-unknown-none` (the kernel) and `x86_64-unknown-uefi`
+  (the loader) targets on first build. The user programs are built for
+  `x86_64-unknown-linux-gnu` without `std`, so the host must be x86_64 Linux.
 - clang and llvm-ar, which build uACPI (C) into the ACPI server, and
   iasl (ACPICA), which `make test` uses to compile its test SSDT.
 - QEMU and OVMF (UEFI firmware for QEMU):
@@ -70,9 +73,42 @@ You need:
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer + PS/2 keyboard), serial log in this terminal
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
+                # both give QEMU a virtio disk, build/disk.img, made once and kept:
+                # /disk lives there (rm it for a fresh one; DISK=... for another)
 make config     # the build options, in a menu in the terminal
 make xconfig    # the same in a window, with buttons that build, run and test
 ```
+
+### Run as a Linux process (user mode)
+
+kiln also builds as an ordinary Linux program, like Linux's own
+`arch/um`: no QEMU, no firmware, and no root. It needs an x86_64 Linux
+host with kernel 5.11 or later (for syscall user dispatch).
+
+```bash
+make um         # builds build/um/kiln, with the programs and the initial ramdisk beside it
+make run-um     # glaze runs in your terminal (quit: Ctrl-A then X, or poweroff)
+make um-test    # the user-mode tests, and the tests it shares with make test
+```
+
+`build/um/kiln` takes `--boot DIR` (the programs, by default `build/um`),
+`-m SIZE` (memory, e.g. `-m 256M`) and `--any-cpu` (by default it keeps
+itself and its tasks on one CPU, which makes IPC about seven times
+faster).
+
+How it works: physical memory is a memfd. Each address space is a Linux
+process (the same binary, run as `kiln --um-task`) that maps its pages
+from the memfd, and runs the unchanged x86_64 user programs. Their
+`syscall` instructions reach the kernel through syscall user dispatch
+(as SIGSYS); faults arrive as signals with the x86 vector and error code;
+`in` and `out` fault and are emulated, with the same port permissions as
+the TSS bitmap. The kernel is the parent process: the same scheduler,
+IPC, memory objects and restarts, on its own kernel stacks. The timer is
+the timeout of its wait for the next event.
+
+What user mode leaves out: PCI, USB, NVMe, ACPI and the framebuffer, so
+the drivers for them are not started and there is no `/disk`. The console
+is the 16550 on the terminal, and the time service reads the host's clock.
 
 ### Configuration
 
@@ -113,7 +149,7 @@ and the programs use:
 | Menu | Options |
 | --- | --- |
 | Running in QEMU | guest memory, KVM, the CPU model (the accelerator's default, `max`, or one you name), `make run` without a window |
-| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme with the disk fs, rng); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
+| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme, rng, vblk; the disk fs comes with either disk driver); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
 | File system | the ramdisk's size (2 to 6 MiB, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
 | Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
 
@@ -180,8 +216,10 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
   up and the fs server makes a new, empty volume, but init says it has no
   `/etc/init` and starts nothing: there is no shell;
 - files on the disk across three boots of one disk image: the first makes
-  the volume on the kiln partition, writes a file, copies a program there
-  and powers off; the second finds both and runs the program, then QEMU
+  the volume on the NVMe disk's kiln partition (there is no virtio disk), writes a
+  file, copies a program and ping there and powers off; the second finds them,
+  init starts ping from `/disk/bin` (and the rest from the ramdisk), it
+  runs the program, then QEMU
   is killed while a file is being overwritten 20000 times; the third
   mounts what the log holds (leaving behind the chunk the kill cut short) with
   the file holding one whole write. Nothing outside the partition changes;
@@ -253,6 +291,19 @@ MSI-X table and pending bits are on two pages of their own, which the test
 checks are the ones a driver would get read-only. In QEMU, `pci`, `edu` and `edu_restart` check the device
 list, the edu driver's self-test, and that a driver's death turns its
 device's bus mastering and MSI off and returns its MSI slot and DMA pages.
+
+The heap (`abi::heap`) has host tests (`tools/kx/tests/heap.rs`) on memory
+from a pretend system: size classes and alignment, small blocks carved in
+order and reused, page runs split from the end and joined again from
+either side, chunks that touch joining and chunks with something else's
+pages between them staying apart, refusals (alignment above a page, a
+system with no more memory) that leave the heap working, and 20000 random
+allocations and frees, each block filled with its own byte and checked
+before it goes, after which no two free runs touch and a second round
+reuses the memory. In QEMU, `heap` runs `hello heap` twice in one task
+(the second pass takes nothing more from the kernel, and every byte comes
+back) and checks that the kernel gets it all back when the task ends,
+and that running out panics and ends the task with status 101.
 
 The virtio layouts (`abi::virtio`) have host tests (`tools/kx/tests/virtio.rs`):
 device types from modern and transitional PCI IDs, the capability walk on a
@@ -368,16 +419,25 @@ on its namespace, and never at all without a range. A test also checks
 that the kiln data type's GUID reads as sfdisk writes it. The GPT tests use a table made by sfdisk
 (`tools/kx/tests/gpt/`): partitions, names, GUIDs, and the free space
 between and after them as `sfdisk -F` gives it, and both checksums
-refusing damage. The main suite gives QEMU an NVMe disk: an image laid out
-like the laptop's (two EFI system partitions, one named TESSERA, a Linux
-one, free space after) plus an 8 MiB kiln data partition in that free
-space, made fresh by sfdisk for each run. `nvme` checks
-the report (MSI-X, with interrupts arriving), `nvme_read` the protective
-MBR, marked blocks and a read past the end, `nvme_sum` that hundreds of
-blocks read in a row (so the 64-entry queues wrap around several times)
-checksum to what the image holds, `nvme_restart` that the
-driver's death releases the controller and the restarted driver resets it
-and reads the table again, `disk_fs` the volume on the kiln partition
+refusing damage. The virtio block device's whitelist (`abi::virtio::blk_allowed`,
+`tools/kx/tests/virtio.rs`) is tried the same way: reads of whole sectors,
+the serial number and a flush get through, every other request type
+(discard, write zeroes, secure erase...) doesn't, and a write only of whole
+sectors wholly inside the range, never past either edge or wrapping.
+
+The main suite gives QEMU two disks, an NVMe one and a virtio one, each an
+image laid out like the laptop's (two EFI system partitions, one named
+TESSERA, a Linux one, free space after) plus an 8 MiB kiln data partition in
+that free space, made fresh by sfdisk for each run. Both drivers go through
+the same checks: `nvme` and `vblk` check
+the report (MSI-X, with interrupts arriving), `nvme_read` and `vblk_read` the
+protective MBR, marked blocks and a read past the end, `nvme_sum` and
+`vblk_sum` that hundreds of
+blocks read in a row (so the queues wrap around several times)
+checksum to what the image holds, `nvme_restart` and `vblk_restart` that the
+driver's death releases the device and the restarted driver resets it
+and reads the table again. The disk fs takes the virtio disk (both have a
+kiln partition; virtio comes first): `disk_fs` checks the volume there
 (files, a program copied there and run from it, `/diskette` staying on the
 ramdisk, the driver counting its writes, glaze's own handle to the driver
 refused `PART_WRITE`, a piece past the partition's end refused, and whole
@@ -388,9 +448,11 @@ that the driver's restart cost it nothing but lending its buffer again,
 that 17000 overwrites, many times the volume's size, checkpoint and reuse
 its segments and survive another restart, and that a 2.5 MB file goes to
 the disk and back in 256 KiB calls, survives a restart and copies, and
-`nvme_unchanged` that
-the image, which QEMU would let the driver write anywhere, is byte for byte
-what the harness made outside the kiln partition.
+`disks_unchanged` that
+the virtio image, which QEMU would let the driver write anywhere, is byte for byte
+what the harness made outside the kiln partition, and the NVMe image is
+byte for byte what it was (nothing wrote to it). The disk fs on NVMe is
+checked by the boot tests (three boots of one NVMe disk, below).
 
 The main suite's `shm` test shares a memory object between glaze and
 spawned tasks: a child given a read-only copy of the handle sees glaze's
@@ -398,8 +460,22 @@ pattern and faults when it writes, one given the writable handle leaves
 marks glaze sees, one that unmaps it faults when it reads it, and a handle
 without `GRANT` can't be passed. When the last handle and mapping are
 gone the object is too, and 600 objects made, mapped and dropped leave
-free memory where it was; sizes of 0 and 257 pages and a ninth object
+free memory where it was; sizes of 0 and 16385 pages and a 33rd object
 from one task are refused.
+
+The `shm_surfaces` test checks what a display server will need. A 64 MiB
+object, the largest, is checked word for word by a child. Glaze maps one
+object 31 more times, until the kernel refuses the 33rd mapping; each sees
+the same pages, and none comes within 2 MiB of another. A child maps
+part of an object and finds the pattern at the right offset, and faults on
+the page after it; ranges past the end are refused. Then glaze revokes the
+object while a job has it mapped: the job's handle and glaze's other copy
+are revoked, mapping or copying them fails with `E_DEAD`, the job faults
+when it next reads its mapping, and glaze's own handle and mapping still
+work. Nothing leaks. Four faults injected into the kernel (revoke leaving
+other tasks' mappings, no guard between mappings, a partial mapping
+starting at page 0, a revoked handle releasing its reference when closed)
+each fail it.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -497,7 +573,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
 | `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
 | `stats` | uptime, timer interrupts, free memory, memory objects, context switches, IPC and syscall counts, tasks spawned |
-| `shm new <pages>`, `shm show`, `shm free`, `shm churn <n>`, `shm hoard` | a memory object: make one, map it and fill it with a pattern (`run +<slot> hello shm` checks it in a child, `hello shm write` marks each page, which `show` shows), unmap and close it; `churn` makes, maps and drops `n` and checks free memory; `hoard` makes them until the kernel refuses |
+| `shm new <pages>`, `shm show`, `shm free`, `shm churn <n>`, `shm maps`, `shm revoke` | a memory object: make one, map it and fill it with a pattern (`run +<slot> hello shm` checks it in a child, `hello shm write` marks each page, which `show` shows), unmap and close it; `churn` makes, maps and drops `n` and checks free memory; `maps` maps it again until the kernel refuses, and checks every mapping; `revoke` takes it back from everyone else |
+| `run +<slot> hello shm part <first> <pages>`, `start +<slot> hello shm hold <ms>`, `run hello hoard` | map part of a memory object and read past it; hold a mapping, then report what a `shm revoke` meanwhile did to it; make memory objects until the kernel refuses |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
@@ -505,12 +582,15 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards, and the slots of any handles the reply carried (`call 12 OPEN =0 notes` opens a file). `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng and time endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng, time and vblk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
+| `run hello heap [oom]` | uses the heap (vectors, strings, a map, random boxes), checks it all and says what the heap holds; `oom` asks for more than a task may have |
+| `run hello fpu <seed> <rounds> <spins>` | (or `start`) fills the SSE or AVX registers, MXCSR and the x87 control word, and checks after each round of spinning and yielding or sleeping that they are still its own |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
 | `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
+| `vblk [read <lba>\|sum <lba> <n>\|crash]` | the virtio disk, as `nvme` shows the NVMe one: the device (features, its queue, interrupts, flushes), its serial number and size, blocks read and written, the partitions and free space |
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
 | `time [<when>]`, `time set <when>`, `time crash` | the time now (and whether it came from the CMOS clock or a `set`); the date of `<when>`, which is seconds since 1970 (any i64, so 292 billion BC to 292 billion AD) or a date, `YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC\|AD]`, shown as seconds; `set` sets the clock (`time set 500 BC`), which runs on from there; `crash` kills the time service, and the restarted one has forgotten |
@@ -524,7 +604,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 ```
 abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
-  src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings
+  src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings, and
+                  the block device's requests with their whitelist (tested on the host)
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
   src/time.rs     dates BC and AD for any i64 of seconds, and the CMOS clock's registers (tested on the host)
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
@@ -535,24 +616,40 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
-  src/arch.rs     GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC clock,
-                  the CMOS clock (read once at boot)
+  src/arch/       what depends on the machine, one directory per architecture (as in Linux);
+                  arch/mod.rs lists what each provides
+    x86_64/mod.rs   GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC
+                    clock, the CMOS clock (read once at boot), kernel stacks and the idle wait
+    x86_64/trap.s   interrupt stubs, trap_return, switch_context
+    x86_64/trap.rs  the trap frame; exception / IRQ / syscall dispatch
+    x86_64/fpu.rs   user tasks' FPU, SSE and AVX registers: XSAVE (or FXSAVE) areas, switched with tasks
+    x86_64/power.rs reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
+    x86_64/serial.rs the early console: COM1, polled
+    x86_64/linker.ld the higher-half link address
+    um/mod.rs       user mode: kiln as a Linux process; the clock, timer and virtual PIC, kernel stacks
+    um/boot.rs      start-up: the memfd that is physical memory, loading build/um, the boot info
+    um/process.rs   one Linux process per address space: mapping its pages, running it, its events
+    um/task.rs      the child side: syscall user dispatch, the signal restorer, signals to events
+    um/switch.s     switch_context and um_trap_return
+    um/ports.rs     port I/O, emulated: the UART, QEMU's debug exit, power-off
+    um/uart.rs      a 16550 on the terminal (raw mode; Ctrl-A X quits)
+    um/power.rs     reset (exec itself again) and power-off (exit)
   src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
-  src/power.rs    reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
   src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
   src/firmware.rs the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
-  src/trap.s      interrupt stubs, trap_return, switch_context
-  src/trap.rs     exception / IRQ / syscall dispatch
   src/mm.rs       frame allocator, per-task page tables, user pointer checks, image copies of restartable tasks
   src/shm.rs      memory objects: shared pages, their references and mappings
   src/task.rs     tasks, round-robin scheduler, KX loading, spawning, death and restart
   src/syscall.rs  system calls and synchronous IPC
   src/cap.rs      handles, endpoints (boot and run-time) and the boot manifest
   src/trace.rs    the IPC trace ring
-  src/serial.rs   kernel log output: COM1 (if there is one) and the screen
+  src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
 user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and their
-         split virtqueues) and the programs in src/bin/
+         split virtqueues; disk.rs: what disk drivers share (the GPT, the kiln partition,
+         lent buffers, the disk protocol); heap.rs: the global allocator, abi::heap on
+         mem_alloc; arch/x86_64.rs: the syscall instruction, rdtsc, port I/O, the C
+         memory functions) and the programs in src/bin/
   The boot programs:
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 2)
@@ -560,18 +657,19 @@ user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and the
   acpi.rs     the ACPI server (task 4): uACPI's kernel API, events, the report
   ramdisk.rs  memory as a block device (task 5; 4 MiB by default), its storage shared with the fs server
   fs.rs       the fs server (task 6): abi::fs over the fs protocol, its log on the ramdisk;
-              also the disk fs (task 10), its log on the disk's kiln partition
-  nvme.rs     the NVMe driver (task 7): Identify, the GPT, reads, and writes to the kiln partition,
-              in pieces or whole blocks through buffers its clients lend it
+              also the disk fs (task 10), its log on a disk's kiln partition (virtio's first, else NVMe's)
+  nvme.rs     the NVMe driver (task 7), on ulib::disk: the controller, Identify and its queues
   names.rs    the name server (task 8)
-  init.rs     init (task 9): starts the services /etc/init lists, with the handles it gives each
+  init.rs     init (task 9): starts the services /etc/init lists (from /disk/bin if there,
+              else the ramdisk's /bin), with the handles it gives each
   rng.rs      the virtio entropy driver (task 11), on ulib::virtio
-  In the initial ramdisk, started by init (tasks 12-20, in /etc/init's order):
-  ping.rs     IPC echo server (task 12)
-  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 13-16, and shout)
-  wasm.rs     the WebAssembly runtime server (task 17)
-  time.rs     the time service (task 19)
-  glaze.rs    the glaze shell (task 20)
+  vblk.rs     the virtio block driver (task 12), on ulib::virtio and ulib::disk
+  In the initial ramdisk, started by init (tasks 13-21, in /etc/init's order):
+  ping.rs     IPC echo server (task 13)
+  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 14-17, and shout)
+  wasm.rs     the WebAssembly runtime server (task 18)
+  time.rs     the time service (task 20)
+  glaze.rs    the glaze shell (task 21)
   hello.rs    the test program, for run and start
 initrd/      files for the initial ramdisk besides the programs: etc/init
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
@@ -582,6 +680,7 @@ user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 tools/boot_test.py boots altered ESPs (missing or corrupt files)
+tools/um_test.py   the tests for user mode: boot, ps, power-off, and the shared tests of qemu_test.py
 tools/kx/          host tools: elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk), and the tests
 tools/config/      the configuration's core (kiln.kconfig, .config, abi::config) and the terminal menu (kconfig)
 tools/xconfig/     the configuration in a window (egui), with make's targets
@@ -591,7 +690,11 @@ user/pie.ld        linker script: static position-independent programs, a page p
 
 The build has three independent parts:
 - the user programs, which are static position-independent executables that
-  `elf2kx` converts to KX images in `build/kx`;
+  `elf2kx` converts to KX images in `build/kx`. They are built for
+  `x86_64-unknown-linux-gnu` without `std` (`user/.cargo/config.toml`), the
+  stable target whose prebuilt `core` uses SSE (`x86_64-unknown-none` is
+  soft-float), and linked with lld against `user/pie.ld`; nothing of Linux
+  is used, and ulib has the entry point and `memcpy` and its kin;
 - the kernel;
 - the loader.
 
@@ -600,8 +703,8 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng
-                                 (edu, xhci, acpi, nvme and rng unless the configuration leaves them out)
+build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng, vblk
+                                 (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init and, in /bin,
                                  glaze, ping, filter, time, wasm and hello (wasm and hello unless left out)
 ```
@@ -697,6 +800,23 @@ struct definitions. It does the following:
   `switch_context` swaps callee-saved registers xv6-style. The idle task
   runs in ring 0: it hands the CPU to any task that became ready, then
   `sti; hlt`.
+- **FPU.** User programs use SSE (and may use AVX), so each task has its own
+  x87, SSE and AVX registers, saved in a 1 KiB area per task
+  (`arch/x86_64/fpu.rs`). The kernel is built soft-float and never touches
+  them, so they always hold the last user task's: a switch saves them only
+  when a different user task is about to run, never for the idle task
+  (a task that waits for an interrupt and runs again costs nothing). XSAVE
+  saves x87, SSE and AVX (XCR0 enables no more, so the area stays at
+  CPUID's 832 bytes); a CPU without XSAVE (QEMU's default `qemu64`) gets
+  FXSAVE, x87 and SSE. A task starts, and restarts, with FNINIT's state and
+  MXCSR 0x1F80 (every exception masked); one that unmasks an exception and
+  raises it gets #MF or #XM, and is killed like any other fault. Under user
+  mode each task is a Linux process of its own, which Linux gives its own
+  registers. The `fpu` test runs tasks that fill every register with
+  values of their own and check them after each yield and sleep, then two
+  that spin at once and are preempted mid-spin (the TSC jumps in a loop
+  with no system calls), and checks that each started with the default
+  state.
 - **Kernel concurrency.** The kernel itself never runs with interrupts
   enabled, because every IDT entry is an interrupt gate. This single-CPU model
   is why global state is just `KCell<T>`.
@@ -742,9 +862,10 @@ struct definitions. It does the following:
 | 34 | `task_kill(h)` | ends the task behind `h`, for good: a restartable task isn't restarted |
 | 35 | `task_args(buf, len)` | the argument string the caller was spawned with |
 | 36 | `initrd_read(offset, buf, len)` | bytes of the initial ramdisk image; anyone |
-| 37 | `mem_create(pages)` | a memory object of up to 256 zeroed pages, and a handle to it with `grant` and `WRITE` (see Shared memory) |
-| 38 | `mem_map(h)` | maps the object behind memory handle `h`, writable only with `WRITE`, never executable; returns its address |
+| 37 | `mem_create(pages)` | a memory object of up to 16384 zeroed pages (64 MiB), and a handle to it with `grant`, `WRITE` and `REVOKE` (see Shared memory) |
+| 38 | `mem_map(h, first, pages)` | maps pages `first..first+pages` of the object behind memory handle `h` (`pages` 0: to its end), writable only with `WRITE`, never executable; returns their address |
 | 39 | `mem_unmap(va)` | removes that mapping |
+| 40 | `mem_revoke(h)` | needs `REVOKE`: unmaps the object from every other task and revokes every other handle to it; returns how many mappings it took back |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -913,20 +1034,40 @@ dead endpoint can't come to reach a new one; slots are handed out round
 robin, so reuse comes late anyway.
 
 **Shared memory.** Messages carry 192 bytes; for more, two tasks share
-pages. `mem_create` makes a *memory object* of up to 256 zeroed pages and
-a memory handle to it, with `grant` and `WRITE`. The handle is passed in
+pages. `mem_create` makes a *memory object* of up to 16384 zeroed pages
+(64 MiB: a 3840x2160 surface of 32-bit pixels is 32) and a memory handle
+to it, with `grant`, `WRITE` and `REVOKE`. The handle is passed in
 messages and to spawned tasks like a client handle (it needs `grant`), and
 `handle_dup` narrows it: without `WRITE`, `mem_map` maps the object
-read-only, and a write to it faults. Mappings are never executable, and
-each of a task's 8 mapping slots has a fixed place (`0x600000000` plus 2
-MiB per slot, so running off the end of an object faults). The kernel
+read-only, and a write to it faults. `mem_map` maps the whole object or a
+run of its pages. Mappings are never executable, and go in the task's 8
+GiB shared-memory window from `0x600000000`, each at the lowest address
+with room for it and 2 MiB of unmapped space after it, so running off its
+end faults. A task has at most 32 mappings, and the window is big enough
+that the largest object always fits however the others lie. The kernel
 counts references: one per handle, wherever it is, and one per mapping.
 The pages go back when the last of them does, so a mapping keeps working
 after its handle is closed, and nothing is freed while anyone can still
 reach it. A task's mappings are dropped when it dies, and its handles
-with its table. Each task may have 8 objects alive that it made, wherever
-their handles went, so no task can fill the kernel's table of 64. `stats`
-counts objects and their pages.
+with its table. Each task may have 32 objects alive that it made, wherever
+their handles went, so no task can fill the kernel's table of 256. An
+object's frames are listed in pages of their own, 512 to a page, so the
+table stays small however big the objects are. `stats` counts objects and
+their pages.
+
+`mem_revoke` takes an object back from everyone else, for a display
+server whose client died or whose buffer was resized: it needs `REVOKE`
+(`handle_dup` can leave it out of the copies given away). Every mapping of
+the object in another task is unmapped, and every other handle to it, in
+any table, is *revoked*: it stays in its slot, so its number isn't reused
+under the task, but holds no reference, and mapping, copying or passing it
+fails with `E_DEAD` (a handle revoked while its message waited to be
+delivered arrives revoked). A task that touches a mapping it lost faults:
+a well-behaved client unmaps a buffer when asked, and revoking is for
+those that don't. The revoker's own handle and mappings stay, and the
+pages go once it lets them go. (The other tasks' address spaces aren't
+loaded on the one CPU, so no TLB holds their entries; with more CPUs this
+would need a shootdown.)
 
 Programs come from the file system. The build makes an *initial ramdisk*,
 a kiln volume holding `/etc/init` and, in `/bin`, glaze, ping, filter, time,
@@ -935,10 +1076,16 @@ wasm and hello; the loader reads it, the kernel hands it to whoever asks
 mounts it instead of a new volume. `init` (task 9) reads `/etc/init`, where
 each entry names a service, its protocol, a program, options and arguments.
 For each it makes an endpoint, and spawns the program with the handles the
-entry gives it. `N=self` is the owner handle of its own endpoint. `N=@name`
+entry gives it. The program is `/disk/bin/<program>.kx` if the disk volume
+has it, else the initial ramdisk's `/bin/<program>.kx`: init holds its own
+read-only handle to `/disk` (`H_INIT_DISK`), so a newer build of a
+service, or a program too big for the ramdisk, can live on the disk, and
+`init: started ... from /disk` says which ones did. With no disk volume
+(no disk driver, no kiln partition, or user mode) the disk fs isn't there
+or answers at once, and everything comes from the ramdisk. `N=self` is the owner handle of its own endpoint. `N=@name`
 is one of the handles init holds only to pass on: the shell's (its console
 with `POWER`, edu, usb, acpi, the root directory with `WRITE`, the ramdisk,
-the disk, the name server with `REGISTER`, `/disk`, rng), each given to init with
+the disk, the name server with `REGISTER`, `/disk`, rng, the virtio disk), each given to init with
 `GRANT` added. `N=service` is a new client handle to the endpoint of a
 service listed above, badged with this service's name. Each can be narrowed
 (`/call,trace`). `restart` makes the task restartable, and `spawn` lets it
@@ -970,6 +1117,20 @@ The name server holds the registrations in its own handle table, so a
 restart loses them (whoever registered must again); a name whose endpoint
 has died is dropped the next time anyone asks.
 
+**The heap.** Programs can use `alloc` (`Vec`, `Box`, `String`,
+`BTreeMap`...): ulib's global allocator (`ulib::heap`) is `abi::heap` over
+`mem_alloc`, the system call that grows a task's memory (zeroed pages from
+`0x4_0000_0000`, up to `HEAP_MAX`, 64 MiB). Requests up to 2 KiB,
+alignment included, come from eight power-of-two size classes, each a free
+list of blocks carved from whole pages; bigger ones take whole pages from
+a list of free runs kept in address order, first fit from the end of a
+run, joined again with their neighbours when freed. Rust's allocator says
+the size of a block when it frees it, so blocks carry no header. The heap
+grows by at least 64 KiB at a time and never gives memory back: the
+kernel frees it when the task ends. `try_reserve` and the like report
+running out; anything else panics, and a panic ends the task with exit
+status 101 (Rust's). The ACPI server keeps uACPI's namespace on it.
+
 **WebAssembly tasks.** The `wasm` task is a runtime server that runs WebAssembly modules sent
 to it over IPC. A client sends a module in 192-byte `CHUNK`s after a
 `BEGIN`, up to 32 KiB, then `RUN`s an export with up to three integer
@@ -986,9 +1147,9 @@ loops, `if`, `br_table`, locals and globals, one memory of up to four 64 KiB
 pages with `memory.grow`, data segments and a start function. A module can
 import two host functions, `env.print(ptr, len)` and `env.print_i64(v)`,
 which write to the output handle. Floats, tables (`call_indirect`), multiple
-results and later proposals are refused at the check. There is no heap in
-kiln's user space, so the module, its memory and the interpreter's value,
-label, local and call stacks are fixed-size buffers. The interpreter
+results and later proposals are refused at the check. The module, its
+memory and the interpreter's value, label, local and call stacks are
+fixed-size buffers (written before programs had a heap). The interpreter
 decodes instructions in place, with a side table, built at the check, that
 gives each block's `else` and `end`; under KVM it runs about 80 million
 instructions a second.
@@ -1064,7 +1225,7 @@ names each function by vendor and class (`01:00.0 10de:2860 NVIDIA VGA
 display controller`), gives each bridge's bus range, and says when nothing
 answers behind a bridge (an empty slot, or a device that is powered off).
 Anyone may list the devices (`pci_info`); a task with the PCI privilege
-(only the drivers `edu`, `xhci`, `nvme` and `rng`, tasks 2, 3, 7 and 11,
+(only the drivers `edu`, `xhci`, `nvme`, `rng` and `vblk`, tasks 2, 3, 7, 11 and 12,
 which have no I/O ports or ISA IRQs) may also:
 
 - claim a device, which no other task can then claim;
@@ -1121,7 +1282,7 @@ notify, three rounds over.
 **Time.** The kernel reads the CMOS clock once at boot (twice over, until
 two reads agree, so an update between registers can't give a time that
 never was), and `sysinfo` reports what it said and when. The `time`
-service (task 19, started by init) counts on from there with the kernel's
+service (task 20, started by init) counts on from there with the kernel's
 uptime, to the nanosecond. It also shows dates for any i64 of seconds since
 1970, from 292277022658 BC to 292277026596 AD, in the proleptic Gregorian
 calendar (today's leap years carried back, as ISO 8601 does) with years
@@ -1157,7 +1318,7 @@ described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of
 it on the development laptop). The `acpi` server (task 4) runs it with
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0, a C library kept unchanged in
 `third_party/uacpi` and built with clang into that one program
-(freestanding, position independent, no SSE). The server provides uACPI's
+(freestanding and position independent). The server provides uACPI's
 kernel API, through system calls only it may use:
 
 - `phys_map`: firmware memory (tables, operation regions, device
@@ -1179,9 +1340,9 @@ kernel API, through system calls only it may use:
   while loading a table). The kernel won't map ECAM, so the server replaces
   uACPI's SystemMemory handler with one that sends those accesses through
   `pci_addr_config`, and maps everything else.
-- `mem_alloc`, a heap that only grows (any task may use it, up to 64 MiB):
-  uACPI's namespace lives there, in size classes up to 2 KiB and whole pages
-  above.
+- memory: uACPI's namespace lives on ulib's heap (see The heap, above),
+  which grows with `mem_alloc`; uACPI gives the size back when it frees,
+  as the heap needs.
 
 uACPI's locks never wait (the server is single-threaded), and its deferred
 work (GPE methods, notifications) runs from the main loop after each SCI.
@@ -1272,7 +1433,14 @@ ramdisk restarts, the fs server still holds its storage: it notices the
 ramdisk's endpoint epoch change and hands the objects to the new ramdisk
 (`BLK_ADOPT`), which serves the same bytes again, so nothing is lost.
 
-**Disks.** The `nvme` driver (task 7) reads the whole disk and writes
+**Disks.** Two drivers serve disks: `nvme` (task 7) for an NVMe
+controller and `vblk` (task 12) for a virtio disk. Everything that
+doesn't depend on the device is one library both are built on,
+`ulib::disk`: the partition table, finding the kiln partition, the buffers
+clients lend, the report and the disk protocol's server loop. A driver
+supplies a `Device`: its size, "move these blocks between the disk and
+this DMA page", what its interrupt looks like, and the first lines of its
+report. Each driver reads the whole disk and writes
 one partition, the first of kiln's own type (`gpt::KILN_DATA`, a GUID made
 for kiln), and nothing else, three times over: the only labels that write
 (`DISK_PART_WRITE`) address that partition in 128-byte pieces and refuse
@@ -1280,9 +1448,14 @@ a piece past its end; every command the driver sends goes through one
 function that refuses anything `abi::nvme::allowed` doesn't let through
 (Identify, the number of queues, creating and deleting its I/O queue,
 Read, and Write with Force Unit Access to blocks wholly inside the
-partition, which the driver hands it as the only writable range); and one
-function builds the Write. On a disk without a kiln partition, such as the
-development laptop's until one is made, nothing is ever written. It resets the first NVMe controller, sets up an admin queue and one I/O
+partition, which the library hands it as the only writable range); and one
+function builds the Write. The virtio driver has the same guard,
+`abi::virtio::blk_allowed`: reads, the serial number, a flush, and writes
+of whole sectors inside the range, nothing else (no discard, no write
+zeroes). On a disk without a kiln partition, such as the
+development laptop's until one is made, nothing is ever written.
+
+The NVMe driver resets the first NVMe controller, sets up an admin queue and one I/O
 queue pair of 64 entries, reads Identify for the controller (the serial
 number is left out) and the first active namespace, and then the GUID
 partition table: the header, with its checksum, and the entries, with
@@ -1295,17 +1468,30 @@ a block at a time (blocks of 512 bytes to 4 KiB, no metadata). If the
 driver dies, the kernel turns the controller's bus mastering off and
 releases it, and the new driver resets it and starts again.
 
-The kiln partition is the disk fs's device. `DISK_PART_INFO`, `READ` and
+The virtio driver sets up the first virtio block device on `ulib::virtio`
+(one queue of up to 16 entries, MSI-X), asks it for its serial number,
+and sends each request as a chain of three buffers: the header, the data,
+and the status byte the device writes. Sectors are 512 bytes. A request
+is waited for by watching the used ring, one at a time. A device with a
+write cache (QEMU's has one) gets a flush after every write, so a write is
+on the medium when the reply comes, as with NVMe's Force Unit Access; a
+read-only device is never written.
+
+The kiln partition is the disk fs's device. The disk fs holds a handle to
+each driver and mounts the first kiln partition it finds, the virtio
+disk's before the NVMe disk's: a driver that isn't running, or has no
+disk, answers at once, so on the laptop it is the NVMe disk, and under
+QEMU (`make run`, and the tests) the virtio one. `DISK_PART_INFO`, `READ` and
 `WRITE` take the block protocol's messages, a piece at a time (glaze reads
 the partition with them); the fs program, as the disk fs (task 10), which
 alone has the write right (`R_DISK_WRITE`), moves whole blocks (below).
-Every block is written with Force Unit Access: the reply comes when the
+Every block is written with Force Unit Access (NVMe) or followed by a flush (virtio): the reply comes when the
 data is on the medium, which is the promise the volume's log needs, and a
 block is written whole or not at all. The volume uses up to the first
 4 GiB of the partition; mounting reads only the checkpoint and the log
 after it, so a big partition mounts as quickly as a small one.
 glaze shows the volume as `/disk`: its own root handle to the disk fs
-(slot 16), next to the ramdisk's. Files there survive a reboot, and a
+(slot 16), next to the ramdisk's; init gets one too, read-only (below). Files there survive a reboot, and a
 crash at any moment loses at most the chunk being written. If the driver
 restarts, the disk fs has nothing to do (the disk still holds the volume;
 it says so, `BLK_PERSISTENT`) but lend its buffer again, and a write the
@@ -1401,6 +1587,11 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   one block per command, one command at a time; blocks up to 4 KiB without
   metadata; no flush, trim or write cache use. Other partitions are listed,
   not mounted (no FAT or other file systems).
+- virtio disks: the first device only; one request at a time (a 4 KiB
+  block is one request, plus a flush after each write); no discard or
+  write zeroes. The disk fs takes one disk, the first with a kiln
+  partition (virtio before NVMe); the other's partition is left alone.
+  User mode has no disk yet.
 - The boot tasks (the drivers, the servers and init), their endpoints and
   their handles are fixed in the boot manifest. 22 tasks can be spawned,
   init's nine among them, from programs of at most 1 MiB (the kernel's
@@ -1423,15 +1614,16 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   the CMOS clock) or the machine reboots. Only glaze may set it: the
   service is private, as the name server would hand out its `SET` right
   with every lookup.
-- Shared memory: objects of up to 1 MiB (256 pages), 64 in the system
-  and 8 alive per creating task, up to 8 mappings per task; no resizing,
-  no mapping part of an object, and no way to take a mapping away from a
-  task that has it (a driver keeps a lent buffer until it is lent another
-  or restarts).
+- The heap: memory goes back to the kernel only when the task ends, and
+  pages carved for small blocks stay with their size class; no alignment
+  above a page; one thread per task, so no lock.
+- Shared memory: objects of up to 64 MiB (16384 pages), 256 in the
+  system and 32 alive per creating task, up to 32 mappings per task; no
+  resizing (make a new object and revoke the old one). Making an object
+  zeroes all of it in the system call. Nothing yet limits the memory a
+  task's objects hold, other than their count (step 7 of PLAN.md).
 - RAM must lie below 4 GiB, the size of the direct map. (The framebuffer
   may be anywhere.)
-- User programs can't use SSE: the targets are soft-float, so the kernel never
-  saves FPU state.
 
 The console font is generated from DejaVu Sans Mono (Bitstream Vera / DejaVu
 font license).

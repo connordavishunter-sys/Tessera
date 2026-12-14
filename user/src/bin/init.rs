@@ -2,7 +2,8 @@
 //! glaze (the shell) among them, with the handles the file gives each.
 //!
 //! Each entry names a service, the protocol it speaks (`-`: none), the
-//! program (in `/bin`, as `<program>.kx`), then options, then arguments:
+//! program (`<program>.kx`, in `/disk/bin` if the disk volume has it there,
+//! else in the initial ramdisk's `/bin`), then options, then arguments:
 //!
 //! ```text
 //! # name   protocol  program  options          arguments
@@ -232,8 +233,8 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
     path.push("bin/");
     path.push(e.program);
     path.push(".kx");
-    let len = match files::read(H_INIT_FS, path.as_str(), image) {
-        Ok(n) => n,
+    let (len, on_disk) = match read_program(path.as_str(), image) {
+        Ok(found) => found,
         Err(err) => {
             println!("init: '{}': can't read /{}: {}", name, path.as_str(), err_name(err));
             return close_made(&e);
@@ -340,12 +341,27 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
     if !e.args.is_empty() {
         let _ = write!(w, " {}", e.args);
     }
-    let _ = write!(w, ") as task {}", hi.object);
+    let _ = write!(w, "){} as task {}", if on_disk { " from /disk" } else { "" }, hi.object);
     if !registered.is_empty() {
         let _ = write!(w, ", {} {}", e.proto, registered);
     }
     let _ = writeln!(w);
     w.flush();
+}
+
+/// Read program `path` (`bin/<program>.kx`) into `image`: from the disk
+/// volume if it has it, else from the initial ramdisk. Returns its length,
+/// and whether it came from the disk. With no disk volume (no disk fs, or
+/// nothing mounted) the calls fail at once (E_DEAD) and the ramdisk is
+/// used; a program the disk has but can't give is said, then the ramdisk's
+/// is used.
+fn read_program(path: &str, image: &mut [u8]) -> Result<(usize, bool), u64> {
+    match files::read(H_INIT_DISK, path, image) {
+        Ok(n) => return Ok((n, true)),
+        Err(E_NOENT | E_DEAD) => {}
+        Err(err) => println!("init: can't read /disk/{}: {}; trying /{}", path, err_name(err), path),
+    }
+    files::read(H_INIT_FS, path, image).map(|n| (n, false))
 }
 
 /// The rights slot `slot` of `e` is to have: those named, which must be

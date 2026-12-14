@@ -204,9 +204,11 @@ def run_cmd(m, cmd, pattern, timeout=10):
 
 def disk_persists(esp):
     """Files on the disk survive a reboot, and a power cut in the middle of
-    writing: three boots of one disk image. The first makes the volume and
-    writes to it, then powers off; the second finds it all, runs a program
-    from it, and is killed while overwriting a file thousands of times; the
+    writing: three boots of one NVMe disk image (no virtio disk, so the disk
+    fs takes the NVMe one). The first makes the volume and writes to it,
+    copying ping to /disk/bin, then powers off; the second finds it all,
+    init starts ping from the disk, it runs a program from it, and is
+    killed while overwriting a file thousands of times; the
     third mounts what the log holds, the last write whole or not at all.
     Nothing outside the kiln partition ever changes."""
     disk = nvme_image(os.path.join(os.path.dirname(esp), "disk.img"))
@@ -215,10 +217,12 @@ def disk_persists(esp):
 
     def first(m, t):
         expect_prompt(m, t)
-        wait_serial(m, r"diskfs: made a new volume on the disk's kiln partition \(p4\) \(8072 KiB\)\n", t)
+        wait_serial(m, r"diskfs: made a new volume on the NVMe disk's kiln partition \(p4\) \(8072 KiB\)\n", t)
         run_cmd(m, "echo kept across reboots > /disk/note", PROMPT)
         run_cmd(m, "mkdir /disk/bin", PROMPT)
         run_cmd(m, "cp /bin/hello.kx /disk/bin/hello.kx", r"cp: \d+ bytes\n")
+        # A program /etc/init lists: init starts it from here next time.
+        run_cmd(m, "cp /bin/ping.kx /disk/bin/ping.kx", r"cp: \d+ bytes\n")
         m.type("poweroff\r")
         if m.wait_exit(15) != 0:
             raise TestFailure("poweroff didn't end QEMU\n" + m.tail())
@@ -227,7 +231,11 @@ def disk_persists(esp):
 
     def second(m, t):
         expect_prompt(m, t)
-        wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: 2 files, 1 directory, \d+ bytes\n", t)
+        wait_serial(m, r"diskfs: mounted the NVMe disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: 3 files, 1 directory, \d+ bytes\n", t)
+        # init preferred the disk's ping to the ramdisk's, and only that.
+        wait_serial(m, r"init: started 'ping' \(ping\) from /disk as task 13\n", t)
+        wait_serial(m, r"init: started 'upper' \(filter upper\) as task 14\n", t)
+        run_cmd(m, "ping 100", r"100 round trips to the ping server")
         run_cmd(m, "cat /disk/note", r"kept across reboots\n")
         run_cmd(m, "run /disk/bin/hello.kx exit 6", r"run: task \d+ 'hello' exited with 6\n")
         # Overwrite a file 20000 times and pull the plug part way.
@@ -239,9 +247,9 @@ def disk_persists(esp):
 
     def third(m, t):
         expect_prompt(m, t)
-        f = wait_serial(m, r"diskfs: mounted the disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: (\d+) files, 1 directory, \d+ bytes(.*)\n", t)
+        f = wait_serial(m, r"diskfs: mounted the NVMe disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: (\d+) files, 1 directory, \d+ bytes(.*)\n", t)
         run_cmd(m, "cat /disk/note", r"kept across reboots\n")
-        if f[1] == "3":
+        if f[1] == "4":
             # The file exists: it holds one whole pass, of the ones written.
             run_cmd(m, "cat /disk/churn", r"pass +\d+ of +20000\.{100,}")
         run_cmd(m, "run /disk/bin/hello.kx exit 7", r"exited with 7\n")
@@ -260,7 +268,7 @@ def disk_without_kiln_partition(esp):
 
     def check(m, t):
         expect_prompt(m, t)
-        wait_serial(m, r"diskfs: the disk has no kiln data partition: nothing to mount\n", t)
+        wait_serial(m, r"diskfs: no disk has a kiln data partition: nothing to mount\n", t)
         run_cmd(m, "echo x > /disk/x", r">: /disk/x: E_DEAD\n")
         run_cmd(m, "nvme", r"read-only \(no kiln data partition\)")
         run_cmd(m, "call 14 PART_WRITE =0 xx", r"E_PERM")

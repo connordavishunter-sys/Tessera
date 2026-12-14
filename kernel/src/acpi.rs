@@ -7,7 +7,8 @@
 
 use crate::KCell;
 use abi::acpi::{self, Fadt, Madt, Mcfg};
-use abi::{PHYS_MAP_SIZE, PHYS_OFFSET};
+use abi::PHYS_MAP_SIZE;
+use crate::arch::PHYS_OFFSET;
 
 pub struct Acpi {
     pub oem: [u8; 6],
@@ -24,6 +25,7 @@ pub fn get() -> Option<&'static Acpi> {
     ACPI.get().as_ref()
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn madt() -> Option<&'static Madt> {
     get()?.madt.as_ref()
 }
@@ -35,6 +37,7 @@ pub fn fadt() -> Option<&'static Fadt> {
 /// Running under QEMU? Its ACPI tables carry the OEM ID "BOCHS ". Used to
 /// keep QEMU-only devices (the test exit port, its S5 sleep type) away from
 /// real hardware.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn is_qemu() -> bool {
     get().is_some_and(|a| &a.oem == b"BOCHS ")
 }

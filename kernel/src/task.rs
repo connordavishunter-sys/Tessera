@@ -1,15 +1,14 @@
 //! Tasks, the round-robin scheduler, KX loading and task death/restart.
 
 use crate::KCell;
-use crate::arch::{self, KCODE, KDATA, UCODE, UDATA};
+use crate::arch::{self, TrapFrame};
 use crate::mm::{self, PAGE, PTE_U, PTE_W};
-use crate::trap::TrapFrame;
 use crate::cap::{self, Handle};
 use crate::trace;
 use abi::kx;
 use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
-pub const MAX_TASKS: usize = 34;
+pub const MAX_TASKS: usize = 35;
 
 // Where the boot tasks go in the task table. Only the kernel knows these:
 // tasks reach each other through handles, never by task id.
@@ -29,12 +28,14 @@ pub const TID_INIT: usize = 9;
 pub const TID_DISKFS: usize = 10;
 /// The virtio entropy driver.
 pub const TID_RNG: usize = 11;
+/// The virtio block driver.
+pub const TID_VBLK: usize = 12;
 /// Slots from here on are for spawned tasks. (A boot task's slot is never
 /// given to one, even if it couldn't be restarted: its endpoints name it.)
-pub const FIRST_SPAWNED: usize = 12;
+pub const FIRST_SPAWNED: usize = 13;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
-const KSTACK_SIZE: usize = 16 * 1024;
+const KSTACK_SIZE: usize = arch::KSTACK_SIZE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -257,7 +258,7 @@ pub fn name(tid: usize) -> &'static str {
 /// guard, so running off the bottom of the stack faults instead of silently
 /// overwriting the neighbouring task's stack. (That #PF can't be delivered on
 /// the same stack, so it becomes a double fault, which has its own IST stack
-/// and reports the overflow; see `trap::exception`.)
+/// and reports the overflow; see `arch::trap`.)
 #[repr(C, align(4096))]
 struct KStack {
     guard: [u8; PAGE as usize],
@@ -273,7 +274,7 @@ fn kstack_top(tid: usize) -> u64 {
 
 fn init_guard_pages() {
     for s in KSTACKS.get().iter() {
-        mm::unmap_kernel_page(s.guard.as_ptr() as u64);
+        arch::guard_page(s.guard.as_ptr() as u64);
     }
     kinfo!("kiln: {} kernel stacks of {} KiB, each above an unmapped guard page", MAX_TASKS, KSTACK_SIZE / 1024);
 }
@@ -286,26 +287,13 @@ pub fn stack_guard_owner(addr: u64) -> Option<usize> {
     })
 }
 
-unsafe extern "C" {
-    fn trap_return();
-    fn switch_context(old_rsp: *mut u64, new_rsp: u64);
-}
+use arch::switch_context;
 
-/// Build a kernel stack that `switch_context` will "return" from into
-/// `trap_return`, which then `iretq`s with the given frame.
+/// A kernel stack for task `tid` that enters user mode with `tf` when it is
+/// first switched to, with clean FPU registers.
 fn init_kstack(tid: usize, tf: TrapFrame) -> u64 {
-    let top = kstack_top(tid);
-    let tf_addr = top - size_of::<TrapFrame>() as u64;
-    unsafe {
-        (tf_addr as *mut TrapFrame).write(tf);
-        let mut sp = tf_addr - 8;
-        (sp as *mut u64).write(trap_return as *const () as u64);
-        for _ in 0..6 {
-            sp -= 8;
-            (sp as *mut u64).write(0); // rbp rbx r12..r15
-        }
-        sp
-    }
+    arch::fpu_reset(tid);
+    arch::init_user_kstack(kstack_top(tid), tf)
 }
 
 // ---------------------------------------------------------------------------
@@ -389,27 +377,18 @@ fn spawn_idle() {
     let t = &mut k().tasks[0];
     set_name(t, "idle");
     t.pml4 = mm::kernel_pml4();
-    let tf = TrapFrame {
-        rip: idle_loop as *const () as u64,
-        cs: KCODE,
-        rflags: 0x202,
-        rsp: kstack_top(0) - 8,
-        ss: KDATA,
-        ..Default::default()
-    };
-    t.ksp = init_kstack(0, tf);
+    t.ksp = arch::init_kernel_kstack(kstack_top(0), idle_loop);
     t.state = State::Ready;
 }
 
 /// Runs when no other task is ready. With no periodic tick, idle itself
 /// hands the CPU to anything that became ready, then sleeps until an
-/// interrupt. `sti` takes effect only after the next instruction, so an
-/// interrupt can't slip in between it and `hlt` and be slept through.
+/// interrupt (`arch::idle`).
 extern "C" fn idle_loop() -> ! {
     loop {
-        unsafe { core::arch::asm!("cli") };
+        arch::disable_interrupts();
         schedule();
-        unsafe { core::arch::asm!("sti", "hlt") };
+        arch::idle();
     }
 }
 
@@ -461,14 +440,7 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
         }
     };
     t.pml4 = pml4;
-    let tf = TrapFrame {
-        rip: entry,
-        cs: UCODE,
-        rflags: 0x202, // IF set; IOPL 0 (port access comes from the TSS bitmap)
-        rsp: mm::USER_STACK_TOP - 8,
-        ss: UDATA,
-        ..Default::default()
-    };
+    let tf = arch::user_frame(entry, mm::USER_STACK_TOP - 8);
     t.ksp = init_kstack(tid, tf);
     t.fresh = true;
     t.state = State::Ready;
@@ -480,7 +452,8 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
 /// mapped into `pml4`, so on failure the caller frees it all at once.
 fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'static str> {
     let l = load_kx(pml4, img, pages)?;
-    for i in 1..=l.stack_pages {
+    // From the bottom up, so the pages are usually contiguous (see mm::init).
+    for i in (1..=l.stack_pages).rev() {
         let f = mm::alloc_frame().ok_or("out of memory")?;
         if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W | mm::nx()) {
             mm::free_frame(f);
@@ -606,7 +579,8 @@ fn initrd(bi: &BootInfo) -> &'static [u8] {
 
 pub fn init(bi: &BootInfo) {
     init_guard_pages();
-    k().fb = Some(bi.fb);
+    // No framebuffer (user mode has none): map_framebuffer says so.
+    k().fb = (bi.fb.size != 0).then_some(bi.fb);
     k().initrd = initrd(bi);
     spawn_idle();
     // The console: a driver (the framebuffer, the PS/2 keyboard).
@@ -614,21 +588,27 @@ pub fn init(bi: &BootInfo) {
     // They are announced a few to a line (`ps` has the details).
     // Those kiln.kconfig turns off aren't loaded (or looked for): calls to
     // their endpoints get E_DEAD.
-    use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_RNG, PROG_XHCI};
+    // The drivers for PCI and ACPI devices run only on a real (or emulated)
+    // machine: user mode (arch/um) has none of those devices.
+    use abi::config as c;
+    let (prog_acpi, prog_edu, prog_nvme, prog_rng, prog_vblk, prog_xhci) = match arch::BARE_METAL {
+        true => (c::PROG_ACPI, c::PROG_EDU, c::PROG_NVME, c::PROG_RNG, c::PROG_VBLK, c::PROG_XHCI),
+        false => (false, false, false, false, false, false),
+    };
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
-    if PROG_EDU {
+    if prog_edu {
         load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
     }
     // The USB driver: PCI only; it types into the console through IPC.
-    if PROG_XHCI {
+    if prog_xhci {
         load_task(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
     }
-    if PROG_ACPI {
+    if prog_acpi {
         k().tasks[TID_ACPI].acpi = true;
         load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
     }
     // The virtio entropy driver: PCI only.
-    if PROG_RNG {
+    if prog_rng {
         load_task(TID_RNG, "rng", module(bi, "rng"), false, true, true);
     }
     announce("1-4, 11", &[TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RNG]);
@@ -636,9 +616,12 @@ pub fn init(bi: &BootInfo) {
     // which keeps its log there. Neither is a driver.
     load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
     load_task(TID_FS, "fs", module(bi, "fs"), false, false, true);
-    // The NVMe driver: PCI only.
-    if PROG_NVME {
+    // The disk drivers: PCI only.
+    if prog_nvme {
         load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
+    }
+    if prog_vblk {
+        load_task(TID_VBLK, "vblk", module(bi, "vblk"), false, true, true);
     }
     // The name server, and init, which starts the services the initial
     // ramdisk lists, glaze among them (so it may spawn tasks, and may let
@@ -646,12 +629,12 @@ pub fn init(bi: &BootInfo) {
     load_task(TID_NAMES, "names", module(bi, "names"), false, false, true);
     k().tasks[TID_INIT].may_spawn = true;
     load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
-    // The disk fs: the same program as the fs server, on the NVMe driver's
-    // kiln partition.
-    if PROG_NVME {
+    // The disk fs: the same program as the fs server, on the kiln
+    // partition of a disk one of the drivers has.
+    if prog_nvme || prog_vblk {
         load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
     }
-    announce("5-10", &[TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS]);
+    announce("5-10, 12", &[TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_VBLK]);
 }
 
 /// One line for boot tasks `tids` (those loaded), called `which`: the boot
@@ -720,6 +703,7 @@ pub fn schedule() {
         kk.tasks[next].fresh = false;
         program_timer();
     }
+    arch::fpu_switch(next);
     let old = &mut kk.tasks[cur].ksp as *mut u64;
     let new = kk.tasks[next].ksp;
     unsafe { switch_context(old, new) };

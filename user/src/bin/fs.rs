@@ -1,8 +1,10 @@
 //! The fs server: the kiln file system (`abi::fs`), served over `PROTO_FS`,
 //! with its log on the ramdisk (`PROTO_BLOCK`). The same program runs a
-//! second time as `diskfs`, with its log on the disk's kiln data partition
-//! (the NVMe driver's `PROTO_DISK` PART labels), where it survives a
-//! reboot.
+//! second time as `diskfs`, with its log on a disk's kiln data partition
+//! (a disk driver's `PROTO_DISK` PART labels), where it survives a
+//! reboot. The disk fs has two drivers to ask, the virtio block driver and
+//! the NVMe driver, and mounts the kiln partition of the first one whose
+//! disk has one.
 //!
 //! Handles are capabilities: each names one file or directory by its
 //! badge, the node's inode number. Opening a path mints a new handle for
@@ -24,7 +26,7 @@
 #![no_main]
 
 use abi::fs::{self, BLOCK, Block, Disk, Info, Volume, KIND_DIR, KIND_FILE, PIECE};
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use ulib::*;
 
 ulib::entry!(main);
@@ -34,6 +36,21 @@ static ON_DISK: AtomicBool = AtomicBool::new(false);
 
 fn on_disk() -> bool {
     ON_DISK.load(Relaxed)
+}
+
+/// The disk fs's drivers, the one it prefers first: each handle, and what
+/// its disk is called.
+const DISKS: [(u64, &str); 2] = [(H_FS_VBLK, "virtio disk"), (H_FS_BLOCK, "NVMe disk")];
+/// Which of `DISKS` the device is (the fs server's is `H_FS_BLOCK`).
+static DISK: AtomicU64 = AtomicU64::new(1);
+
+/// The device's handle.
+fn dev_handle() -> u64 {
+    if on_disk() { DISKS[DISK.load(Relaxed) as usize].0 } else { H_FS_BLOCK }
+}
+
+fn disk_name() -> &'static str {
+    DISKS[DISK.load(Relaxed) as usize].1
 }
 
 /// How I sign what I print.
@@ -59,11 +76,11 @@ const WINDOW: u64 = 16;
 const RAM_OBJECTS: usize = 6;
 const RAM_OBJECT: u64 = BLK_OBJECT_PAGES * 4096;
 
-/// The device, through `H_FS_BLOCK`.
+/// The device, through `dev_handle()`.
 ///
 /// The ramdisk: its storage objects, mapped.
 ///
-/// A disk: a buffer lent to the NVMe driver (`DISK_PART_BUF`), a window
+/// A disk: a buffer lent to its driver (`DISK_PART_BUF`), a window
 /// onto `valid` consecutive blocks of the partition from `start`, as they
 /// are on the disk. Reads fill it `WINDOW` blocks at a time (mounting reads
 /// the log in order); a write of up to `WINDOW` blocks goes through it in
@@ -262,7 +279,7 @@ impl Disk for Blk {
 }
 
 fn blk(m: &mut Message) -> Result<(), u64> {
-    let r = call(H_FS_BLOCK, m);
+    let r = call(dev_handle(), m);
     let r = if is_err(r) { r } else { m.label };
     if is_err(r) { Err(r) } else { Ok(()) }
 }
@@ -270,7 +287,7 @@ fn blk(m: &mut Message) -> Result<(), u64> {
 /// The ramdisk's epoch: how many times it has restarted.
 fn blk_epoch() -> u64 {
     let mut hi = HandleInfo::default();
-    handle_info(H_FS_BLOCK, &mut hi);
+    handle_info(dev_handle(), &mut hi);
     hi.epoch
 }
 
@@ -339,9 +356,8 @@ fn main() {
 
 impl Fs {
     fn mount(&mut self) {
-        self.epoch = blk_epoch();
         let t0 = now_ns();
-        let r = dev_info().and_then(|(_, flags, part)| {
+        let r = self.pick().and_then(|(_, flags, part)| {
             self.persistent = flags & BLK_PERSISTENT != 0;
             self.part = part;
             self.vol.mount(&mut Blk)
@@ -350,9 +366,9 @@ impl Fs {
             if e != self.failed {
                 self.failed = e;
                 match (on_disk(), e) {
-                    (true, E_NOENT) => println!("diskfs: the disk has no kiln data partition: nothing to mount"),
+                    (true, E_NOENT) => println!("diskfs: no disk has a kiln data partition: nothing to mount"),
                     (true, E_UNSUPPORTED) => println!("diskfs: no disk: nothing to mount"),
-                    (true, _) => println!("diskfs: can't mount the kiln partition: {}", err_name(e)),
+                    (true, _) => println!("diskfs: can't mount the {}'s kiln partition: {}", disk_name(), err_name(e)),
                     (false, _) => println!("fs: can't mount the ramdisk: {}", err_name(e)),
                 }
             }
@@ -364,7 +380,7 @@ impl Fs {
         let i = self.vol.info();
         let mut place = Line::new();
         let _ = if on_disk() {
-            core::fmt::Write::write_fmt(&mut place, format_args!("the disk's kiln partition (p{})", self.part))
+            core::fmt::Write::write_fmt(&mut place, format_args!("the {}'s kiln partition (p{})", disk_name(), self.part))
         } else {
             core::fmt::Write::write_str(&mut place, "the ramdisk")
         };
@@ -387,6 +403,30 @@ impl Fs {
                 stop_text(&i)
             );
         }
+    }
+
+    /// The device to mount, and its INFO. The fs server has one; the disk
+    /// fs takes the first of its drivers whose disk has a kiln partition.
+    /// If none has, the error that says most: a disk without one (E_NOENT)
+    /// before no disk (E_UNSUPPORTED), or a driver that isn't there (E_DEAD).
+    fn pick(&mut self) -> Result<(u64, u64, u64), u64> {
+        if !on_disk() {
+            self.epoch = blk_epoch();
+            return dev_info();
+        }
+        let mut why = E_UNSUPPORTED;
+        for i in 0..DISKS.len() {
+            DISK.store(i as u64, Relaxed);
+            self.epoch = blk_epoch();
+            match dev_info() {
+                Ok(info) => return Ok(info),
+                Err(E_DEAD | E_UNSUPPORTED) => {}
+                Err(e) if why == E_UNSUPPORTED => why = e,
+                Err(_) => {}
+            }
+        }
+        DISK.store(0, Relaxed);
+        Err(why)
     }
 
     /// If the ramdisk restarted, give it back its storage, which I hold.
@@ -593,7 +633,8 @@ fn info_line(w: &mut Line, i: &Info, n: u64, mount_us: u64, adopted: u64, restar
     let _ = match n {
         0 if on_disk() => write!(
             w,
-            "volume:   disk, kiln partition p{}: {} KiB used of {} KiB, {}-byte blocks; {} segments, {} free",
+            "volume:   {}, kiln partition p{}: {} KiB used of {} KiB, {}-byte blocks; {} segments, {} free",
+            disk_name(),
             part,
             kib,
             dev().blocks * BLOCK as u64 / 1024,

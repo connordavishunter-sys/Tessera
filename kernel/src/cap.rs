@@ -20,7 +20,7 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_RNG};
+use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_RNG, TID_VBLK};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,7 +33,8 @@ pub enum Kind {
     /// `state` becomes 1 when it ends, with its exit status in `via`.
     Task,
     /// A memory object (shm.rs): `object` is its number, `badge` its size
-    /// in pages. Each one holds a reference to the object.
+    /// in pages. Each one holds a reference to the object, unless `state`
+    /// is `MEM_REVOKED`.
     Memory,
 }
 
@@ -59,6 +60,17 @@ pub struct Handle {
 
 impl Handle {
     pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0, via: 0 };
+
+    /// A memory handle that holds a reference (one `mem_revoke` hasn't
+    /// revoked).
+    pub fn holds_memory(&self) -> bool {
+        self.kind == Kind::Memory && self.state as u64 != MEM_REVOKED
+    }
+
+    /// A memory handle that `mem_revoke` revoked.
+    pub fn revoked(&self) -> bool {
+        self.kind == Kind::Memory && self.state as u64 == MEM_REVOKED
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -99,9 +111,10 @@ pub const EP_DISK: usize = 6;
 pub const EP_NAMES: usize = 7;
 pub const EP_DISKFS: usize = 8;
 pub const EP_RNG: usize = 9;
+pub const EP_VBLK: usize = 10;
 /// Endpoints from here on are made at run time (`ep_create`).
-pub const BOOT_EPS: usize = 10;
-pub const MAX_ENDPOINTS: usize = 64;
+pub const BOOT_EPS: usize = 11;
+pub const MAX_ENDPOINTS: usize = 65;
 
 const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_CONSOLE, &PROTO_CONSOLE),
@@ -114,6 +127,7 @@ const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
     ep(TID_NAMES, &PROTO_NAMES),
     ep(TID_DISKFS, &PROTO_FS),
     ep(TID_RNG, &PROTO_RNG),
+    ep(TID_VBLK, &PROTO_DISK),
 ];
 
 static ENDPOINTS: KCell<[Endpoint; MAX_ENDPOINTS]> = KCell::new({
@@ -281,10 +295,11 @@ const MANIFEST: &[Grant] = &[
         badge: BADGE_INIT,
     },
     Grant { tid: TID_INIT, slot: H_INIT_FS, kind: Kind::Client, ep: EP_FS, rights: R_CALL | R_GRANT, badge: fs::ROOT as u64 },
-    // The disk fs owns its endpoint, may read and write the disk's kiln
-    // partition (and only that: the right is for the PART labels, and the
-    // driver writes nowhere else), and write to the console. glaze gets
-    // its root directory, which it shows as /disk.
+    // The disk fs owns its endpoint, may read and write the kiln partition
+    // of either disk (and only that: the right is for the PART labels, and
+    // the drivers write nowhere else), and write to the console. glaze gets
+    // its root directory, which it shows as /disk; init gets it read-only,
+    // to start programs from /disk/bin.
     Grant { tid: TID_DISKFS, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISKFS, rights: R_RECV | R_MINT, badge: 0 },
     Grant {
         tid: TID_DISKFS,
@@ -294,12 +309,25 @@ const MANIFEST: &[Grant] = &[
         rights: R_CALL | R_DISK_WRITE,
         badge: BADGE_DISKFS,
     },
+    Grant {
+        tid: TID_DISKFS,
+        slot: H_FS_VBLK,
+        kind: Kind::Client,
+        ep: EP_VBLK,
+        rights: R_CALL | R_DISK_WRITE,
+        badge: BADGE_DISKFS,
+    },
     Grant { tid: TID_DISKFS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_DISKFS },
     shell(8, EP_DISKFS, R_CALL | R_GRANT | R_TRACE | R_FS_WRITE, fs::ROOT as u64),
+    Grant { tid: TID_INIT, slot: H_INIT_DISK, kind: Kind::Client, ep: EP_DISKFS, rights: R_CALL, badge: fs::ROOT as u64 },
     // The virtio entropy driver owns its endpoint (its interrupt arrives
     // there); glaze may read from it and run its self-test.
     Grant { tid: TID_RNG, slot: H_SERVICE, kind: Kind::Owner, ep: EP_RNG, rights: R_RECV | R_MINT, badge: 0 },
     shell(9, EP_RNG, R_CALL | R_TRACE, BADGE_GLAZE),
+    // The virtio block driver: as the NVMe driver.
+    Grant { tid: TID_VBLK, slot: H_SERVICE, kind: Kind::Owner, ep: EP_VBLK, rights: R_RECV | R_MINT, badge: 0 },
+    Grant { tid: TID_VBLK, slot: H_VBLK_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_VBLK },
+    shell(10, EP_VBLK, R_CALL | R_TRACE, BADGE_GLAZE),
 ];
 
 /// Shell handle `i` (`INIT_GRANTS[i]`): what glaze gets, held by init with
@@ -320,7 +348,7 @@ pub fn install_handles(tid: usize) {
     }
     for (i, h) in t.spawn_handles.iter().enumerate().filter(|(_, h)| h.kind != Kind::Free) {
         t.handles[i + 1] = *h;
-        if h.kind == Kind::Memory {
+        if h.holds_memory() {
             crate::shm::hold(h.object as usize); // the copy is a reference
         }
     }
@@ -344,7 +372,7 @@ pub fn get(tid: usize, h: u64) -> Option<Handle> {
 /// Empty slot `h` (a memory handle gives up its reference).
 pub fn free(tid: usize, h: u64) {
     let slot = &mut task::k().tasks[tid].handles[h as usize];
-    if slot.kind == Kind::Memory {
+    if slot.holds_memory() {
         crate::shm::release(slot.object as usize);
     }
     *slot = Handle::FREE;
@@ -440,6 +468,9 @@ pub fn check_pass(tid: usize, msg: &Message) -> Result<(), u64> {
         if hd.rights as u64 & R_GRANT == 0 {
             return Err(E_PERM);
         }
+        if hd.revoked() {
+            return Err(E_DEAD);
+        }
     }
     Ok(())
 }
@@ -460,10 +491,17 @@ pub fn transfer(from: usize, to: usize, msg: &mut Message, reply: Option<Handle>
     }
     for slot in msg.handles.iter_mut().filter(|h| **h != 0) {
         let hd = task::k().tasks[from].handles[*slot as usize];
-        if hd.kind == Kind::Memory {
+        // Revoked while the sender waited (it was checked before): it
+        // arrives revoked, holding nothing.
+        let state = if hd.holds_memory() {
             crate::shm::hold(hd.object as usize);
-        }
-        *slot = put(to, Handle { state: 0, ..hd }) as u32;
+            0
+        } else if hd.revoked() {
+            MEM_REVOKED as u8
+        } else {
+            0
+        };
+        *slot = put(to, Handle { state, ..hd }) as u32;
     }
     Ok(reply.map_or(0, |r| put(to, r)))
 }
@@ -493,6 +531,9 @@ pub fn dup(tid: usize, h: u64, rights: u64) -> u64 {
     if !matches!(hd.kind, Kind::Client | Kind::Memory) {
         return E_BADHANDLE;
     }
+    if hd.revoked() {
+        return E_DEAD;
+    }
     let new = Handle { rights: hd.rights & rights as u16, state: 0, ..hd };
     match alloc(tid, new) {
         Some(slot) => {
@@ -513,19 +554,47 @@ pub fn mem_create(tid: usize, pages: u64) -> u64 {
     }
     match crate::shm::create(tid, pages) {
         Ok(i) => {
-            let rights = (R_GRANT | abi::R_MEM_WRITE) as u16;
+            let rights = (R_GRANT | R_MEM_WRITE | R_MEM_REVOKE) as u16;
             put(tid, Handle { kind: Kind::Memory, rights, object: i as u16, badge: pages, state: 0, via: 0 })
         }
         Err(e) => e,
     }
 }
 
-/// Map the object behind memory handle `h` into `tid`.
-pub fn mem_map(tid: usize, h: u64) -> u64 {
+/// Map pages `first..first + pages` of the object behind memory handle `h`
+/// into `tid`.
+pub fn mem_map(tid: usize, h: u64, first: u64, pages: u64) -> u64 {
     match get(tid, h) {
+        Some(hd) if hd.revoked() => E_DEAD,
         Some(hd) if hd.kind == Kind::Memory => {
-            crate::shm::map(tid, hd.object as usize, hd.rights as u64 & abi::R_MEM_WRITE != 0)
+            crate::shm::map(tid, hd.object as usize, first, pages, hd.rights as u64 & R_MEM_WRITE != 0)
         }
         _ => E_BADHANDLE,
     }
+}
+
+/// Take the object behind memory handle `h` back from everyone but `tid`:
+/// unmap it from every other task, and revoke every other handle to it, in
+/// any table, `tid`'s own included. Returns the mappings taken back.
+/// (Memory handles are never kept for a restart, so the tables hold them
+/// all.)
+pub fn mem_revoke(tid: usize, h: u64) -> u64 {
+    let hd = match get(tid, h) {
+        Some(hd) if hd.revoked() => return E_DEAD,
+        Some(hd) if hd.kind == Kind::Memory => hd,
+        _ => return E_BADHANDLE,
+    };
+    if hd.rights as u64 & R_MEM_REVOKE == 0 {
+        return E_PERM;
+    }
+    let obj = hd.object as usize;
+    for (other, t) in task::k().tasks.iter_mut().enumerate() {
+        for (slot, x) in t.handles.iter_mut().enumerate() {
+            if x.holds_memory() && x.object as usize == obj && !(other == tid && slot as u64 == h) {
+                x.state = MEM_REVOKED as u8;
+                crate::shm::release(obj); // never the last: `h` holds one
+            }
+        }
+    }
+    crate::shm::revoke_maps(obj, tid)
 }

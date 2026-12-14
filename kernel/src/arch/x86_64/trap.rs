@@ -3,8 +3,6 @@
 use crate::arch::{self, IRQ_BASE, TIMER_VECTOR};
 use crate::{syscall, task};
 
-core::arch::global_asm!(include_str!("trap.s"));
-
 /// Register state pushed by `isr_common` (+ the CPU's interrupt frame).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -34,6 +32,20 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
+/// The system call ABI (see `abi`): rax = number, rdi/rsi/rdx = arguments,
+/// result in rax.
+impl TrapFrame {
+    pub fn syscall_nr(&self) -> u64 {
+        self.rax
+    }
+    pub fn syscall_args(&self) -> (u64, u64, u64) {
+        (self.rdi, self.rsi, self.rdx)
+    }
+    pub fn set_syscall_result(&mut self, v: u64) {
+        self.rax = v;
+    }
+}
+
 const EXCEPTIONS: [&str; 32] = [
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range",
     "invalid opcode", "device not available", "double fault", "coprocessor overrun",
@@ -45,7 +57,7 @@ const EXCEPTIONS: [&str; 32] = [
 ];
 
 #[unsafe(no_mangle)]
-extern "C" fn trap_handler(f: &mut TrapFrame) {
+pub extern "C" fn trap_handler(f: &mut TrapFrame) {
     arch::clac_on_entry();
     match f.vector {
         0..=31 => exception(f),

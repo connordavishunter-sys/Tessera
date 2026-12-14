@@ -511,7 +511,7 @@ const PROGRAMS: [&str; 5] = ["console", "ping", "glaze", "filter", "wasm"];
 
 fn pie_dir() -> std::path::PathBuf {
     let dir = std::env::var("KX_PIE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/target/x86_64-unknown-none/release")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/target/x86_64-unknown-linux-gnu/release")
     });
     assert!(dir.join("glaze").exists(), "{} has no user programs: run `make user` first", dir.display());
     dir

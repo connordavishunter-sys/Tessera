@@ -1,7 +1,7 @@
 //! ACPI: runs the firmware's AML with uACPI (third_party/uacpi), for power
 //! off, the power button, the lid, AC and batteries.
 //!
-//! This file is uACPI's "kernel API": memory (a heap from `mem_alloc`),
+//! This file is uACPI's "kernel API": memory (ulib's heap, on `mem_alloc`),
 //! firmware memory (`phys_map`), I/O ports (`port_io`), PCI configuration
 //! space by address, the SCI (a level-triggered IRQ, arriving on its
 //! endpoint, acknowledged with `irq_done`), time, and deferred work, run
@@ -104,7 +104,6 @@ fn status(st: u32) -> &'static str {
 /// The server's state. Single-threaded: uACPI calls back into it only from
 /// inside calls this task makes.
 struct State {
-    heap: Heap,
     /// Firmware memory mapped so far: (physical start, end, address).
     maps: [(u64, u64, u64); 128],
     nmaps: usize,
@@ -122,7 +121,6 @@ struct State {
 }
 
 static mut STATE: State = State {
-    heap: Heap::new(),
     maps: [(0, 0, 0); 128],
     nmaps: 0,
     sci: None,
@@ -141,101 +139,18 @@ fn st() -> &'static mut State {
 }
 
 // ---------------------------------------------------------------------------
-// The heap: power-of-two size classes up to 2 KiB carved from 64 KiB
-// chunks, and whole pages above that, each with a free list. Memory comes
-// from mem_alloc, which only grows: nothing goes back to the kernel.
+// uACPI's memory: ulib's heap (size classes up to 2 KiB, whole pages above,
+// on mem_alloc). uACPI says the size again when it frees (UACPI_SIZED_FREES),
+// which is what the heap needs; blocks are aligned as malloc's would be.
 // ---------------------------------------------------------------------------
 
-const CLASSES: usize = 8; // 16 .. 2048 bytes
-const CHUNK: u64 = 64 * 1024;
-const MAX_RUN_PAGES: usize = 64;
-
-struct Heap {
-    free: [u64; CLASSES],
-    /// Free page runs by page count (1 .. MAX_RUN_PAGES).
-    runs: [u64; MAX_RUN_PAGES + 1],
-    /// The rest of the current chunk.
-    bump: u64,
-    bump_end: u64,
-    /// Bytes handed out and not freed, and pages got from the kernel.
-    in_use: u64,
-    pages: u64,
+fn uacpi_layout(size: usize) -> core::alloc::Layout {
+    core::alloc::Layout::from_size_align(size.max(1), 16).unwrap()
 }
 
-impl Heap {
-    const fn new() -> Heap {
-        Heap { free: [0; CLASSES], runs: [0; MAX_RUN_PAGES + 1], bump: 0, bump_end: 0, in_use: 0, pages: 0 }
-    }
-
-    fn more(&mut self, pages: u64) -> Option<u64> {
-        let va = mem_alloc(pages);
-        if is_err(va) {
-            return None;
-        }
-        self.pages += pages;
-        Some(va)
-    }
-
-    fn class(size: usize) -> usize {
-        (size.max(16).next_power_of_two().trailing_zeros() - 4) as usize
-    }
-
-    fn alloc(&mut self, size: usize) -> *mut u8 {
-        let p = if size <= 2048 {
-            let c = Self::class(size);
-            let block = 16u64 << c;
-            if self.free[c] != 0 {
-                let p = self.free[c];
-                self.free[c] = unsafe { *(p as *const u64) };
-                p
-            } else {
-                if self.bump + block > self.bump_end {
-                    let Some(va) = self.more(CHUNK / 4096) else { return core::ptr::null_mut() };
-                    (self.bump, self.bump_end) = (va, va + CHUNK);
-                }
-                let p = self.bump;
-                self.bump += block;
-                p
-            }
-        } else {
-            let pages = size.div_ceil(4096);
-            if pages <= MAX_RUN_PAGES && self.runs[pages] != 0 {
-                let p = self.runs[pages];
-                self.runs[pages] = unsafe { *(p as *const u64) };
-                p
-            } else {
-                match self.more(pages as u64) {
-                    Some(p) => p,
-                    None => return core::ptr::null_mut(),
-                }
-            }
-        };
-        self.in_use += Self::rounded(size) as u64;
-        p as *mut u8
-    }
-
-    fn rounded(size: usize) -> usize {
-        if size <= 2048 { 16 << Self::class(size) } else { size.div_ceil(4096) * 4096 }
-    }
-
-    fn free(&mut self, p: *mut u8, size: usize) {
-        if p.is_null() {
-            return;
-        }
-        let p = p as u64;
-        self.in_use -= Self::rounded(size) as u64;
-        if size <= 2048 {
-            let c = Self::class(size);
-            unsafe { *(p as *mut u64) = self.free[c] };
-            self.free[c] = p;
-        } else {
-            let pages = size.div_ceil(4096);
-            if pages <= MAX_RUN_PAGES {
-                unsafe { *(p as *mut u64) = self.runs[pages] };
-                self.runs[pages] = p;
-            } // bigger runs are rare (whole tables): kept, not reused
-        }
-    }
+/// Bytes uACPI holds now (its namespace, tables and the like).
+fn heap_in_use() -> usize {
+    ulib::heap::stats().in_use
 }
 
 // ---------------------------------------------------------------------------
@@ -391,12 +306,14 @@ io_rw!(uacpi_kernel_io_read32, uacpi_kernel_io_write32, u32, 4);
 
 #[unsafe(no_mangle)]
 extern "C" fn uacpi_kernel_alloc(size: usize) -> *mut c_void {
-    st().heap.alloc(size) as *mut c_void
+    unsafe { ulib::alloc::alloc::alloc(uacpi_layout(size)) as *mut c_void }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn uacpi_kernel_free(p: *mut c_void, size: usize) {
-    st().heap.free(p as *mut u8, size)
+    if !p.is_null() {
+        unsafe { ulib::alloc::alloc::dealloc(p as *mut u8, uacpi_layout(size)) }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -420,7 +337,8 @@ extern "C" fn uacpi_kernel_sleep(msec: u64) {
 // aren't there just lets its timeout pass (at most a second).
 #[unsafe(no_mangle)]
 extern "C" fn uacpi_kernel_create_semaphore(units: u32) -> *mut c_void {
-    let p = st().heap.alloc(8) as *mut u64;
+    // Null if there's no memory, which uACPI handles (a Box would panic).
+    let p = unsafe { ulib::alloc::alloc::alloc(core::alloc::Layout::new::<u64>()) } as *mut u64;
     if !p.is_null() {
         unsafe { *p = units as u64 };
     }
@@ -429,7 +347,9 @@ extern "C" fn uacpi_kernel_create_semaphore(units: u32) -> *mut c_void {
 
 #[unsafe(no_mangle)]
 extern "C" fn uacpi_kernel_free_semaphore(h: *mut c_void) {
-    st().heap.free(h as *mut u8, 8)
+    if !h.is_null() {
+        unsafe { ulib::alloc::alloc::dealloc(h as *mut u8, core::alloc::Layout::new::<u64>()) }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -673,7 +593,7 @@ fn report_line(n: usize, out: &mut Line) -> bool {
             out,
             "acpi: uACPI 7.0.0, DSDT and {} SSDTs, {} KiB of memory, SCI {} times ({} interrupts), {} notifications",
             info.ssdts,
-            s.heap.in_use / 1024,
+            heap_in_use() / 1024,
             s.sci_count,
             sci_irqs(),
             info.notifications
@@ -864,7 +784,7 @@ fn main() {
         let ms = (now_ns() - t0) / 1_000_000;
         let s = st();
         let mut line = Line::new();
-        let _ = write!(line, "acpi: ready: DSDT and {} SSDTs in {} ms, {} KiB, ", info.ssdts, ms, s.heap.in_use / 1024);
+        let _ = write!(line, "acpi: ready: DSDT and {} SSDTs in {} ms, {} KiB, ", info.ssdts, ms, heap_in_use() / 1024);
         let _ = match s.sci {
             Some((irq, _, _)) => write!(line, "SCI on IRQ {}", irq),
             None => write!(line, "no SCI"),

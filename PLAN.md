@@ -7,24 +7,35 @@ times, update the README.
 
 ## Before the GUI
 
-1. **virtio library** (`user/`). Modern virtio-pci only (`disable-legacy=on`):
+1. **virtio library** (`user/`). *Done.* Modern virtio-pci only (`disable-legacy=on`):
    capability parsing, feature negotiation, split virtqueues in DMA memory,
    and an MSI-X vector per queue. First device: virtio-rng (one queue).
 2. **virtio-blk, and programs on disk.** A block driver speaking the same
    protocol as nvme, so fs and `/disk` run on either. It becomes the
    default test disk. Then step 2 of the current work: init mounts `/disk`
    and prefers `/disk/bin`, falling back to the initial ramdisk. Fonts and
-   icons will need more room than the ramdisk's ~2.5 MB.
-3. **FPU/SSE in user programs.** The kernel saves and restores FPU state
-   (XSAVE) on task switches. The user targets are no longer soft-float.
-   Blending, scaling and font rasterising need it.
-4. **A user heap.** A global allocator in ulib on top of `mem_alloc`, so
-   programs can use `alloc` (`Vec`, `Box`).
-5. **Shared memory for surfaces.** Objects far larger than 1 MiB (a
-   1920×1080 32-bit surface is 8 MiB, and double buffering doubles that),
-   more objects and mappings per task, mapping part of an object, and
-   taking a mapping back from a task (for a client that dies or a buffer
-   that is resized).
+   icons will need more room than the ramdisk's ~2.5 MB. *Done:* `vblk`
+   and `nvme` share `ulib::disk`; the disk fs takes the virtio disk's kiln
+   partition before the NVMe one's; `make run` keeps a virtio disk in
+   `build/disk.img`.
+3. **FPU/SSE in user programs.** *Done.* The kernel saves and restores FPU
+   state (XSAVE with x87, SSE and AVX; FXSAVE on CPUs without it) on task
+   switches, lazily: only when a different user task runs. The user
+   programs are built for `x86_64-unknown-linux-gnu` without `std` (the
+   stable hard-float target), with ulib supplying the memory functions;
+   uACPI's C is no longer general-registers-only. Blending, scaling and
+   font rasterising need it.
+4. **A user heap.** *Done.* A global allocator in ulib on top of
+   `mem_alloc`, so programs can use `alloc` (`Vec`, `Box`): `abi::heap`
+   (size classes up to 2 KiB, page runs above, host-tested), which the
+   ACPI server now uses for uACPI too. A panic exits with status 101.
+5. **Shared memory for surfaces.** *Done.* Objects of up to 64 MiB (their
+   frames listed in pages of their own), 32 mappings and 32 live objects a
+   task (256 in the system), `mem_map(h, first, pages)` for part of an
+   object, placed first-fit in an 8 GiB window with a 2 MiB guard after
+   each, and `mem_revoke` (the `REVOKE` right) to take an object back:
+   other tasks' mappings go and their handles are revoked. Not done:
+   resizing in place, and a limit on the memory objects hold (step 7).
 6. **Waiting on several sources at once.** One wait across endpoints,
    notifications and timers, or notifications a task can collect in one
    call. A display server waits on input, clients and frame ticks
@@ -33,26 +44,25 @@ times, update the README.
    tasks (22 spawned), run-time endpoints (55), handles per task (48),
    shared-memory objects (64), and program size (1 MiB). Count each
    spawned task's memory against a limit.
-8. **SMP** (QEMU `-smp`). Start the other CPUs, lock the kernel's tables,
-   flush TLBs across CPUs (shootdowns), and give each CPU its own run
-   queue or a shared one. This is the biggest kernel change, and it gets
-   harder with each feature.
-9. **Threads within a task.** Several schedulable contexts sharing one
+8. **Threads within a task.** Several schedulable contexts sharing one
    address space and one handle table: a render thread beside the event
-   loop.
-10. **Lifecycle cleanup.**
-    - Task handles that can be passed, so a session manager can end apps.
-    - A restart backoff for crash loops.
-    - The name server keeping its registrations across a restart, or init
-      re-registering its services.
-11. **virtio-input.** Keyboard (all keys, layouts), mouse and tablet
+   loop. Even on one CPU, ulib's heap then needs a lock, since a thread
+   can be preempted mid-allocation.
+9. **Lifecycle cleanup.**
+   - Task handles that can be passed, so a session manager can end apps.
+   - A restart backoff for crash loops.
+   - The name server keeping its registrations across a restart, or init
+     re-registering its services.
+10. **virtio-input.** Keyboard (all keys, layouts), mouse and tablet
     events, through an input server that clients subscribe to.
-12. **virtio-gpu (2D).** Mode setting, resources backed by shared memory,
+11. **virtio-gpu (2D).** Mode setting, resources backed by shared memory,
     and a transfer and flush per damaged rectangle.
-13. **Frame timing and wall-clock time.** A reliable ~60 Hz tick (or the
+12. **Frame timing and wall-clock time.** A reliable ~60 Hz tick (or the
     device's vsync), and the date and time from the CMOS RTC.
 
 Helpful along the way, not blocking:
+- a disk in user mode (`make run-um`): a file on the host as the disk, so
+  `/disk` and programs on disk work there too;
 - rename and timestamps in the file system;
 - 9p sharing with the host, to push in builds and assets without a new
   image;
@@ -63,9 +73,23 @@ virtio-net isn't needed for the GUI; it can go before or after.
 
 ## The GUI
 
-14. **Compositor / display server.** Owns virtio-gpu and the input server.
+13. **Compositor / display server.** Owns virtio-gpu and the input server.
     Clients draw into shared surfaces and send damage; it composes,
     flushes, and routes input to the focused window.
-15. **Toolkit.** Font rendering (from the DejaVu font already used by the
+14. **Toolkit.** Font rendering (from the DejaVu font already used by the
     console), basic widgets, and an event loop on top of step 6.
-16. **A terminal running glaze**, the first real app.
+15. **A terminal running glaze**, the first real app.
+
+## Later, optional
+
+SMP is not needed for the GUI: one core composes and flushes a 1080p
+frame at 60 Hz comfortably. It waits until after the GUI, or for good.
+Meanwhile new kernel code keeps it cheap to add later: state lives in the
+kernel's tables rather than scattered globals, the current task is reached
+through one accessor, and code takes a lock rather than relying on
+interrupts being off where either would do.
+
+- **SMP** (QEMU `-smp`). Start the other CPUs, lock the kernel's tables,
+  flush TLBs across CPUs (shootdowns), and give each CPU its own run queue
+  or a shared one. This is the biggest kernel change, and it gets harder
+  with each feature.

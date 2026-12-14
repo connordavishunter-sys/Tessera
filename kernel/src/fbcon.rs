@@ -24,6 +24,7 @@ const MAX_COLS: usize = 480;
 const MAX_ROWS: usize = 135;
 const BG: u32 = 0x101820;
 const LOG: u8 = 0;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 const PANIC: u8 = 1;
 const COLORS: [u32; 2] = [0xC8C8C8, 0xF14C4C];
 
@@ -97,6 +98,7 @@ pub fn release() {
 
 /// For the panic handler: take the screen back, show the log so far, and
 /// draw what follows in red.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // the panic handler's
 pub fn take_over() {
     let c = CON.get();
     c.color = PANIC;

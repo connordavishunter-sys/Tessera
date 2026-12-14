@@ -16,7 +16,7 @@ use crate::cap::{self, Handle, Kind};
 use crate::mm::{self, PAGE, PTE_DEVICE, PTE_U, PTE_W, PTE_WC};
 use crate::task::{self, MAX_TASKS, State};
 use crate::trace;
-use crate::trap::TrapFrame;
+use crate::arch::TrapFrame;
 use abi::*;
 use core::mem::size_of;
 
@@ -24,9 +24,9 @@ const MSG_SIZE: u64 = size_of::<Message>() as u64;
 
 pub fn dispatch(f: &mut TrapFrame) {
     task::k().syscalls += 1;
-    let (a, b, c) = (f.rdi, f.rsi, f.rdx);
-    let (nr, cur) = (f.rax, task::current());
-    f.rax = match nr {
+    let (a, b, c) = f.syscall_args();
+    let (nr, cur) = (f.syscall_nr(), task::current());
+    let ret = match nr {
         SYS_SEND => send(a, b, c, false),
         SYS_CALL => send(a, b, c, true),
         SYS_RECV => recv(a, b, c),
@@ -45,8 +45,9 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_HANDLE_DUP => cap::dup(task::current(), a, b),
         SYS_HANDLE_CLOSE => handle_close(a),
         SYS_MEM_CREATE => cap::mem_create(task::current(), a),
-        SYS_MEM_MAP => cap::mem_map(task::current(), a),
+        SYS_MEM_MAP => cap::mem_map(task::current(), a, b, c),
         SYS_MEM_UNMAP => crate::shm::unmap(task::current(), a),
+        SYS_MEM_REVOKE => cap::mem_revoke(task::current(), a),
         SYS_HANDLE_INFO => handle_info(a, b),
         SYS_TRACE => trace_ctl(a, b),
         SYS_TRACE_READ => trace_read(a, b, c),
@@ -72,10 +73,11 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_INITRD_READ => initrd_read(a, b, c),
         _ => E_INVAL,
     };
+    f.set_syscall_result(ret);
     // A verbose kernel log names every system call the kernel refused for
     // lack of a right, the protocol checks' included. (A server's own
     // refusals travel in its reply message, so they aren't counted.)
-    if abi::config::KERNEL_LOG_VERBOSE && f.rax == E_PERM {
+    if abi::config::KERNEL_LOG_VERBOSE && ret == E_PERM {
         let what = match nr {
             SYS_SEND => "send",
             SYS_CALL => "call",
@@ -93,12 +95,15 @@ fn cur_pml4() -> u64 {
 }
 
 /// Copy a `T` from user memory in the *current* address space. These two
-/// functions are the only places the kernel touches user pages (SMAP).
+/// functions are the main places the kernel touches user pages (SMAP); each
+/// such access goes through `arch::user_addr`, where user mode finds the
+/// task's memory (on x86_64 it is the address itself).
 fn read_user<T: Copy>(ptr: u64) -> Option<T> {
     if !mm::user_range_ok(cur_pml4(), ptr, size_of::<T>() as u64, false) {
         return None;
     }
-    Some(arch::user_access(|| unsafe { core::ptr::read_unaligned(ptr as *const T) }))
+    let p = arch::user_addr(ptr) as *const T;
+    Some(arch::user_access(|| unsafe { core::ptr::read_unaligned(p) }))
 }
 
 /// Copy `v` to user memory in the *current* address space.
@@ -106,7 +111,8 @@ fn write_user<T: Copy>(ptr: u64, v: T) -> bool {
     if !mm::user_range_ok(cur_pml4(), ptr, size_of::<T>() as u64, true) {
         return false;
     }
-    arch::user_access(|| unsafe { core::ptr::write_unaligned(ptr as *mut T, v) });
+    let p = arch::user_addr(ptr) as *mut T;
+    arch::user_access(|| unsafe { core::ptr::write_unaligned(p, v) });
     true
 }
 
@@ -490,8 +496,8 @@ fn power(op: u64) -> u64 {
         return E_PERM;
     }
     match op {
-        POWER_RESET => crate::power::reset(),
-        POWER_OFF => crate::power::power_off(),
+        POWER_RESET => arch::power::reset(),
+        POWER_OFF => arch::power::power_off(),
         _ => E_INVAL,
     }
 }
@@ -556,7 +562,7 @@ fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
         if !mm::user_range_ok(cur_pml4(), uptr + done, n as u64, true) {
             return E_FAULT;
         }
-        let dst = (uptr + done) as *mut u8;
+        let dst = arch::user_addr(uptr + done) as *mut u8;
         arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, n) });
         done += n as u64;
         if n < want {
@@ -794,6 +800,7 @@ fn spawn(uptr: u64) -> u64 {
             Kind::Client if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
             Kind::Client => {}
             Kind::Memory if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
+            Kind::Memory if hd.revoked() => return E_DEAD,
             // The kernel would have to keep the object for the restarts.
             Kind::Memory if restart => return E_INVAL,
             Kind::Memory => {}
@@ -812,7 +819,7 @@ fn spawn(uptr: u64) -> u64 {
     if !cap::reserve(cur, 1) {
         return E_NOSPACE; // no room for the task handle
     }
-    let img = unsafe { core::slice::from_raw_parts(a.image as *const u8, a.image_len as usize) };
+    let img = unsafe { core::slice::from_raw_parts(arch::user_addr(a.image) as *const u8, a.image_len as usize) };
     match task::spawn_task(cur, &a, img) {
         Ok(tid) => {
             let serial = task::k().tasks[tid].handle_serial;
@@ -882,8 +889,8 @@ fn task_args(buf: u64, len: u64) -> u64 {
         if !mm::user_range_ok(cur_pml4(), buf, n as u64, true) {
             return E_FAULT;
         }
-        let src = t.args.as_ptr();
-        arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, buf as *mut u8, n) });
+        let (src, dst) = (t.args.as_ptr(), arch::user_addr(buf) as *mut u8);
+        arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, dst, n) });
     }
     t.args_len as u64
 }
@@ -899,7 +906,7 @@ fn initrd_read(offset: u64, buf: u64, len: u64) -> u64 {
     if !mm::user_range_ok(cur_pml4(), buf, n as u64, true) {
         return E_FAULT;
     }
-    let src = img[start..].as_ptr();
-    arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, buf as *mut u8, n) });
+    let (src, dst) = (img[start..].as_ptr(), arch::user_addr(buf) as *mut u8);
+    arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, dst, n) });
     n as u64
 }

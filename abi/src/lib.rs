@@ -16,6 +16,7 @@ pub mod time;
 pub mod kx;
 pub mod fs;
 pub mod gpt;
+pub mod heap;
 pub mod nvme;
 pub mod virtio;
 
@@ -224,25 +225,38 @@ pub const SYS_TASK_ARGS: u64 = 35;
 /// without one). Anyone may read it: it holds only what the build put there.
 pub const SYS_INITRD_READ: u64 = 36;
 /// `mem_create(pages)`: a memory object of `pages` zeroed pages (at most
-/// `MEM_MAX_PAGES`; a task may have `MEM_OBJECTS` alive), and a handle to it (`HANDLE_MEMORY`, with `R_GRANT`
-/// and `R_MEM_WRITE`). Pass the handle in a message, or `handle_dup` it
-/// without `R_MEM_WRITE` to share it read-only; the pages are freed when
-/// the last handle and the last mapping are gone.
+/// `MEM_MAX_PAGES`; a task may have `MEM_OBJECTS` alive), and a handle to
+/// it (`HANDLE_MEMORY`, with `R_GRANT`, `R_MEM_WRITE` and `R_MEM_REVOKE`).
+/// Pass the handle in a message, or `handle_dup` it without `R_MEM_WRITE`
+/// to share it read-only; the pages are freed when the last handle and the
+/// last mapping are gone.
 pub const SYS_MEM_CREATE: u64 = 37;
-/// `mem_map(h)`: map the memory object behind `h` into the caller (in its
-/// own 4 GiB shared-memory window), writable only with `R_MEM_WRITE`, and
-/// never executable. Returns the address. A task may have up to
-/// `MEM_MAPS` mappings.
+/// `mem_map(h, first, pages)`: map pages `first..first + pages` of the
+/// memory object behind `h` (`pages` 0: to its end) into the caller, in its
+/// shared-memory window, writable only with `R_MEM_WRITE`, and never
+/// executable. Returns the address. A task may have up to `MEM_MAPS`
+/// mappings; at least `MEM_GUARD` unmapped bytes follow each one.
 pub const SYS_MEM_MAP: u64 = 38;
 /// `mem_unmap(va)`: remove the mapping `mem_map` returned at `va`.
 pub const SYS_MEM_UNMAP: u64 = 39;
-/// Largest memory object: 1 MiB.
-pub const MEM_MAX_PAGES: u64 = 256;
+/// `mem_revoke(h)`: take the memory object behind `h` back from everyone
+/// else (needs `R_MEM_REVOKE`). Every mapping of it in another task goes
+/// (touching one then faults), and every other handle to it, in any table,
+/// the caller's included, is revoked: it stays in its slot, holds no
+/// reference, and mapping, copying or passing it fails with `E_DEAD`.
+/// Returns how many mappings were taken back.
+pub const SYS_MEM_REVOKE: u64 = 40;
+/// Largest memory object: 64 MiB (a 3840x2160 32-bit surface is 32).
+pub const MEM_MAX_PAGES: u64 = 16384;
 /// Mappings a task may hold at once.
-pub const MEM_MAPS: usize = 8;
+pub const MEM_MAPS: usize = 32;
 /// Objects a task may have made that are still alive (`mem_create` then
 /// fails with `E_FULL`).
-pub const MEM_OBJECTS: usize = 8;
+pub const MEM_OBJECTS: usize = 32;
+/// Unmapped space after each mapping, so running off its end faults.
+pub const MEM_GUARD: u64 = 2 << 20;
+/// `HandleInfo::state` of a memory handle that `mem_revoke` revoked.
+pub const MEM_REVOKED: u64 = 1;
 /// Most a task can get from `mem_alloc`.
 pub const HEAP_MAX: u64 = 64 << 20;
 pub const POWER_RESET: u64 = 0;
@@ -561,6 +575,8 @@ pub const R_GRANT: u64 = 1 << 4;
 pub const R_TRACE: u64 = 1 << 5;
 /// A memory handle's: may map the object writable.
 pub const R_MEM_WRITE: u64 = 1 << 8;
+/// A memory handle's: may take the object back from everyone (`mem_revoke`).
+pub const R_MEM_REVOKE: u64 = 1 << 9;
 /// All protocol rights (the high 8 bits).
 pub const R_PROTOCOL: u64 = 0xFF00;
 /// Rights a client handle can have (what `handle_mint` accepts).
@@ -736,10 +752,13 @@ pub const H_FS: u64 = 12;
 /// glaze's handle to the ramdisk (`PROTO_BLOCK`), without the write right.
 pub const H_BLOCK: u64 = 13;
 /// The fs server's handles: its block device, and the console (WRITE).
-/// The disk fs (the same program, as task `diskfs`) has the same slots;
-/// its device is the NVMe driver's kiln partition (`PROTO_DISK`).
+/// The disk fs (the same program, as task `diskfs`) has the same slots,
+/// with the NVMe driver (`PROTO_DISK`) in `H_FS_BLOCK`, and the virtio
+/// block driver in `H_FS_VBLK`: it uses the first of the two, virtio
+/// first, whose disk has a kiln data partition.
 pub const H_FS_BLOCK: u64 = 2;
 pub const H_FS_CONSOLE: u64 = 3;
+pub const H_FS_VBLK: u64 = 4;
 /// glaze's handle to the NVMe driver (`PROTO_DISK`).
 pub const H_DISK: u64 = 14;
 /// The NVMe driver's handle to the console (WRITE).
@@ -752,6 +771,10 @@ pub const H_DISKFS: u64 = 16;
 pub const H_RNG: u64 = 17;
 /// glaze's handle to the time service (`PROTO_TIME`), with SET.
 pub const H_TIME: u64 = 18;
+/// glaze's handle to the virtio block driver (`PROTO_DISK`).
+pub const H_VBLK: u64 = 19;
+/// The virtio block driver's handle to the console (WRITE).
+pub const H_VBLK_CONSOLE: u64 = 2;
 /// The name server's handle to the console (WRITE).
 pub const H_NAMES_CONSOLE: u64 = 2;
 /// init's handles: the console and the name server (both to hand on to
@@ -764,7 +787,10 @@ pub const H_INIT_FS: u64 = 3;
 /// names them with an `@`, as `INIT_GRANTS` lists them.
 pub const H_INIT_SHELL: u64 = 4;
 /// The shell's handles in init's table, from `H_INIT_SHELL` on, by name.
-pub const INIT_GRANTS: [&str; 10] = ["console", "edu", "usb", "acpi", "fs", "block", "disk", "names", "diskfs", "rng"];
+pub const INIT_GRANTS: [&str; 11] = ["console", "edu", "usb", "acpi", "fs", "block", "disk", "names", "diskfs", "rng", "vblk"];
+/// After them, init's own handle to the disk volume's root directory,
+/// read-only: it starts programs from `/disk/bin` when they are there.
+pub const H_INIT_DISK: u64 = H_INIT_SHELL + INIT_GRANTS.len() as u64;
 /// The filters by name, with glaze's handle to each.
 pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
 
@@ -789,6 +815,8 @@ pub const BADGE_FS: u64 = u64::from_le_bytes(*b"fs\0\0\0\0\0\0");
 pub const BADGE_DISKFS: u64 = u64::from_le_bytes(*b"diskfs\0\0");
 /// The NVMe driver's badge on its console handle ("nvme").
 pub const BADGE_NVME: u64 = u64::from_le_bytes(*b"nvme\0\0\0\0");
+/// The virtio block driver's badge on its console handle ("vblk").
+pub const BADGE_VBLK: u64 = u64::from_le_bytes(*b"vblk\0\0\0\0");
 /// The name server's and init's badges on their handles.
 pub const BADGE_NAMES: u64 = u64::from_le_bytes(*b"names\0\0\0");
 pub const BADGE_INIT: u64 = u64::from_le_bytes(*b"init\0\0\0\0");
@@ -1202,12 +1230,12 @@ pub const PROTO_BLOCK: Protocol = Protocol {
     ],
 };
 
-// Disk protocol, spoken by the NVMe driver. The whole disk can be read;
+// Disk protocol, spoken by the disk drivers (NVMe, virtio block). The whole disk can be read;
 // only the kiln data partition (`gpt::KILN_DATA`) can be written, through
 // the PART labels, which address it in `fs::PIECE`-byte pieces like the
 // block protocol, or in whole blocks through a lent buffer, and can't
 // reach past its end; and the driver itself can
-// only send writes inside it (`nvme::allowed`).
+// only send writes inside it (`nvme::allowed`, `virtio::blk_allowed`).
 /// Line `args[0]` of its report (controller, namespace, partition table,
 /// free space) in `data`; E_INVAL past the last line.
 pub const DISK_LIST: u64 = 1;

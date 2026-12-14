@@ -1,41 +1,23 @@
-//! Kernel log output: polled COM1, and the framebuffer log (`fbcon`).
+//! Kernel log output: the architecture's early console (COM1 on a PC), and
+//! the framebuffer log (`fbcon`).
 //!
 //! The console *driver* is a user task; the kernel only writes its own log
-//! lines here (boot messages, task faults, panics). On a machine without
-//! COM1 the port reads back 0xFF ("transmitter empty"), so `putc` never waits.
+//! lines here (boot messages, task faults, panics).
 
-use crate::arch::{inb, outb};
+use crate::arch;
 use core::fmt::{self, Write};
 
-const COM1: u16 = 0x3F8;
-
-/// Is there a UART at COM1 (see `init`)? Without one, every byte of the log
-/// would still cost a few port accesses, each slow on real hardware.
+/// Is there an early console (see `arch::console_init`)? Without one, every
+/// byte of the log would still cost a few port accesses, each slow on real
+/// hardware.
 static PRESENT: crate::KCell<bool> = crate::KCell::new(false);
 
 pub fn init() {
-    // The scratch register holds what is written to it only if a UART is
-    // there; without one every port reads back 0xFF.
-    let present = [0x5A, 0xA5].iter().all(|&v| {
-        outb(COM1 + 7, v);
-        inb(COM1 + 7) == v
-    });
-    *PRESENT.get() = present;
-    if !present {
-        return;
-    }
-    outb(COM1 + 1, 0x00); // no interrupts (the console driver enables them)
-    outb(COM1 + 3, 0x80); // DLAB
-    outb(COM1, 0x01); // 115200 baud
-    outb(COM1 + 1, 0x00);
-    outb(COM1 + 3, 0x03); // 8N1
-    outb(COM1 + 2, 0xC7); // FIFO
-    outb(COM1 + 4, 0x03); // DTR | RTS
+    *PRESENT.get() = arch::console_init();
 }
 
 fn putc(b: u8) {
-    while inb(COM1 + 5) & 0x20 == 0 {}
-    outb(COM1, b);
+    arch::console_putc(b);
 }
 
 /// The last `LOG_SIZE` bytes of the log, for `klog_read`: a machine without

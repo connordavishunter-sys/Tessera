@@ -296,3 +296,52 @@ fn ring_too_big() {
     let mut mem = vec![0u64; layout.len as usize / 8 + 1];
     assert!(unsafe { Ring::new(layout, mem.as_mut_ptr() as u64) }.is_none());
 }
+
+#[test]
+fn blk_header_layout() {
+    assert_eq!(std::mem::size_of::<BlkHeader>(), 16);
+    let h = BlkHeader { kind: BLK_T_OUT, reserved: 0, sector: 0x0102_0304_0506_0708 };
+    let b: [u8; 16] = unsafe { std::mem::transmute(h) };
+    assert_eq!(b[..4], [1, 0, 0, 0]);
+    assert_eq!(b[8..], [8, 7, 6, 5, 4, 3, 2, 1]);
+}
+
+#[test]
+fn blk_reads_and_housekeeping() {
+    let hd = |kind, sector| BlkHeader { kind, reserved: 0, sector };
+    // Reads of whole sectors, anywhere, with or without a writable range.
+    assert!(blk_allowed(&hd(BLK_T_IN, 0), 512, None));
+    assert!(blk_allowed(&hd(BLK_T_IN, u64::MAX), 4096, None));
+    assert!(!blk_allowed(&hd(BLK_T_IN, 0), 0, None));
+    assert!(!blk_allowed(&hd(BLK_T_IN, 0), 100, None));
+    // The serial number and a flush: exact sizes, sector 0.
+    assert!(blk_allowed(&hd(BLK_T_GET_ID, 0), 20, None));
+    assert!(!blk_allowed(&hd(BLK_T_GET_ID, 0), 512, None));
+    assert!(!blk_allowed(&hd(BLK_T_GET_ID, 1), 20, None));
+    assert!(blk_allowed(&hd(BLK_T_FLUSH, 0), 0, None));
+    assert!(!blk_allowed(&hd(BLK_T_FLUSH, 0), 512, Some((0, 100))));
+    // Anything else, even with a writable range: discard (11), write
+    // zeroes (13), secure erase (14), get lifetime (10), unknown.
+    for kind in [2, 3, 10, 11, 13, 14, 0x8000_0001] {
+        assert!(!blk_allowed(&hd(kind, 10), 512, Some((0, 100))), "type {kind}");
+    }
+}
+
+#[test]
+fn blk_writes_only_inside_the_range() {
+    let out = |sector| BlkHeader { kind: BLK_T_OUT, reserved: 0, sector };
+    let w = Some((1000, 1007)); // 8 sectors: one 4 KiB block
+    assert!(!blk_allowed(&out(1000), 512, None));
+    assert!(blk_allowed(&out(1000), 512, w));
+    assert!(blk_allowed(&out(1007), 512, w));
+    assert!(blk_allowed(&out(1000), 4096, w));
+    assert!(!blk_allowed(&out(1001), 4096, w)); // one sector past the end
+    assert!(!blk_allowed(&out(999), 512, w)); // one before the start
+    assert!(!blk_allowed(&out(1008), 512, w));
+    assert!(!blk_allowed(&out(1000), 0, w));
+    assert!(!blk_allowed(&out(1000), 513, w));
+    assert!(!blk_allowed(&out(1000), 512, Some((1007, 1000)))); // an empty range
+    // No wrap-around past u64::MAX.
+    assert!(!blk_allowed(&out(u64::MAX), 1024, Some((0, u64::MAX))));
+    assert!(blk_allowed(&out(u64::MAX), 512, Some((0, u64::MAX))));
+}
