@@ -323,6 +323,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     exit()
 }
 
+/// Named by the unwind tables of the prebuilt `core`, which is built for
+/// unwinding; kiln's programs abort on panic instead, so it is never called.
+#[unsafe(no_mangle)]
+extern "C" fn rust_eh_personality() {}
+
 /// Reading whole files from the fs server, for loading programs.
 pub mod files {
     use crate::*;

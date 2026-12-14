@@ -59,8 +59,9 @@ kiln>
 You need:
 
 - [rustup](https://rustup.rs). Stable Rust is enough. `rust-toolchain.toml`
-  installs the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets on
-  first build.
+  installs the `x86_64-unknown-none` (the kernel) and `x86_64-unknown-uefi`
+  (the loader) targets on first build. The user programs are built for
+  `x86_64-unknown-linux-gnu` without `std`, so the host must be x86_64 Linux.
 - clang and llvm-ar, which build uACPI (C) into the ACPI server, and
   iasl (ACPICA), which `make test` uses to compile its test SSDT.
 - QEMU and OVMF (UEFI firmware for QEMU):
@@ -556,6 +557,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng, time and vblk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
+| `run hello fpu <seed> <rounds> <spins>` | (or `start`) fills the SSE or AVX registers, MXCSR and the x87 control word, and checks after each round of spinning and yielding or sleeping that they are still its own |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
 | `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
@@ -591,6 +593,7 @@ kernel/  the microkernel
                     clock, the CMOS clock (read once at boot), kernel stacks and the idle wait
     x86_64/trap.s   interrupt stubs, trap_return, switch_context
     x86_64/trap.rs  the trap frame; exception / IRQ / syscall dispatch
+    x86_64/fpu.rs   user tasks' FPU, SSE and AVX registers: XSAVE (or FXSAVE) areas, switched with tasks
     x86_64/power.rs reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
     x86_64/serial.rs the early console: COM1, polled
     x86_64/linker.ld the higher-half link address
@@ -616,7 +619,7 @@ kernel/  the microkernel
 user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and their
          split virtqueues; disk.rs: what disk drivers share (the GPT, the kiln partition,
          lent buffers, the disk protocol); arch/x86_64.rs: the syscall instruction,
-         rdtsc, port I/O) and the programs in src/bin/
+         rdtsc, port I/O, the C memory functions) and the programs in src/bin/
   The boot programs:
   console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
   edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 2)
@@ -657,7 +660,11 @@ user/pie.ld        linker script: static position-independent programs, a page p
 
 The build has three independent parts:
 - the user programs, which are static position-independent executables that
-  `elf2kx` converts to KX images in `build/kx`;
+  `elf2kx` converts to KX images in `build/kx`. They are built for
+  `x86_64-unknown-linux-gnu` without `std` (`user/.cargo/config.toml`), the
+  stable target whose prebuilt `core` uses SSE (`x86_64-unknown-none` is
+  soft-float), and linked with lld against `user/pie.ld`; nothing of Linux
+  is used, and ulib has the entry point and `memcpy` and its kin;
 - the kernel;
 - the loader.
 
@@ -763,6 +770,23 @@ struct definitions. It does the following:
   `switch_context` swaps callee-saved registers xv6-style. The idle task
   runs in ring 0: it hands the CPU to any task that became ready, then
   `sti; hlt`.
+- **FPU.** User programs use SSE (and may use AVX), so each task has its own
+  x87, SSE and AVX registers, saved in a 1 KiB area per task
+  (`arch/x86_64/fpu.rs`). The kernel is built soft-float and never touches
+  them, so they always hold the last user task's: a switch saves them only
+  when a different user task is about to run, never for the idle task
+  (a task that waits for an interrupt and runs again costs nothing). XSAVE
+  saves x87, SSE and AVX (XCR0 enables no more, so the area stays at
+  CPUID's 832 bytes); a CPU without XSAVE (QEMU's default `qemu64`) gets
+  FXSAVE, x87 and SSE. A task starts, and restarts, with FNINIT's state and
+  MXCSR 0x1F80 (every exception masked); one that unmasks an exception and
+  raises it gets #MF or #XM, and is killed like any other fault. Under user
+  mode each task is a Linux process of its own, which Linux gives its own
+  registers. The `fpu` test runs tasks that fill every register with
+  values of their own and check them after each yield and sleep, then two
+  that spin at once and are preempted mid-spin (the TSC jumps in a loop
+  with no system calls), and checks that each started with the default
+  state.
 - **Kernel concurrency.** The kernel itself never runs with interrupts
   enabled, because every IDT entry is an interrupt gate. This single-CPU model
   is why global state is just `KCell<T>`.
@@ -1229,7 +1253,7 @@ described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of
 it on the development laptop). The `acpi` server (task 4) runs it with
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0, a C library kept unchanged in
 `third_party/uacpi` and built with clang into that one program
-(freestanding, position independent, no SSE). The server provides uACPI's
+(freestanding and position independent). The server provides uACPI's
 kernel API, through system calls only it may use:
 
 - `phys_map`: firmware memory (tables, operation regions, device
@@ -1532,8 +1556,6 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   or restarts).
 - RAM must lie below 4 GiB, the size of the direct map. (The framebuffer
   may be anywhere.)
-- User programs can't use SSE: the targets are soft-float, so the kernel never
-  saves FPU state.
 
 The console font is generated from DejaVu Sans Mono (Bitstream Vera / DejaVu
 font license).

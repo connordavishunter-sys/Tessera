@@ -386,6 +386,12 @@ pub fn page_table_changed(pml4: u64) {
 pub fn kernel_page_mapped(va: u64, pa: u64) {
     process::map_kernel_page(va, pa);
 }
+/// Each task runs in a Linux process of its own, which Linux gives its own
+/// FPU and SSE registers (and a restarted task a new process): nothing to
+/// do here.
+pub fn fpu_reset(_tid: usize) {}
+pub fn fpu_switch(_to: usize) {}
+
 pub fn address_space_freed(pml4: u64) {
     process::address_space_freed(pml4);
 }

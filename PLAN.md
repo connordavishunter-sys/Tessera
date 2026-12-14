@@ -18,9 +18,13 @@ times, update the README.
    and `nvme` share `ulib::disk`; the disk fs takes the virtio disk's kiln
    partition before the NVMe one's; `make run` keeps a virtio disk in
    `build/disk.img`.
-3. **FPU/SSE in user programs.** The kernel saves and restores FPU state
-   (XSAVE) on task switches. The user targets are no longer soft-float.
-   Blending, scaling and font rasterising need it.
+3. **FPU/SSE in user programs.** *Done.* The kernel saves and restores FPU
+   state (XSAVE with x87, SSE and AVX; FXSAVE on CPUs without it) on task
+   switches, lazily: only when a different user task runs. The user
+   programs are built for `x86_64-unknown-linux-gnu` without `std` (the
+   stable hard-float target), with ulib supplying the memory functions;
+   uACPI's C is no longer general-registers-only. Blending, scaling and
+   font rasterising need it.
 4. **A user heap.** A global allocator in ulib on top of `mem_alloc`, so
    programs can use `alloc` (`Vec`, `Box`).
 5. **Shared memory for surfaces.** Objects far larger than 1 MiB (a

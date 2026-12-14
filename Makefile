@@ -75,7 +75,7 @@ OVMF_PAIR := $(firstword $(foreach p,$(OVMF_PAIRS),$(if $(wildcard $(firstword $
 OVMF_CODE ?= $(word 1,$(subst :, ,$(OVMF_PAIR)))
 OVMF_VARS ?= $(word 2,$(subst :, ,$(OVMF_PAIR)))
 
-USER_DIR   := user/target/x86_64-unknown-none/release
+USER_DIR   := user/target/x86_64-unknown-linux-gnu/release
 KX_TOOLS   := tools/kx/target/release
 # Every program is built; the ESP holds the boot programs .config keeps (the
 # kernel starts those, and doesn't look for the others).

@@ -290,8 +290,9 @@ pub fn stack_guard_owner(addr: u64) -> Option<usize> {
 use arch::switch_context;
 
 /// A kernel stack for task `tid` that enters user mode with `tf` when it is
-/// first switched to.
+/// first switched to, with clean FPU registers.
 fn init_kstack(tid: usize, tf: TrapFrame) -> u64 {
+    arch::fpu_reset(tid);
     arch::init_user_kstack(kstack_top(tid), tf)
 }
 
@@ -702,6 +703,7 @@ pub fn schedule() {
         kk.tasks[next].fresh = false;
         program_timer();
     }
+    arch::fpu_switch(next);
     let old = &mut kk.tasks[cur].ksp as *mut u64;
     let new = kk.tasks[next].ksp;
     unsafe { switch_context(old, new) };

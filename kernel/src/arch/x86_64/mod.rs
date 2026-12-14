@@ -6,10 +6,12 @@ use crate::KCell;
 use core::arch::asm;
 use core::mem::size_of;
 
+mod fpu;
 pub mod power;
 mod serial;
 pub mod trap;
 
+pub use fpu::{reset as fpu_reset, switch as fpu_switch};
 pub use serial::{console_init, console_putc};
 pub use trap::TrapFrame;
 
@@ -1059,6 +1061,7 @@ pub fn random() -> u64 {
 
 pub fn init() {
     init_protection();
+    fpu::init();
     init_pat();
     init_random();
     init_gdt();

@@ -25,6 +25,14 @@
 //! - `lookup <name> <text>`: look a service up in the name server and send
 //!   it the text (a pipe is connected to this task's console and gets
 //!   OPEN, DATA, END; a console gets WRITE);
+//! - `fpu <seed> <rounds> <spins>`: say what FPU state it started with and
+//!   do some floating point; then fill the SSE registers (AVX's, if the
+//!   kernel turned AVX on) with values made from the seed, and set MXCSR
+//!   and the x87 control word to unusual values. Each round spins with them
+//!   in the registers, then yields (odd rounds sleep 1 ms), and checks that
+//!   they are all still there: other tasks ran in between, with registers
+//!   of their own. It counts the rounds in which it was preempted during
+//!   the spin (the TSC jumped by over 2 ms between two passes);
 //! - anything else: echo it.
 //!
 //! What it prints goes to the console handle in slot `H_ARG_CONSOLE`.
@@ -108,6 +116,10 @@ fn main() {
             }
             None => println!("hello: lookup what?"),
         },
+        Some("fpu") => {
+            let (seed, rounds, spins) = (num(words.next()), num(words.next()), num(words.next()));
+            fpu(seed, rounds, spins.max(1));
+        }
         Some(_) => println!("hello: {}", args),
     }
 }
@@ -227,4 +239,176 @@ fn shm(how: Option<&str>) {
         unsafe { p.write_volatile(0) };
         println!("hello: shm: wrote to it");
     }
+}
+
+/// See `fpu` in the list at the top.
+fn fpu(seed: u64, rounds: u64, spins: u64) {
+    use core::arch::asm;
+    let (mut mxcsr, mut fcw) = (0u32, 0u16);
+    unsafe {
+        asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack));
+        asm!("fnstcw [{}]", in(reg) &mut fcw, options(nostack));
+    }
+    println!("hello: fpu: started with MXCSR {:#x}, FCW {:#x}", mxcsr, fcw);
+    // The compiler's own floating point, in SSE instructions.
+    let zeta2: f64 = (1..=100_000).map(|k| 1.0 / (k as f64 * k as f64)).sum();
+    let third = core::hint::black_box(2.0f32) / core::hint::black_box(3.0f32);
+    println!("hello: fpu: sum of 1/k^2 = {:.6}, 2/3 = {:.6}", zeta2, third);
+
+    #[allow(unused_unsafe)]
+    let ecx = unsafe { core::arch::x86_64::__cpuid(1).ecx };
+    // AVX, and the kernel turned it on: OSXSAVE, and XCR0 has SSE and AVX.
+    let avx = ecx & (1 << 28) != 0 && ecx & (1 << 27) != 0 && {
+        let lo: u32;
+        unsafe { asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") _, options(nomem, nostack)) };
+        lo & 6 == 6
+    };
+    // 16 registers of 32 bytes (AVX) or 16 (SSE).
+    let n = if avx { 64 } else { 32 };
+    let mut want = [0u64; 64];
+    for (i, w) in want.iter_mut().enumerate() {
+        *w = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i as u64).rotate_left(i as u32);
+    }
+    // Round toward zero with every exception masked; x87: round down, to
+    // 53 bits.
+    let (my_mxcsr, my_fcw) = (0x7F80u32, 0x067Fu16);
+    unsafe {
+        asm!("ldmxcsr [{}]", in(reg) &my_mxcsr, options(nostack));
+        asm!("fldcw [{}]", in(reg) &my_fcw, options(nostack));
+    }
+    let mut si = SysInfo::default();
+    sysinfo(&mut si);
+    let (tsc_hz, mut preempted) = (si.tsc_hz, 0);
+    for r in 0..rounds {
+        let mut got = [0u64; 64];
+        let (sys, arg) = if r % 2 == 1 { (SYS_SLEEP, 1) } else { (SYS_YIELD, 0) };
+        let gap = unsafe { fpu_round(avx, &want, &mut got, spins, sys, arg) };
+        if gap > tsc_hz / 500 {
+            preempted += 1; // off the CPU for over 2 ms in a loop with no system calls
+        }
+        let (mut m, mut c) = (0u32, 0u16);
+        unsafe {
+            asm!("stmxcsr [{}]", in(reg) &mut m, options(nostack));
+            asm!("fnstcw [{}]", in(reg) &mut c, options(nostack));
+        }
+        if let Some(i) = (0..n).find(|&i| got[i] != want[i]) {
+            println!("hello: fpu: round {}: register {} changed: {:#x}, not {:#x}", r, i * 16 / n, got[i], want[i]);
+            return;
+        }
+        if (m, c) != (my_mxcsr, my_fcw) {
+            println!("hello: fpu: round {}: MXCSR {:#x}, FCW {:#x}, not {:#x}, {:#x}", r, m, c, my_mxcsr, my_fcw);
+            return;
+        }
+    }
+    let regs = if avx { "ymm0-15" } else { "xmm0-15" };
+    println!("hello: fpu: {} rounds, {}, MXCSR and FCW kept; preempted mid-spin in {}", rounds, regs, preempted);
+}
+
+/// Load the registers from `want`, spin, make system call `sys`, and store
+/// them to `got`: all in one block, so the compiler doesn't touch them. The
+/// spin reads the TSC on each pass; returns the longest gap between two
+/// reads, in TSC cycles (a long one: the task was preempted there).
+unsafe fn fpu_round(avx: bool, want: &[u64; 64], got: &mut [u64; 64], spins: u64, sys: u64, arg: u64) -> u64 {
+    use core::arch::asm;
+    let gap: u64;
+    unsafe {
+        if avx {
+            asm!(
+                "vmovdqu ymm0, [{w} + 0]",
+                "vmovdqu ymm1, [{w} + 32]",
+                "vmovdqu ymm2, [{w} + 64]",
+                "vmovdqu ymm3, [{w} + 96]",
+                "vmovdqu ymm4, [{w} + 128]",
+                "vmovdqu ymm5, [{w} + 160]",
+                "vmovdqu ymm6, [{w} + 192]",
+                "vmovdqu ymm7, [{w} + 224]",
+                "vmovdqu ymm8, [{w} + 256]",
+                "vmovdqu ymm9, [{w} + 288]",
+                "vmovdqu ymm10, [{w} + 320]",
+                "vmovdqu ymm11, [{w} + 352]",
+                "vmovdqu ymm12, [{w} + 384]",
+                "vmovdqu ymm13, [{w} + 416]",
+                "vmovdqu ymm14, [{w} + 448]",
+                "vmovdqu ymm15, [{w} + 480]",
+                "rdtsc", "shl rdx, 32", "or rax, rdx", "mov {prev}, rax", "xor {gap}, {gap}",
+                "2:", "rdtsc", "shl rdx, 32", "or rax, rdx", "mov {t}, rax", "sub {t}, {prev}", "mov {prev}, rax",
+                "cmp {t}, {gap}", "cmova {gap}, {t}", "dec {n}", "jnz 2b",
+                "mov rax, {sys}", "xor edx, edx",
+                "syscall",
+                "vmovdqu [{g} + 0], ymm0",
+                "vmovdqu [{g} + 32], ymm1",
+                "vmovdqu [{g} + 64], ymm2",
+                "vmovdqu [{g} + 96], ymm3",
+                "vmovdqu [{g} + 128], ymm4",
+                "vmovdqu [{g} + 160], ymm5",
+                "vmovdqu [{g} + 192], ymm6",
+                "vmovdqu [{g} + 224], ymm7",
+                "vmovdqu [{g} + 256], ymm8",
+                "vmovdqu [{g} + 288], ymm9",
+                "vmovdqu [{g} + 320], ymm10",
+                "vmovdqu [{g} + 352], ymm11",
+                "vmovdqu [{g} + 384], ymm12",
+                "vmovdqu [{g} + 416], ymm13",
+                "vmovdqu [{g} + 448], ymm14",
+                "vmovdqu [{g} + 480], ymm15",
+                w = in(reg) want.as_ptr(), g = in(reg) got.as_mut_ptr(), n = inout(reg) spins => _,
+                sys = in(reg) sys, prev = out(reg) _, t = out(reg) _, gap = out(reg) gap,
+                out("rax") _, in("rdi") arg, in("rsi") 0u64, out("rdx") _,
+                out("rcx") _, out("r11") _,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                options(nostack),
+            )
+        } else {
+            asm!(
+                "movdqu xmm0, [{w} + 0]",
+                "movdqu xmm1, [{w} + 16]",
+                "movdqu xmm2, [{w} + 32]",
+                "movdqu xmm3, [{w} + 48]",
+                "movdqu xmm4, [{w} + 64]",
+                "movdqu xmm5, [{w} + 80]",
+                "movdqu xmm6, [{w} + 96]",
+                "movdqu xmm7, [{w} + 112]",
+                "movdqu xmm8, [{w} + 128]",
+                "movdqu xmm9, [{w} + 144]",
+                "movdqu xmm10, [{w} + 160]",
+                "movdqu xmm11, [{w} + 176]",
+                "movdqu xmm12, [{w} + 192]",
+                "movdqu xmm13, [{w} + 208]",
+                "movdqu xmm14, [{w} + 224]",
+                "movdqu xmm15, [{w} + 240]",
+                "rdtsc", "shl rdx, 32", "or rax, rdx", "mov {prev}, rax", "xor {gap}, {gap}",
+                "2:", "rdtsc", "shl rdx, 32", "or rax, rdx", "mov {t}, rax", "sub {t}, {prev}", "mov {prev}, rax",
+                "cmp {t}, {gap}", "cmova {gap}, {t}", "dec {n}", "jnz 2b",
+                "mov rax, {sys}", "xor edx, edx",
+                "syscall",
+                "movdqu [{g} + 0], xmm0",
+                "movdqu [{g} + 16], xmm1",
+                "movdqu [{g} + 32], xmm2",
+                "movdqu [{g} + 48], xmm3",
+                "movdqu [{g} + 64], xmm4",
+                "movdqu [{g} + 80], xmm5",
+                "movdqu [{g} + 96], xmm6",
+                "movdqu [{g} + 112], xmm7",
+                "movdqu [{g} + 128], xmm8",
+                "movdqu [{g} + 144], xmm9",
+                "movdqu [{g} + 160], xmm10",
+                "movdqu [{g} + 176], xmm11",
+                "movdqu [{g} + 192], xmm12",
+                "movdqu [{g} + 208], xmm13",
+                "movdqu [{g} + 224], xmm14",
+                "movdqu [{g} + 240], xmm15",
+                w = in(reg) want.as_ptr(), g = in(reg) got.as_mut_ptr(), n = inout(reg) spins => _,
+                sys = in(reg) sys, prev = out(reg) _, t = out(reg) _, gap = out(reg) gap,
+                out("rax") _, in("rdi") arg, in("rsi") 0u64, out("rdx") _,
+                out("rcx") _, out("r11") _,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                options(nostack),
+            )
+        }
+    }
+    gap
 }

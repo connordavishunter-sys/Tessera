@@ -75,15 +75,18 @@ class Machine:
         with self.cond:
             while True:
                 text = self.text()
-                if "KERNEL PANIC" in text[self.pos:]:
+                m = rx.search(text, self.pos)
+                panic = text.find("KERNEL PANIC", self.pos)
+                if m and (panic < 0 or m.end() <= panic):
+                    # What was expected came before any panic (both can
+                    # arrive in one read).
+                    self.pos = m.end()
+                    return m
+                if panic >= 0:
                     # The kernel exits QEMU right after printing; wait for
                     # that so the whole message is in the report.
                     self.cond.wait_for(lambda: not self.reader.is_alive(), timeout=3)
                     raise TestFailure("kernel panic:\n" + self.tail())
-                m = rx.search(text, self.pos)
-                if m:
-                    self.pos = m.end()
-                    return m
                 if self.proc.poll() is not None and not self.reader.is_alive():
                     raise TestFailure(
                         f"QEMU exited (status {self.proc.returncode}) while waiting for "
@@ -197,6 +200,7 @@ def test_boot(m, st):
     m.expect(r"kiln: ACPI FADT: SCI IRQ 9, PM timer at port 0x608 \(24-bit\), reset: 0xf to I/O port 0xcf9, 8042 present\n")
     m.expect(r"kiln: ACPI MCFG: PCI segment 0 configuration space at 0x[0-9a-f]+, buses 0-255\n")
     m.expect(r"kiln: NX on, SMEP on, SMAP on, kernel write protection on")
+    m.expect(r"kiln: user tasks have the FPU: x87(?:, SSE and AVX| and SSE), saved with F?XSAVE\n")
     m.expect(r"kiln: task load addresses are random, from (RDRAND|the TSC)")
     m.expect(r"kiln: I/O APIC 0 at 0xfec00000: GSI 0-23\n")
     m.expect(r"kiln: GDT/TSS/IDT loaded, syscall/sysret on, device IRQs through the I/O APIC\n")
@@ -1423,6 +1427,47 @@ def test_syscall_preserves_registers(m, st):
     check("regs: 20000 system calls preserved all 12 registers" in out, "a system call changed a register", out)
 
 
+def test_fpu(m, st):
+    """User programs use SSE, and each task has FPU registers of its own:
+    tasks fill theirs (all of SSE's, or AVX's where the CPU has it, MXCSR
+    and the x87 control word) with values of their own and check them after
+    every yield and sleep while each other and the rest of the system run,
+    then while two of them spin at once and preempt each other; a new task
+    starts with the default state."""
+    start = len(m.text())
+    kept = r"hello: fpu: (\d+) rounds, (?:x|y)mm0-15, MXCSR and FCW kept; preempted mid-spin in (\d+)\n"
+
+    def jobs(*cmds):
+        ids = []
+        for c in cmds:
+            out = m.run(f"start {c}")
+            f = re.search(r"start: job (\d+): task \d+ 'hello'\n", out)
+            check(f, c, out)
+            ids.append(f[1])
+        return ids
+
+    # Many short rounds: yields and sleeps, with each other and everyone else.
+    ids = jobs("hello fpu 1 300 100000", "hello fpu 2 300 100000")
+    out = m.run("run hello fpu 3 300 100000", timeout=60)
+    check(re.search(kept, out), "registers changed", out)
+    for j in ids:
+        out = m.run(f"wait {j} 60000", timeout=70)
+        check("exited with 0" in out, f"job {j}", out)
+    # A few long rounds, two tasks spinning at once: the timer takes the CPU
+    # from one in the middle of its spin and gives it to the other.
+    ids = jobs("hello fpu 4 6 40000000", "hello fpu 5 6 40000000")
+    for j in ids:
+        out = m.run(f"wait {j} 120000", timeout=130)
+        check("exited with 0" in out, f"job {j}", out)
+    text = m.text()[start:]
+    got = re.findall(kept, text)
+    check(len(got) == 5, f"{len(got)} of 5 tasks kept their registers", text)
+    check(all(int(p) >= 1 for r, p in got if r == "6"), "a spinning task was never preempted", text)
+    starts = re.findall(r"hello: fpu: started with MXCSR (0x[0-9a-f]+), FCW (0x[0-9a-f]+)\n", text)
+    check(starts == [("0x1f80", "0x37f")] * 5, "a task didn't start with the default FPU state", text)
+    check(text.count("hello: fpu: sum of 1/k^2 = 1.644924, 2/3 = 0.666667\n") == 5, "floating point", text)
+
+
 def test_ipc_timeouts(m, st):
     out = m.run("timeout")
     E_TIMEOUT = (1 << 64) - 6
@@ -2543,6 +2588,7 @@ TESTS = [
     test_stats,
     test_ping_ipc,
     test_syscall_preserves_registers,
+    test_fpu,
     test_ipc_timeouts,
     test_protocols,
     test_handle_passing,

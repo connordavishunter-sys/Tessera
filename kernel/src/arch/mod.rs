@@ -26,8 +26,10 @@
 //!     accessors), `user_frame` (a new task's first frame),
 //!     `init_user_kstack` and `init_kernel_kstack`,
 //!     `switch_context` (one kernel stack to another), `set_kernel_stack`,
-//!     `set_io_allowed`, `KSTACK_SIZE`, `guard_page`, `disable_interrupts` and
-//!     `idle` (wait for an interrupt, in the idle task).
+//!     `set_io_allowed`, `KSTACK_SIZE`, `guard_page`, `disable_interrupts`,
+//!     `idle` (wait for an interrupt, in the idle task), and the user FPU
+//!     state: `fpu_reset` (a task starts with clean registers) and
+//!     `fpu_switch` (the next task's registers, on a task switch).
 //!   * Memory: `PHYS_OFFSET` (where the kernel sees physical memory),
 //!     `IMAGE_VIRT` (the window for copies of task images),
 //!     `read_cr3`/`write_cr3` (the current address space's top table),
