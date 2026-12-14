@@ -102,8 +102,9 @@ pub fn kernel_main(bi: &'static BootInfo) -> ! {
     task::start()
 }
 
-#[cfg_attr(target_os = "none", panic_handler)]
-pub fn panic(info: &core::panic::PanicInfo) -> ! {
+#[cfg(target_os = "none")]
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
     static PANICKING: KCell<bool> = KCell::new(false);
     if !core::mem::replace(PANICKING.get(), true) {
         // A machine without a serial port shows the panic only on screen.

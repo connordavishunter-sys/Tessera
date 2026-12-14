@@ -74,6 +74,37 @@ make config     # the build options, in a menu in the terminal
 make xconfig    # the same in a window, with buttons that build, run and test
 ```
 
+### Run as a Linux process (user mode)
+
+kiln also builds as an ordinary Linux program, like Linux's own
+`arch/um`: no QEMU, no firmware, and no root. It needs an x86_64 Linux
+host with kernel 5.11 or later (for syscall user dispatch).
+
+```bash
+make um         # builds build/um/kiln, with the programs and the initial ramdisk beside it
+make run-um     # glaze runs in your terminal (quit: Ctrl-A then X, or poweroff)
+make um-test    # the user-mode tests, and the tests it shares with make test
+```
+
+`build/um/kiln` takes `--boot DIR` (the programs, by default `build/um`),
+`-m SIZE` (memory, e.g. `-m 256M`) and `--any-cpu` (by default it keeps
+itself and its tasks on one CPU, which makes IPC about seven times
+faster).
+
+How it works: physical memory is a memfd. Each address space is a Linux
+process (the same binary, run as `kiln --um-task`) that maps its pages
+from the memfd, and runs the unchanged x86_64 user programs. Their
+`syscall` instructions reach the kernel through syscall user dispatch
+(as SIGSYS); faults arrive as signals with the x86 vector and error code;
+`in` and `out` fault and are emulated, with the same port permissions as
+the TSS bitmap. The kernel is the parent process: the same scheduler,
+IPC, memory objects and restarts, on its own kernel stacks. The timer is
+the timeout of its wait for the next event.
+
+What user mode leaves out: PCI, USB, NVMe, ACPI and the framebuffer, so
+the drivers for them are not started and there is no `/disk`. The console
+is the 16550 on the terminal, and the time service reads the host's clock.
+
 ### Configuration
 
 `kiln.kconfig` declares the build options, in a small dialect of Linux's
@@ -544,6 +575,14 @@ kernel/  the microkernel
     x86_64/power.rs reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
     x86_64/serial.rs the early console: COM1, polled
     x86_64/linker.ld the higher-half link address
+    um/mod.rs       user mode: kiln as a Linux process; the clock, timer and virtual PIC, kernel stacks
+    um/boot.rs      start-up: the memfd that is physical memory, loading build/um, the boot info
+    um/process.rs   one Linux process per address space: mapping its pages, running it, its events
+    um/task.rs      the child side: syscall user dispatch, the signal restorer, signals to events
+    um/switch.s     switch_context and um_trap_return
+    um/ports.rs     port I/O, emulated: the UART, QEMU's debug exit, power-off
+    um/uart.rs      a 16550 on the terminal (raw mode; Ctrl-A X quits)
+    um/power.rs     reset (exec itself again) and power-off (exit)
   src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
   src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
   src/firmware.rs the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
@@ -587,6 +626,7 @@ user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 tools/boot_test.py boots altered ESPs (missing or corrupt files)
+tools/um_test.py   the tests for user mode: boot, ps, power-off, and the shared tests of qemu_test.py
 tools/kx/          host tools: elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk), and the tests
 tools/config/      the configuration's core (kiln.kconfig, .config, abi::config) and the terminal menu (kconfig)
 tools/xconfig/     the configuration in a window (egui), with make's targets

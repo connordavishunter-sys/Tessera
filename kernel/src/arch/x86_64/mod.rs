@@ -21,6 +21,9 @@ pub const BARE_METAL: bool = true;
 /// The direct map of physical memory, as the loader set it up.
 pub use abi::PHYS_OFFSET;
 
+/// Where the kernel keeps copies of restartable tasks' images (`mm`).
+pub const IMAGE_VIRT: u64 = 0xFFFF_D080_0000_0000;
+
 // ---------------------------------------------------------------------------
 // Kernel stacks and context switches
 // ---------------------------------------------------------------------------
@@ -911,6 +914,13 @@ static SMAP: KCell<bool> = KCell::new(false);
 
 pub fn smap_enabled() -> bool {
     *SMAP.get()
+}
+
+/// Where the kernel finds user address `va` of the current task: right
+/// there, with the task's page tables loaded.
+#[inline(always)]
+pub fn user_addr(va: u64) -> u64 {
+    va
 }
 
 /// Run `f` with SMAP lifted, for the kernel's checked copies to and from

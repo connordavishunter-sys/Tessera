@@ -23,14 +23,16 @@
 //!   * Interrupts: `IRQ_BASE`, the `irq_*` controls, `lapic_eoi`, `lapic_id`,
 //!     `sci_enable`, `ioapic_mode`.
 //!   * Tasks: `TrapFrame` (a task's saved user registers, with syscall
-//!     accessors), `user_frame` (a new task's first frame), `init_kstack`,
+//!     accessors), `user_frame` (a new task's first frame),
+//!     `init_user_kstack` and `init_kernel_kstack`,
 //!     `switch_context` (one kernel stack to another), `set_kernel_stack`,
-//!     `set_io_allowed`, `KSTACK_SIZE`, `guard_page` and `idle` (wait for
-//!     an interrupt, in the idle task).
+//!     `set_io_allowed`, `KSTACK_SIZE`, `guard_page`, `disable_interrupts` and
+//!     `idle` (wait for an interrupt, in the idle task).
 //!   * Memory: `PHYS_OFFSET` (where the kernel sees physical memory),
+//!     `IMAGE_VIRT` (the window for copies of task images),
 //!     `read_cr3`/`write_cr3` (the current address space's top table),
-//!     `invlpg`, `nx_enabled`, `user_access` (the kernel's way into the
-//!     current task's memory) and the hooks `page_table_changed`,
+//!     `invlpg`, `nx_enabled`, `user_addr` and `user_access` (the kernel's
+//!     way into the current task's memory) and the hooks `page_table_changed`,
 //!     `kernel_page_mapped` and `address_space_freed`.
 //!   * The PC platform devices the kernel uses: port I/O (`inb`...`outl`),
 //!     the early console (`console_init`, `console_putc`), and `power`.

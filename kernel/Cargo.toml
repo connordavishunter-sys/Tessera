@@ -6,6 +6,10 @@ edition = "2024"
 [dependencies]
 abi = { path = "../abi" }
 
+# User mode (arch/um) is a Linux program: libc for its system calls.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [profile.release]
 panic = "abort"
 strip = "debuginfo"

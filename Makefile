@@ -6,6 +6,9 @@
 #   make test       boot headless and drive glaze through tools/qemu_test.py
 #   make boot-test  boot from broken ESPs (missing/corrupt files): tools/boot_test.py
 #   make kx-test    host tests of the KX format, validator and converter
+#   make um         kiln as a Linux program (arch/um): kernel/target/.../kiln
+#   make run-um     run it in this terminal (Ctrl-A then X quits)
+#   make um-test    drive it through glaze: tools/um_test.py
 #   make config     the build options, in a menu in the terminal
 #   make xconfig    the build options in a window, with buttons for make's targets
 #   make defconfig  every option back to its default
@@ -85,6 +88,11 @@ INITRD     := build/initrd.img
 INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello)
 RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),4) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
+# User mode: the kernel built as a Linux program, and the boot programs it
+# reads (those without devices to drive) with the initial ramdisk.
+UM_KERNEL  := kernel/target/x86_64-unknown-linux-gnu/release/kiln
+UM_BOOT    := build/um
+UM_PROGRAMS := console ramdisk fs names init
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp
 EFI        := $(ESP)/EFI/BOOT/BOOTX64.EFI
@@ -95,7 +103,7 @@ QEMU_ARGS = -machine q35 -accel $(QEMU_ACCEL) -cpu $(QEMU_CPU) -m $(MEMORY) -net
   -drive format=raw,file=fat:rw:$(ESP) \
   -device virtio-rng-pci,disable-legacy=on
 
-.PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test \
+.PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test um run-um um-test \
   config xconfig defconfig kconfig-tool config-note FORCE
 
 all: $(EFI)
@@ -133,6 +141,21 @@ kernel:
 
 boot:
 	cd boot && cargo build --release
+
+# User mode (kernel/src/arch/um): the same kernel and user programs, as a
+# Linux process; each task runs in a process of its own.
+um: user
+	cd kernel && cargo build --release --target x86_64-unknown-linux-gnu
+	mkdir -p $(UM_BOOT)
+	rm -f $(UM_BOOT)/*.kx
+	for p in $(UM_PROGRAMS); do cp build/kx/$$p.kx $(UM_BOOT)/ || exit 1; done
+	cp $(INITRD) $(UM_BOOT)/initrd.img
+
+run-um: um
+	$(UM_KERNEL) --boot $(UM_BOOT)
+
+um-test: config-note um
+	python3 tools/um_test.py --kernel $(UM_KERNEL) --boot $(UM_BOOT) $(TEST_ARGS)
 
 # The ESP: the loader, plus the kernel, the boot programs and the initial
 # ramdisk as files it reads at boot.

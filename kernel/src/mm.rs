@@ -10,6 +10,7 @@
 //!   0x0000_0003_0000_0000 ..+4 GiB    DMA buffers a driver allocates
 //!   0x0000_0004_0000_0000 ..+64 MiB   heap (mem_alloc), growing up
 //!   0x0000_0005_0000_0000 ..+4 GiB    firmware memory the ACPI server maps
+//!   0x0000_0006_0000_0000 ..          shared memory objects (shm.rs)
 //!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
 //!   0xFFFF_D000_0000_0000 ..          PCI configuration space (ECAM, uncached)
 //!   0xFFFF_D040_0000_0000 ..          PCI devices' MSI-X tables, 4 MiB each
@@ -41,7 +42,7 @@ pub const ECAM_VIRT: u64 = 0xFFFF_D000_0000_0000;
 pub const MSIX_VIRT: u64 = 0xFFFF_D040_0000_0000;
 /// The kernel's copy of the image of restartable spawned task `tid` is
 /// mapped at IMAGE_VIRT + tid * IMAGE_STRIDE (see `image_alloc`).
-pub const IMAGE_VIRT: u64 = 0xFFFF_D080_0000_0000;
+pub const IMAGE_VIRT: u64 = arch::IMAGE_VIRT;
 const IMAGE_STRIDE: u64 = 2 << 20;
 
 /// The DMA pool: physically contiguous pages set aside at boot, low enough
@@ -270,6 +271,33 @@ pub fn lookup(pml4: u64, va: u64) -> Option<u64> {
 
 pub fn pte_addr(pte: u64) -> u64 {
     pte & ADDR
+}
+
+/// Call `f(va, pte)` for every page mapped in `pml4`'s user half, in
+/// ascending order of address.
+#[cfg_attr(target_os = "none", allow(dead_code))] // user mode's
+pub fn for_each_user_page(pml4: u64, mut f: impl FnMut(u64, u64)) {
+    for (i4, &l4) in table(pml4)[..256].iter().enumerate() {
+        if l4 & PTE_P == 0 {
+            continue;
+        }
+        for (i3, &l3) in table(l4 & ADDR).iter().enumerate() {
+            if l3 & PTE_P == 0 || l3 & PTE_PS != 0 {
+                continue;
+            }
+            for (i2, &l2) in table(l3 & ADDR).iter().enumerate() {
+                if l2 & PTE_P == 0 || l2 & PTE_PS != 0 {
+                    continue;
+                }
+                for (i1, &l1) in table(l2 & ADDR).iter().enumerate() {
+                    if l1 & PTE_P != 0 {
+                        let va = (i4 as u64) << 39 | (i3 as u64) << 30 | (i2 as u64) << 21 | (i1 as u64) << 12;
+                        f(va, l1);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Unmap one 4 KiB page of the kernel image. The upper-half tables are

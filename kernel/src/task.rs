@@ -449,7 +449,8 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
 /// mapped into `pml4`, so on failure the caller frees it all at once.
 fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'static str> {
     let l = load_kx(pml4, img, pages)?;
-    for i in 1..=l.stack_pages {
+    // From the bottom up, so the pages are usually contiguous (see mm::init).
+    for i in (1..=l.stack_pages).rev() {
         let f = mm::alloc_frame().ok_or("out of memory")?;
         if !mm::map(pml4, mm::USER_STACK_TOP - i * PAGE, f, PTE_U | PTE_W | mm::nx()) {
             mm::free_frame(f);
@@ -575,7 +576,8 @@ fn initrd(bi: &BootInfo) -> &'static [u8] {
 
 pub fn init(bi: &BootInfo) {
     init_guard_pages();
-    k().fb = Some(bi.fb);
+    // No framebuffer (user mode has none): map_framebuffer says so.
+    k().fb = (bi.fb.size != 0).then_some(bi.fb);
     k().initrd = initrd(bi);
     spawn_idle();
     // The console: a driver (the framebuffer, the PS/2 keyboard).
@@ -586,24 +588,24 @@ pub fn init(bi: &BootInfo) {
     // The drivers for PCI and ACPI devices run only on a real (or emulated)
     // machine: user mode (arch/um) has none of those devices.
     use abi::config as c;
-    let (PROG_ACPI, PROG_EDU, PROG_NVME, PROG_RNG, PROG_XHCI) = match arch::BARE_METAL {
+    let (prog_acpi, prog_edu, prog_nvme, prog_rng, prog_xhci) = match arch::BARE_METAL {
         true => (c::PROG_ACPI, c::PROG_EDU, c::PROG_NVME, c::PROG_RNG, c::PROG_XHCI),
         false => (false, false, false, false, false),
     };
     // The edu driver: PCI only, no I/O ports or ISA IRQs.
-    if PROG_EDU {
+    if prog_edu {
         load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
     }
     // The USB driver: PCI only; it types into the console through IPC.
-    if PROG_XHCI {
+    if prog_xhci {
         load_task(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
     }
-    if PROG_ACPI {
+    if prog_acpi {
         k().tasks[TID_ACPI].acpi = true;
         load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
     }
     // The virtio entropy driver: PCI only.
-    if PROG_RNG {
+    if prog_rng {
         load_task(TID_RNG, "rng", module(bi, "rng"), false, true, true);
     }
     announce("1-4, 11", &[TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RNG]);
@@ -612,7 +614,7 @@ pub fn init(bi: &BootInfo) {
     load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
     load_task(TID_FS, "fs", module(bi, "fs"), false, false, true);
     // The NVMe driver: PCI only.
-    if PROG_NVME {
+    if prog_nvme {
         load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
     }
     // The name server, and init, which starts the services the initial
@@ -623,7 +625,7 @@ pub fn init(bi: &BootInfo) {
     load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
     // The disk fs: the same program as the fs server, on the NVMe driver's
     // kiln partition.
-    if PROG_NVME {
+    if prog_nvme {
         load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
     }
     announce("5-10", &[TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS]);

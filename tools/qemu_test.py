@@ -14,6 +14,7 @@ Exit status: 0 if every test passed, 1 otherwise.
 """
 
 import argparse
+import collections
 import hashlib
 import base64
 import datetime
@@ -1304,8 +1305,9 @@ def test_handles(m, st):
         f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s+(\d+)\s*(.*)$", line)
         if f:
             rows[int(f[1])] = (f[2], f[3], f[4], f[5], int(f[6]), f[7].split())
-    # An endpoint's epoch counts its owner's restarts.
-    restarts = {name: row[3] for name, row in ps(m).items()}
+    # An endpoint's epoch counts its owner's restarts (0 for a driver that
+    # isn't running: user mode, tools/um_test.py, has no devices).
+    restarts = collections.defaultdict(int, {name: row[3] for name, row in ps(m).items()})
     want = {
         1: ("client", "'glaze'", "console", "ready", restarts["console"], ["call", "grant", "trace", "POWER"]),
         2: ("client", "'glaze'", "ping", "idle", restarts["ping"], ["send", "call", "grant", "trace"]),

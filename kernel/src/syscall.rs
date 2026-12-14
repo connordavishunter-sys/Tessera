@@ -94,12 +94,15 @@ fn cur_pml4() -> u64 {
 }
 
 /// Copy a `T` from user memory in the *current* address space. These two
-/// functions are the only places the kernel touches user pages (SMAP).
+/// functions are the main places the kernel touches user pages (SMAP); each
+/// such access goes through `arch::user_addr`, where user mode finds the
+/// task's memory (on x86_64 it is the address itself).
 fn read_user<T: Copy>(ptr: u64) -> Option<T> {
     if !mm::user_range_ok(cur_pml4(), ptr, size_of::<T>() as u64, false) {
         return None;
     }
-    Some(arch::user_access(|| unsafe { core::ptr::read_unaligned(ptr as *const T) }))
+    let p = arch::user_addr(ptr) as *const T;
+    Some(arch::user_access(|| unsafe { core::ptr::read_unaligned(p) }))
 }
 
 /// Copy `v` to user memory in the *current* address space.
@@ -107,7 +110,8 @@ fn write_user<T: Copy>(ptr: u64, v: T) -> bool {
     if !mm::user_range_ok(cur_pml4(), ptr, size_of::<T>() as u64, true) {
         return false;
     }
-    arch::user_access(|| unsafe { core::ptr::write_unaligned(ptr as *mut T, v) });
+    let p = arch::user_addr(ptr) as *mut T;
+    arch::user_access(|| unsafe { core::ptr::write_unaligned(p, v) });
     true
 }
 
@@ -557,7 +561,7 @@ fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
         if !mm::user_range_ok(cur_pml4(), uptr + done, n as u64, true) {
             return E_FAULT;
         }
-        let dst = (uptr + done) as *mut u8;
+        let dst = arch::user_addr(uptr + done) as *mut u8;
         arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, n) });
         done += n as u64;
         if n < want {
@@ -813,7 +817,7 @@ fn spawn(uptr: u64) -> u64 {
     if !cap::reserve(cur, 1) {
         return E_NOSPACE; // no room for the task handle
     }
-    let img = unsafe { core::slice::from_raw_parts(a.image as *const u8, a.image_len as usize) };
+    let img = unsafe { core::slice::from_raw_parts(arch::user_addr(a.image) as *const u8, a.image_len as usize) };
     match task::spawn_task(cur, &a, img) {
         Ok(tid) => {
             let serial = task::k().tasks[tid].handle_serial;
@@ -883,8 +887,8 @@ fn task_args(buf: u64, len: u64) -> u64 {
         if !mm::user_range_ok(cur_pml4(), buf, n as u64, true) {
             return E_FAULT;
         }
-        let src = t.args.as_ptr();
-        arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, buf as *mut u8, n) });
+        let (src, dst) = (t.args.as_ptr(), arch::user_addr(buf) as *mut u8);
+        arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, dst, n) });
     }
     t.args_len as u64
 }
@@ -900,7 +904,7 @@ fn initrd_read(offset: u64, buf: u64, len: u64) -> u64 {
     if !mm::user_range_ok(cur_pml4(), buf, n as u64, true) {
         return E_FAULT;
     }
-    let src = img[start..].as_ptr();
-    arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, buf as *mut u8, n) });
+    let (src, dst) = (img[start..].as_ptr(), arch::user_addr(buf) as *mut u8);
+    arch::user_access(|| unsafe { core::ptr::copy_nonoverlapping(src, dst, n) });
     n as u64
 }
