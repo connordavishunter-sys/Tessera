@@ -75,7 +75,7 @@ SHARED = [
     "crash_restarts_glaze", "exit_restarts_glaze", "nx_stack", "wx_text", "nx_rodata", "nx_data",
     "int80_is_gone", "ipc_after_restarts", "no_leak_across_restarts", "ping_restart", "replay", "trace",
     "pipelines", "wasm", "fs", "fs_redirect_pipelines", "fs_confinement", "fs_restart", "fs_cleaning",
-    "fs_ramdisk", "fs_trace", "spawn", "spawn_confined", "shm", "spawn_bad_images", "jobs", "restartable",
+    "fs_ramdisk", "fs_trace", "spawn", "spawn_confined", "shm", "shm_surfaces", "spawn_bad_images", "jobs", "restartable",
     "task_slots", "services", "endpoint_reuse", "restart_handles", "names_restart", "time", "time_restart",
 ]
 

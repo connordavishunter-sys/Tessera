@@ -10,7 +10,7 @@
 //!   0x0000_0003_0000_0000 ..+4 GiB    DMA buffers a driver allocates
 //!   0x0000_0004_0000_0000 ..+64 MiB   heap (mem_alloc), growing up
 //!   0x0000_0005_0000_0000 ..+4 GiB    firmware memory the ACPI server maps
-//!   0x0000_0006_0000_0000 ..          shared memory objects (shm.rs)
+//!   0x0000_0006_0000_0000 ..+8 GiB    shared memory objects (shm.rs)
 //!   0xFFFF_8000_0000_0000 ..+4 GiB    direct map of physical memory (kernel)
 //!   0xFFFF_D000_0000_0000 ..          PCI configuration space (ECAM, uncached)
 //!   0xFFFF_D040_0000_0000 ..          PCI devices' MSI-X tables, 4 MiB each

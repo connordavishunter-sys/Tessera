@@ -460,8 +460,22 @@ pattern and faults when it writes, one given the writable handle leaves
 marks glaze sees, one that unmaps it faults when it reads it, and a handle
 without `GRANT` can't be passed. When the last handle and mapping are
 gone the object is too, and 600 objects made, mapped and dropped leave
-free memory where it was; sizes of 0 and 257 pages and a ninth object
+free memory where it was; sizes of 0 and 16385 pages and a 33rd object
 from one task are refused.
+
+The `shm_surfaces` test checks what a display server will need. A 64 MiB
+object, the largest, is checked word for word by a child. Glaze maps one
+object 31 more times, until the kernel refuses the 33rd mapping; each sees
+the same pages, and none comes within 2 MiB of another. A child maps
+part of an object and finds the pattern at the right offset, and faults on
+the page after it; ranges past the end are refused. Then glaze revokes the
+object while a job has it mapped: the job's handle and glaze's other copy
+are revoked, mapping or copying them fails with `E_DEAD`, the job faults
+when it next reads its mapping, and glaze's own handle and mapping still
+work. Nothing leaks. Four faults injected into the kernel (revoke leaving
+other tasks' mappings, no guard between mappings, a partial mapping
+starting at page 0, a revoked handle releasing its reference when closed)
+each fail it.
 
 The scenarios that look at the screen read it from screenshots taken
 through QEMU's monitor, matching each 8x16 cell against the console font.
@@ -559,7 +573,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
 | `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
 | `stats` | uptime, timer interrupts, free memory, memory objects, context switches, IPC and syscall counts, tasks spawned |
-| `shm new <pages>`, `shm show`, `shm free`, `shm churn <n>`, `shm hoard` | a memory object: make one, map it and fill it with a pattern (`run +<slot> hello shm` checks it in a child, `hello shm write` marks each page, which `show` shows), unmap and close it; `churn` makes, maps and drops `n` and checks free memory; `hoard` makes them until the kernel refuses |
+| `shm new <pages>`, `shm show`, `shm free`, `shm churn <n>`, `shm maps`, `shm revoke` | a memory object: make one, map it and fill it with a pattern (`run +<slot> hello shm` checks it in a child, `hello shm write` marks each page, which `show` shows), unmap and close it; `churn` makes, maps and drops `n` and checks free memory; `maps` maps it again until the kernel refuses, and checks every mapping; `revoke` takes it back from everyone else |
+| `run +<slot> hello shm part <first> <pages>`, `start +<slot> hello shm hold <ms>`, `run hello hoard` | map part of a memory object and read past it; hold a mapping, then report what a `shm revoke` meanwhile did to it; make memory objects until the kernel refuses |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
@@ -847,9 +862,10 @@ struct definitions. It does the following:
 | 34 | `task_kill(h)` | ends the task behind `h`, for good: a restartable task isn't restarted |
 | 35 | `task_args(buf, len)` | the argument string the caller was spawned with |
 | 36 | `initrd_read(offset, buf, len)` | bytes of the initial ramdisk image; anyone |
-| 37 | `mem_create(pages)` | a memory object of up to 256 zeroed pages, and a handle to it with `grant` and `WRITE` (see Shared memory) |
-| 38 | `mem_map(h)` | maps the object behind memory handle `h`, writable only with `WRITE`, never executable; returns its address |
+| 37 | `mem_create(pages)` | a memory object of up to 16384 zeroed pages (64 MiB), and a handle to it with `grant`, `WRITE` and `REVOKE` (see Shared memory) |
+| 38 | `mem_map(h, first, pages)` | maps pages `first..first+pages` of the object behind memory handle `h` (`pages` 0: to its end), writable only with `WRITE`, never executable; returns their address |
 | 39 | `mem_unmap(va)` | removes that mapping |
+| 40 | `mem_revoke(h)` | needs `REVOKE`: unmaps the object from every other task and revokes every other handle to it; returns how many mappings it took back |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -1018,20 +1034,40 @@ dead endpoint can't come to reach a new one; slots are handed out round
 robin, so reuse comes late anyway.
 
 **Shared memory.** Messages carry 192 bytes; for more, two tasks share
-pages. `mem_create` makes a *memory object* of up to 256 zeroed pages and
-a memory handle to it, with `grant` and `WRITE`. The handle is passed in
+pages. `mem_create` makes a *memory object* of up to 16384 zeroed pages
+(64 MiB: a 3840x2160 surface of 32-bit pixels is 32) and a memory handle
+to it, with `grant`, `WRITE` and `REVOKE`. The handle is passed in
 messages and to spawned tasks like a client handle (it needs `grant`), and
 `handle_dup` narrows it: without `WRITE`, `mem_map` maps the object
-read-only, and a write to it faults. Mappings are never executable, and
-each of a task's 8 mapping slots has a fixed place (`0x600000000` plus 2
-MiB per slot, so running off the end of an object faults). The kernel
+read-only, and a write to it faults. `mem_map` maps the whole object or a
+run of its pages. Mappings are never executable, and go in the task's 8
+GiB shared-memory window from `0x600000000`, each at the lowest address
+with room for it and 2 MiB of unmapped space after it, so running off its
+end faults. A task has at most 32 mappings, and the window is big enough
+that the largest object always fits however the others lie. The kernel
 counts references: one per handle, wherever it is, and one per mapping.
 The pages go back when the last of them does, so a mapping keeps working
 after its handle is closed, and nothing is freed while anyone can still
 reach it. A task's mappings are dropped when it dies, and its handles
-with its table. Each task may have 8 objects alive that it made, wherever
-their handles went, so no task can fill the kernel's table of 64. `stats`
-counts objects and their pages.
+with its table. Each task may have 32 objects alive that it made, wherever
+their handles went, so no task can fill the kernel's table of 256. An
+object's frames are listed in pages of their own, 512 to a page, so the
+table stays small however big the objects are. `stats` counts objects and
+their pages.
+
+`mem_revoke` takes an object back from everyone else, for a display
+server whose client died or whose buffer was resized: it needs `REVOKE`
+(`handle_dup` can leave it out of the copies given away). Every mapping of
+the object in another task is unmapped, and every other handle to it, in
+any table, is *revoked*: it stays in its slot, so its number isn't reused
+under the task, but holds no reference, and mapping, copying or passing it
+fails with `E_DEAD` (a handle revoked while its message waited to be
+delivered arrives revoked). A task that touches a mapping it lost faults:
+a well-behaved client unmaps a buffer when asked, and revoking is for
+those that don't. The revoker's own handle and mappings stay, and the
+pages go once it lets them go. (The other tasks' address spaces aren't
+loaded on the one CPU, so no TLB holds their entries; with more CPUs this
+would need a shootdown.)
 
 Programs come from the file system. The build makes an *initial ramdisk*,
 a kiln volume holding `/etc/init` and, in `/bin`, glaze, ping, filter, time,
@@ -1581,11 +1617,11 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 - The heap: memory goes back to the kernel only when the task ends, and
   pages carved for small blocks stay with their size class; no alignment
   above a page; one thread per task, so no lock.
-- Shared memory: objects of up to 1 MiB (256 pages), 64 in the system
-  and 8 alive per creating task, up to 8 mappings per task; no resizing,
-  no mapping part of an object, and no way to take a mapping away from a
-  task that has it (a driver keeps a lent buffer until it is lent another
-  or restarts).
+- Shared memory: objects of up to 64 MiB (16384 pages), 256 in the
+  system and 32 alive per creating task, up to 32 mappings per task; no
+  resizing (make a new object and revoke the old one). Making an object
+  zeroes all of it in the system call. Nothing yet limits the memory a
+  task's objects hold, other than their count (step 7 of PLAN.md).
 - RAM must lie below 4 GiB, the size of the direct map. (The framebuffer
   may be anywhere.)
 

@@ -128,10 +128,11 @@ pub fn ep_create(protocol: u64) -> u64 {
 // Rights by name (glaze's `dup`/`mint` and `handles`, and `/etc/init`).
 
 /// Generic rights, then protocol rights by protocol (bit 8 is the console's
-/// POWER and the pipe's WIRE).
+/// POWER and the pipe's WIRE). A memory handle's rights are WRITE (bit 8,
+/// found as fs's) and REVOKE (listed here as "memory"'s).
 pub const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 9] = [
+pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 10] = [
     ("console", R_CON_POWER, "POWER"),
     ("console", R_CON_INPUT, "INPUT"),
     ("pipe", R_PIPE_WIRE, "WIRE"),
@@ -141,6 +142,7 @@ pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 9] = [
     ("disk", R_DISK_WRITE, "WRITE"),
     ("names", R_NAMES_REGISTER, "REGISTER"),
     ("time", R_TIME_SET, "SET"),
+    ("memory", R_MEM_REVOKE, "REVOKE"),
 ];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.
@@ -394,14 +396,28 @@ pub mod files {
 }
 
 /// A memory object of `pages` zeroed pages; returns a handle to it (with
-/// `R_GRANT` and `R_MEM_WRITE`) or an error.
+/// `R_GRANT`, `R_MEM_WRITE` and `R_MEM_REVOKE`) or an error.
 pub fn mem_create(pages: u64) -> u64 {
     syscall(SYS_MEM_CREATE, pages, 0)
 }
 
-/// Map the memory object behind handle `h`; returns its address or an error.
+/// Map the whole memory object behind handle `h`; returns its address or an
+/// error.
 pub fn mem_map(h: u64) -> u64 {
-    syscall(SYS_MEM_MAP, h, 0)
+    syscall3(SYS_MEM_MAP, h, 0, 0)
+}
+
+/// Map pages `first..first + pages` of the memory object behind `h`
+/// (`pages` 0: to its end); returns their address or an error.
+pub fn mem_map_part(h: u64, first: u64, pages: u64) -> u64 {
+    syscall3(SYS_MEM_MAP, h, first, pages)
+}
+
+/// Take the object behind `h` back from everyone else: their mappings go,
+/// and their handles (and my other ones) are revoked. Returns how many
+/// mappings were taken back, or an error.
+pub fn mem_revoke(h: u64) -> u64 {
+    syscall(SYS_MEM_REVOKE, h, 0)
 }
 
 pub fn mem_unmap(va: u64) -> u64 {

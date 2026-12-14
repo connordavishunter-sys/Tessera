@@ -45,8 +45,9 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_HANDLE_DUP => cap::dup(task::current(), a, b),
         SYS_HANDLE_CLOSE => handle_close(a),
         SYS_MEM_CREATE => cap::mem_create(task::current(), a),
-        SYS_MEM_MAP => cap::mem_map(task::current(), a),
+        SYS_MEM_MAP => cap::mem_map(task::current(), a, b, c),
         SYS_MEM_UNMAP => crate::shm::unmap(task::current(), a),
+        SYS_MEM_REVOKE => cap::mem_revoke(task::current(), a),
         SYS_HANDLE_INFO => handle_info(a, b),
         SYS_TRACE => trace_ctl(a, b),
         SYS_TRACE_READ => trace_read(a, b, c),
@@ -799,6 +800,7 @@ fn spawn(uptr: u64) -> u64 {
             Kind::Client if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
             Kind::Client => {}
             Kind::Memory if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
+            Kind::Memory if hd.revoked() => return E_DEAD,
             // The kernel would have to keep the object for the restarts.
             Kind::Memory if restart => return E_INVAL,
             Kind::Memory => {}

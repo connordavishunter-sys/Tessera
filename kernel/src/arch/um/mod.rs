@@ -52,10 +52,10 @@ pub const PHYS_OFFSET: u64 = 0x1000_0000_0000;
 /// Where it maps the kernel's copies of restartable tasks' images.
 pub const IMAGE_VIRT: u64 = 0x1100_0000_0000;
 /// The part of every address space that is the task's: from the program
-/// (`mm.rs`'s layout) up to the end of the shared-memory slots (`shm.rs`).
+/// (`mm.rs`'s layout) up to the end of the shared-memory window (`shm.rs`).
 /// The kernel's view of the current task, and each task's process, map it.
 pub const USER_WINDOW: (u64, u64) =
-    (crate::mm::USER_BASE, crate::shm::SHM_VADDR + abi::MEM_MAPS as u64 * crate::shm::SHM_STRIDE);
+    (crate::mm::USER_BASE, crate::shm::SHM_VADDR + crate::shm::SHM_WINDOW);
 const _: () = assert!(crate::shm::SHM_VADDR >= crate::mm::PHYS_VADDR + crate::mm::WINDOW_SIZE);
 
 // The same segment selectors as on x86_64: the trap handler tells user from

@@ -15,6 +15,14 @@
 //!   the second word of each page; without: anywhere, which faults if the
 //!   handle lacks `R_MEM_WRITE`; with `unmap`: unmap it and read it, which
 //!   faults);
+//! - `hoard`: make memory objects until the kernel refuses (a task may
+//!   have `MEM_OBJECTS` alive), then close them;
+//! - `shm part <first> <pages>`: try ranges the kernel refuses, map those
+//!   pages of it, check the pattern there, and read the page after them
+//!   (which faults);
+//! - `shm hold <ms>`: map it, sleep, then say what became of the handle,
+//!   try to map and copy it, and read the mapping (which faults if glaze
+//!   revoked the object meanwhile);
 //! - `probe <a> <ms>`: say what handle a reaches, close it, and crash
 //!   after ms (started with -r, each restart probes it again);
 //! - `rng <slot> <n> <at> <ms>`: when the uptime reaches `at` ms (so
@@ -103,7 +111,23 @@ fn main() {
             rng(h, n, at, num(words.next()));
         }
         Some("handles") => handles(),
-        Some("shm") => shm(words.next()),
+        Some("shm") => shm(words),
+        Some("hoard") => {
+            let mut hs = [0u64; 2 * MEM_OBJECTS];
+            let mut n = 0;
+            let why = loop {
+                let h = if n < hs.len() { mem_create(1) } else { 0 };
+                if h == 0 || is_err(h) {
+                    break h;
+                }
+                hs[n] = h;
+                n += 1;
+            };
+            for &h in &hs[..n] {
+                handle_close(h);
+            }
+            println!("hello: hoard: made {}, then {}", n, err_name(why));
+        }
         Some("power") => {
             let mut m = Message::new(CON_REBOOT);
             let r = call(H_ARG_CONSOLE, &mut m);
@@ -280,11 +304,18 @@ fn simple(h: u64, label: u64, data: &[u8]) -> u64 {
     if is_err(r) { r } else { m.label }
 }
 
-fn shm(how: Option<&str>) {
+fn shm<'a>(mut words: impl Iterator<Item = &'a str>) {
+    let how = words.next();
     let h = H_ARG_NAMES + 1;
     let mut hi = HandleInfo::default();
     if handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY {
         return println!("hello: shm: no memory handle in slot {}", h);
+    }
+    let mut num = || words.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    match how {
+        Some("part") => return shm_part(h, hi.badge, num(), num()),
+        Some("hold") => return shm_hold(h, hi.badge, num()),
+        _ => {}
     }
     let va = mem_map(h);
     if is_err(va) {
@@ -310,6 +341,49 @@ fn shm(how: Option<&str>) {
         unsafe { p.write_volatile(0) };
         println!("hello: shm: wrote to it");
     }
+}
+
+/// Words of `pages` (of an object of `size`) from page `first` at `va`
+/// that differ from glaze's pattern.
+fn pattern_errors(va: u64, size: u64, first: u64, pages: u64) -> usize {
+    let p = va as *const u64;
+    (0..pages * 512).filter(|&i| unsafe { p.add(i as usize).read_volatile() } != mem_pattern(size, first * 512 + i)).count()
+}
+
+/// See `shm part` in the list at the top.
+fn shm_part(h: u64, size: u64, first: u64, pages: u64) {
+    for (f, n) in [(size, 1), (0, size + 1), (size - 1, 2), (first, u64::MAX)] {
+        println!("hello: shm: pages {}+{}: {}", f, n, err_name(mem_map_part(h, f, n)));
+    }
+    let va = mem_map_part(h, first, pages);
+    if is_err(va) {
+        return println!("hello: shm: map: {}", err_name(va));
+    }
+    let pages = if pages == 0 { size - first } else { pages };
+    let bad = pattern_errors(va, size, first, pages);
+    println!("hello: shm: pages {}..{} of {} at {:#x}, {} words differ from the pattern", first, first + pages, size, va, bad);
+    let after = va + pages * 4096;
+    println!("hello: shm: reading {:#x}, after them", after);
+    let w = unsafe { (after as *const u64).read_volatile() };
+    println!("hello: shm: read {:#x} there", w);
+}
+
+/// See `shm hold` in the list at the top. Quiet until it wakes, so its
+/// output doesn't land in the middle of glaze's next command.
+fn shm_hold(h: u64, size: u64, ms: u64) {
+    let va = mem_map(h);
+    if is_err(va) {
+        return println!("hello: shm: map: {}", err_name(va));
+    }
+    let bad = pattern_errors(va, size, 0, size);
+    sleep(ms);
+    let mut hi = HandleInfo::default();
+    handle_info(h, &mut hi);
+    let state = if hi.state == MEM_REVOKED { "revoked" } else { "still mine" };
+    println!("hello: shm: {} pages, {} words differed; my handle is {}", size, bad, state);
+    println!("hello: shm: map {}, dup {}", err_name(mem_map(h)), err_name(handle_dup(h, R_GRANT)));
+    let w = unsafe { (va as *const u64).read_volatile() };
+    println!("hello: shm: read {:#x} from my mapping", w);
 }
 
 /// See `fpu` in the list at the top.

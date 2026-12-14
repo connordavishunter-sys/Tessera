@@ -225,25 +225,38 @@ pub const SYS_TASK_ARGS: u64 = 35;
 /// without one). Anyone may read it: it holds only what the build put there.
 pub const SYS_INITRD_READ: u64 = 36;
 /// `mem_create(pages)`: a memory object of `pages` zeroed pages (at most
-/// `MEM_MAX_PAGES`; a task may have `MEM_OBJECTS` alive), and a handle to it (`HANDLE_MEMORY`, with `R_GRANT`
-/// and `R_MEM_WRITE`). Pass the handle in a message, or `handle_dup` it
-/// without `R_MEM_WRITE` to share it read-only; the pages are freed when
-/// the last handle and the last mapping are gone.
+/// `MEM_MAX_PAGES`; a task may have `MEM_OBJECTS` alive), and a handle to
+/// it (`HANDLE_MEMORY`, with `R_GRANT`, `R_MEM_WRITE` and `R_MEM_REVOKE`).
+/// Pass the handle in a message, or `handle_dup` it without `R_MEM_WRITE`
+/// to share it read-only; the pages are freed when the last handle and the
+/// last mapping are gone.
 pub const SYS_MEM_CREATE: u64 = 37;
-/// `mem_map(h)`: map the memory object behind `h` into the caller (in its
-/// own 4 GiB shared-memory window), writable only with `R_MEM_WRITE`, and
-/// never executable. Returns the address. A task may have up to
-/// `MEM_MAPS` mappings.
+/// `mem_map(h, first, pages)`: map pages `first..first + pages` of the
+/// memory object behind `h` (`pages` 0: to its end) into the caller, in its
+/// shared-memory window, writable only with `R_MEM_WRITE`, and never
+/// executable. Returns the address. A task may have up to `MEM_MAPS`
+/// mappings; at least `MEM_GUARD` unmapped bytes follow each one.
 pub const SYS_MEM_MAP: u64 = 38;
 /// `mem_unmap(va)`: remove the mapping `mem_map` returned at `va`.
 pub const SYS_MEM_UNMAP: u64 = 39;
-/// Largest memory object: 1 MiB.
-pub const MEM_MAX_PAGES: u64 = 256;
+/// `mem_revoke(h)`: take the memory object behind `h` back from everyone
+/// else (needs `R_MEM_REVOKE`). Every mapping of it in another task goes
+/// (touching one then faults), and every other handle to it, in any table,
+/// the caller's included, is revoked: it stays in its slot, holds no
+/// reference, and mapping, copying or passing it fails with `E_DEAD`.
+/// Returns how many mappings were taken back.
+pub const SYS_MEM_REVOKE: u64 = 40;
+/// Largest memory object: 64 MiB (a 3840x2160 32-bit surface is 32).
+pub const MEM_MAX_PAGES: u64 = 16384;
 /// Mappings a task may hold at once.
-pub const MEM_MAPS: usize = 8;
+pub const MEM_MAPS: usize = 32;
 /// Objects a task may have made that are still alive (`mem_create` then
 /// fails with `E_FULL`).
-pub const MEM_OBJECTS: usize = 8;
+pub const MEM_OBJECTS: usize = 32;
+/// Unmapped space after each mapping, so running off its end faults.
+pub const MEM_GUARD: u64 = 2 << 20;
+/// `HandleInfo::state` of a memory handle that `mem_revoke` revoked.
+pub const MEM_REVOKED: u64 = 1;
 /// Most a task can get from `mem_alloc`.
 pub const HEAP_MAX: u64 = 64 << 20;
 pub const POWER_RESET: u64 = 0;
@@ -562,6 +575,8 @@ pub const R_GRANT: u64 = 1 << 4;
 pub const R_TRACE: u64 = 1 << 5;
 /// A memory handle's: may map the object writable.
 pub const R_MEM_WRITE: u64 = 1 << 8;
+/// A memory handle's: may take the object back from everyone (`mem_revoke`).
+pub const R_MEM_REVOKE: u64 = 1 << 9;
 /// All protocol rights (the high 8 bits).
 pub const R_PROTOCOL: u64 = 0xFF00;
 /// Rights a client handle can have (what `handle_mint` accepts).

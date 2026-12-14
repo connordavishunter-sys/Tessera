@@ -802,7 +802,7 @@ def test_shm(m, st):
     check(f, "shm new", out)
     rw = int(f[1])
     out = m.run("handles")
-    check(re.search(rf"^ *{rw}  memory  0x00000004 .* grant WRITE$", out, re.M), "the memory handle", out)
+    check(re.search(rf"^ *{rw}  memory  0x00000004 .* grant WRITE REVOKE$", out, re.M), "the memory handle", out)
     ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} grant"))[1])
     check(re.search(rf"^ *{ro}  memory  0x00000004 .* grant$", m.run("handles"), re.M), "the read-only copy")
     out = m.run(f"run +{ro} hello shm")
@@ -826,10 +826,76 @@ def test_shm(m, st):
     out = m.run("shm churn 600", 60)
     f = re.fullmatch(r"shm churn: 600 objects; free frames (\d+) -> (\d+), objects (\d+) -> (\d+)\n", out)
     check(f and f[1] == f[2] and f[3] == f[4] == str(alive[0]), "shm churn", out)
-    for pages in (0, 257):
+    for pages in (0, 16385):
         check(m.run(f"shm new {pages}") == "shm new: E_INVAL\n", f"an object of {pages} pages")
-    check(m.run("shm hoard") == "shm hoard: made 8, then E_FULL\n", "the per-task quota")
+    out = m.run("run hello hoard")
+    check("hello: hoard: made 32, then E_FULL\n" in out and out.endswith("exited with 0\n"), "the per-task quota", out)
     check(shm_stat(m) == alive, "the hoard was left behind")
+
+
+def mem_pattern(pages, i):
+    """ulib's mem_pattern: word i of an object of `pages` pages."""
+    return ((i + 1) * 0x9E3779B97F4A7C15 % (1 << 64)) ^ pages
+
+
+def test_shm_surfaces(m, st):
+    """What a display server needs of shared memory: objects of up to 64
+    MiB, 32 mappings a task with an unmapped guard after each, mapping part
+    of an object, and taking an object back from everyone else."""
+    alive = shm_stat(m)
+    before = free_kib(m)
+    # The largest object, whole, in a child.
+    out = m.run("shm new 16384", 120)
+    f = re.fullmatch(r"shm: 16384 pages in slot (\d+), mapped at 0x600000000\n", out)
+    check(f, "a 64 MiB object", out)
+    check(shm_stat(m) == (alive[0] + 1, alive[1] + 16384), "sysinfo counts the big object")
+    out = m.run(f"run +{f[1]} hello shm write", 120)
+    check("hello: shm: 16384 pages, writable, 0 words differ from the pattern\n" in out
+          and out.endswith("exited with 0\n"), "the child's view of 64 MiB", out)
+    check(m.run("shm free") == "shm free: unmap ok, close ok\n", "shm free")
+    check(free_kib(m) == before, "the big object leaked")
+    out = m.run("shm new 4")
+    f = re.fullmatch(r"shm: 4 pages in slot (\d+), mapped at 0x600000000\n", out)
+    check(f, "shm new", out)
+    rw = int(f[1])
+    # 31 more mappings of it beside glaze's own, each 4 pages and a 2 MiB
+    # guard past the one before.
+    out = m.run("shm maps")
+    check(out == "shm maps: 31 more, then E_NOSPACE; 0 problems; unmapped 31; the highest ended at 0x603e80000\n",
+          "32 mappings", out)
+    # Part of an object: the ranges the kernel refuses, then pages 1..3,
+    # with the guard right after them.
+    out = m.run(f"run +{rw} hello shm part 1 2")
+    refused = "".join(f"hello: shm: pages {r}: E_INVAL\n" for r in ("4+1", "0+5", "3+2", "1+18446744073709551615"))
+    check(refused in out and "hello: shm: pages 1..3 of 4 at 0x600000000, 0 words differ from the pattern\n" in out
+          and "(read of unmapped page at 0x600002000)" in out and "read 0x" not in out, "a partial mapping", out)
+    out = m.run(f"run +{rw} hello shm part 3")
+    check("hello: shm: pages 3..4 of 4 at 0x600000000, 0 words differ from the pattern\n" in out
+          and "(read of unmapped page at 0x600001000)" in out, "a partial mapping to the end", out)
+    # Revoke: a job holding a mapping loses it, and its handle and my other
+    # copy are revoked; my handle and mapping still work.
+    ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} grant"))[1])
+    out = m.run(f"start +{rw} hello shm hold 3000")
+    job = re.search(r"start: job (\d+): task \d+ 'hello'\n$", out)
+    check(job, "start", out)
+    time.sleep(1)  # it maps the object, quietly, and sleeps
+    check(m.run("shm revoke") == "shm revoke: took back 1 mapping\n", "revoke")
+    out = m.run("handles")
+    check(re.search(rf"^ *{rw}  memory  0x00000004 .* grant WRITE REVOKE$", out, re.M)
+          and re.search(rf"^ *{ro}  memory  0x00000004\s+revoked .* grant$", out, re.M), "the handles after the revoke", out)
+    out = m.run(f"wait {job[1]}", 30)
+    check("hello: shm: 4 pages, 0 words differed; my handle is revoked\nhello: shm: map E_DEAD, dup E_DEAD\n" in out
+          and "(read of unmapped page at 0x600000000)" in out and out.endswith("was killed by a fault\n"),
+          "the job after the revoke", out)
+    check(m.run(f"run +{ro} hello shm") == "run: hello: E_DEAD\n", "a revoked handle was passed")
+    check(m.run(f"dup {ro} grant") == "dup: E_DEAD (0xfffffffffffffffe)\n", "a revoked handle was copied")
+    check(m.run("shm revoke") == "shm revoke: took back 0 mappings\n", "revoke again")
+    want = "shm: " + " ".join(hex(mem_pattern(4, n * 512 + 1)) for n in range(4)) + "\n"
+    check(m.run("shm show") == want, "my own mapping after the revoke")
+    check(m.run(f"close {ro}") == "close: ok\n", "close the revoked handle")
+    check(m.run("shm free") == "shm free: unmap ok, close ok\n", "shm free")
+    check(shm_stat(m) == alive, "an object outlived the revoke")
+    check(free_kib(m) == before, "revoking leaked memory")
 
 
 def test_spawn_bad_images(m, st):
@@ -2646,6 +2712,7 @@ TESTS = [
     test_spawn,
     test_spawn_confined,
     test_shm,
+    test_shm_surfaces,
     test_spawn_bad_images,
     test_jobs,
     test_restartable,

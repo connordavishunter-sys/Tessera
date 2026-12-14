@@ -29,11 +29,13 @@ times, update the README.
    `mem_alloc`, so programs can use `alloc` (`Vec`, `Box`): `abi::heap`
    (size classes up to 2 KiB, page runs above, host-tested), which the
    ACPI server now uses for uACPI too. A panic exits with status 101.
-5. **Shared memory for surfaces.** Objects far larger than 1 MiB (a
-   1920×1080 32-bit surface is 8 MiB, and double buffering doubles that),
-   more objects and mappings per task, mapping part of an object, and
-   taking a mapping back from a task (for a client that dies or a buffer
-   that is resized).
+5. **Shared memory for surfaces.** *Done.* Objects of up to 64 MiB (their
+   frames listed in pages of their own), 32 mappings and 32 live objects a
+   task (256 in the system), `mem_map(h, first, pages)` for part of an
+   object, placed first-fit in an 8 GiB window with a 2 MiB guard after
+   each, and `mem_revoke` (the `REVOKE` right) to take an object back:
+   other tasks' mappings go and their handles are revoked. Not done:
+   resizing in place, and a limit on the memory objects hold (step 7).
 6. **Waiting on several sources at once.** One wait across endpoints,
    notifications and timers, or notifications a task can collect in one
    call. A display server waits on input, clients and frame ticks
