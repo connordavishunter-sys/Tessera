@@ -5,6 +5,62 @@ the order of work before a GUI, and then the GUI itself. Each step follows
 the usual routine: implement, fault-inject, run `make test KVM=1` three
 times, update the README.
 
+## Refactoring, before step 6
+
+kiln is now a whole OS rather than a microkernel and a few test programs,
+and its layout should say so. These go after step 5 and before step 6 of
+"Before the GUI". Each is its own commit and passes the full test run. The
+order is R1 and R2 first, since they cut the work every new service
+needs; then R3 and R4; then R5; R6 to R8 whenever convenient. R9 is
+optional.
+
+- **R1. No hard-coded task and handle numbers.** Every new service now
+  shifts fixed numbers across the kernel (`TID_RNG = 11`), init, glaze
+  (`H_TIME = 18`) and the tests ("task 20 'glaze'"); the time service
+  touched about 30 such places. Programs look services up by name, or init
+  passes a small table of name-to-handle at spawn instead of fixed slots.
+  The boot tasks come from a manifest the build generates, not constants in
+  `task.rs`. The tests match tasks by name, not number.
+- **R2. A module per protocol, with a typed client.** The `PROTO_*` tables
+  all sit in `abi/src/lib.rs`, and each request and reply is open-coded by
+  every client (glaze's fs calls, its `time` command). Instead,
+  `proto::fs`, `proto::time` and so on each hold the labels, the rules
+  table and client functions (`time::now(h) -> Result<(i64, u64, Source)>`),
+  so a server and its clients share one encoding.
+- **R3. `user/` by role, in a Cargo workspace.** Drivers (xhci, nvme, vblk,
+  rng, edu, console), services (init, names, fs, acpi, time, ramdisk) and
+  apps (glaze, filter, ping, hello, wasm) in their own folders, and ulib
+  split into `ulib` (system calls, IPC, heap), `ulib-virtio` and
+  `ulib-disk`. A top-level workspace gives one lock file, one `target/`
+  and `cargo test --workspace` for the host tests; the kernel and boot
+  crates, with their own targets, may stay outside it.
+- **R4. glaze in pieces.** 2,570 lines and 89 functions in one file: the
+  shell plus a debug front-end for every service. Split it into
+  `main`, `line`, `pipeline` and `fs` modules and a `cmds/` folder with a
+  file per service, most of them thin once R2's clients exist. Some
+  commands (`pci`, `trace`, `ps`) can become programs of their own now that
+  programs live on disk.
+- **R5. `abi` only the contract.** Keep syscalls, `SysInfo`, messages,
+  rights and protocols in `abi`. Move the host-tested libraries out to
+  `lib/`: the file-system format (`fs.rs`), `kx`, the calendar (`time`),
+  `heap`, `gpt`, and the device register layouts (`nvme`, `virtio`, `pci`,
+  `acpi`). A file-system change then no longer looks like an ABI change.
+- **R6. The test harness as a package.** `tools/qemu_test.py` is 2,860
+  lines. `tools/ktest/` gets a QEMU-session module, a file per area (boot,
+  IPC, fs, drivers, time, wasm) and one assertion helper (no more passing
+  a tuple to `check()`). `boot_test.py` and `um_test.py` share its driver.
+- **R7. The kernel's core apart from its platform code.** `pci`, `acpi`,
+  `fbcon`, `firmware` and `serial` move under `kernel/src/platform/`,
+  leaving `task`, `cap`, `mm`, `syscall`, `shm` and `trace` as the core.
+  `task.rs` (loading and spawning apart from scheduling) and `syscall.rs`
+  (a file per group of calls) split up.
+- **R8. The README into `docs/`.** At 1,630 lines it is the manual. The
+  README keeps what kiln is and how to build and run it; architecture, IPC
+  and capabilities, protocols, drivers, the shell, testing and
+  configuration each get a page, so a feature updates one page.
+- **R9. Names (optional).** "kiln" names the kernel; the OS around it could
+  be laid out as `kernel/`, `system/` (drivers and services) and `apps/`.
+
 ## Before the GUI
 
 1. **virtio library** (`user/`). *Done.* Modern virtio-pci only (`disable-legacy=on`):
