@@ -72,7 +72,7 @@ USER_DIR   := user/target/x86_64-unknown-none/release
 KX_TOOLS   := tools/kx/target/release
 # Every program is built; the ESP holds the boot programs .config keeps (the
 # kernel starts those, and doesn't look for the others).
-PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng
+PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng time
 optional    = $(if $(filter y,$(KILN_$(1))),$(2))
 BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI,xhci) \
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
@@ -82,7 +82,7 @@ SPAWNED    := hello
 # The initial ramdisk: a kiln volume with these programs in /bin and the
 # files under initrd/ (such as /etc/init), made for the configured size.
 INITRD     := build/initrd.img
-INITRD_BIN := glaze ping filter $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello)
+INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello)
 RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),4) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi

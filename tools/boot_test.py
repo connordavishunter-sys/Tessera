@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 
-from qemu_test import BOOT_MODULES, KILN_FIRST, KILN_SIZE, PROMPT, XHCI, Machine, TestFailure, file_hash, hmp, nvme_image, outside_kiln_hash, qemu_command, read_screen, screendump
+from qemu_test import date_of, BOOT_MODULES, KILN_FIRST, KILN_SIZE, PROMPT, XHCI, Machine, TestFailure, file_hash, hmp, nvme_image, outside_kiln_hash, qemu_command, read_screen, screendump
 
 KILN = "kiln"
 
@@ -481,6 +481,30 @@ def virtio_rate_limited(esp):
     return Boot(check, virtio_rng=False, args=["-device", "virtio-rng-pci,disable-legacy=on,addr=08.0,max-bytes=100,period=60000"])
 
 
+def rtc_boot(base, secs):
+    """The CMOS clock set to `base` (QEMU's -rtc, `secs` seconds since 1970)
+    when the machine starts: the kernel reads its BCD registers and its
+    century register, and the time service counts on from there. (OVMF
+    rewrites the century register for years 1998-2097, its range.)"""
+    def check(m, t):
+        expect_prompt(m, t)
+        m.type("time\r")
+        f = m.expect(r"\n(\w+day [^\n]+ UTC) \((-?\d+), from the CMOS clock\)\n", 10)
+        now = int(f[2])
+        if f[1] != date_of(now) or not secs <= now <= secs + 60:
+            raise TestFailure(f"time says {f[1]!r} ({now}), expected {date_of(secs)!r} or a little later\n" + m.tail())
+    return Boot(check, args=["-rtc", f"base={base}"])
+
+
+def rtc_2085(esp):
+    """The last two digits alone would make it 1985."""
+    return rtc_boot("2085-07-04T12:00:00", 3645086400)
+
+
+def rtc_1998(esp):
+    return rtc_boot("1998-12-31T23:59:30", 915148770)
+
+
 def pci_bridges(esp):
     """Two PCIe root ports, one empty and one with a USB controller behind
     it (the laptop's GPU sits behind such a port): the kernel finds devices
@@ -524,7 +548,7 @@ def loader_above_4gib(esp):
 
 SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_initrd,
              disk_persists, disk_without_kiln_partition, no_ps2_controller,
-             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, no_virtio_rng, virtio_transitional, virtio_rate_limited, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
+             panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, no_virtio_rng, virtio_transitional, virtio_rate_limited, rtc_2085, rtc_1998, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
 
 
 def main():

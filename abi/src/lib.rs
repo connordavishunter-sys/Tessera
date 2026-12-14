@@ -12,6 +12,7 @@ pub mod config {
 pub mod acpi;
 pub mod pci;
 pub mod clock;
+pub mod time;
 pub mod kx;
 pub mod fs;
 pub mod gpt;
@@ -498,6 +499,11 @@ pub struct SysInfo {
     /// Memory objects (`mem_create`) alive, and the pages they hold.
     pub mem_objects: u64,
     pub mem_pages: u64,
+    /// What the CMOS real-time clock said at boot, in seconds since 1970
+    /// (`time::rtc_secs`), and the uptime in ns when it said it (0: no
+    /// clock). The time service counts on from there.
+    pub rtc_secs: i64,
+    pub rtc_ns: u64,
 }
 
 /// Framebuffer mapping returned to the console driver.
@@ -744,6 +750,8 @@ pub const H_NAMES: u64 = 15;
 pub const H_DISKFS: u64 = 16;
 /// glaze's handle to the virtio entropy driver (`PROTO_RNG`).
 pub const H_RNG: u64 = 17;
+/// glaze's handle to the time service (`PROTO_TIME`), with SET.
+pub const H_TIME: u64 = 18;
 /// The name server's handle to the console (WRITE).
 pub const H_NAMES_CONSOLE: u64 = 2;
 /// init's handles: the console and the name server (both to hand on to
@@ -1046,6 +1054,52 @@ pub const PROTO_RNG: Protocol = Protocol {
         rule(0, RNG_READ, OP_CALL | OP_REPLAY, 0, 0),
         rule(0, RNG_TEST, OP_CALL, 0, 0),
         rule(0, RNG_CRASH, OP_CALL, 0, 0),
+    ],
+};
+
+// Time protocol, spoken by the time service: the time of day, counted on
+// from what the CMOS clock said at boot (`SysInfo::rtc_secs`), and dates
+// for any i64 of seconds since 1970, BC and AD (`time::Date`).
+/// The time now. The reply: `args[0]` seconds since 1970 (an i64),
+/// `args[1]` nanoseconds into that second, `args[2]` where the time came
+/// from (`TIME_FROM_*`), and the date in `data`.
+pub const TIME_NOW: u64 = 1;
+/// Make it `args[0]` seconds since 1970 (any i64). Needs `R_TIME_SET`. The
+/// reply is NOW's. The clock runs on from there; past the last second an
+/// i64 holds it wraps around to the first, 292 billion BC.
+pub const TIME_SET: u64 = 2;
+/// The date of `args[0]` seconds since 1970, in `data`.
+pub const TIME_FORMAT: u64 = 3;
+/// Seconds since 1970 of the date in `data` (`time::parse`), in
+/// `args[0]`; `E_INVAL` with why in `data` if it isn't one.
+pub const TIME_PARSE: u64 = 4;
+/// Fault. The restarted service has lost what SET said, and starts again
+/// from the CMOS clock.
+pub const TIME_CRASH: u64 = 5;
+pub const R_TIME_SET: u64 = 1 << 8;
+/// The CMOS clock at boot, counted on by the TSC.
+pub const TIME_FROM_RTC: u64 = 0;
+/// A SET.
+pub const TIME_FROM_SET: u64 = 1;
+/// No clock at boot: counted from 1970.
+pub const TIME_FROM_NONE: u64 = 2;
+
+pub const PROTO_TIME: Protocol = Protocol {
+    name: "time",
+    states: &["ready"],
+    labels: &[
+        ("NOW", TIME_NOW),
+        ("SET", TIME_SET),
+        ("FORMAT", TIME_FORMAT),
+        ("PARSE", TIME_PARSE),
+        ("CRASH", TIME_CRASH),
+    ],
+    rules: &[
+        rule(0, TIME_NOW, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, TIME_SET, OP_CALL | OP_REPLAY, R_TIME_SET, 0),
+        rule(0, TIME_FORMAT, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, TIME_PARSE, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, TIME_CRASH, OP_CALL, 0, 0),
     ],
 };
 
@@ -1398,7 +1452,7 @@ pub const PROTO_WASM: Protocol = Protocol {
     ],
 };
 
-pub const PROTOCOLS: [&Protocol; 13] = [
+pub const PROTOCOLS: [&Protocol; 14] = [
     &PROTO_CONSOLE,
     &PROTO_PING,
     &PROTO_GLAZE,
@@ -1412,6 +1466,7 @@ pub const PROTOCOLS: [&Protocol; 13] = [
     &PROTO_DISK,
     &PROTO_NAMES,
     &PROTO_RNG,
+    &PROTO_TIME,
 ];
 
 /// A protocol's index in `PROTOCOLS` (what `ep_create` takes).

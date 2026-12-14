@@ -491,17 +491,7 @@ fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'
     Ok(l)
 }
 
-fn spawn(tid: usize, name: &str, image: &'static [u8], driver: bool, restart: bool) {
-    spawn_with(tid, name, image, driver, false, restart);
-}
-
-fn spawn_with(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bool, restart: bool) {
-    load_task(tid, name, image, driver, pci, restart);
-    let t = &k().tasks[tid];
-    kinfo!("kiln: started task {} '{}' ({} pages) at {:#x}", tid, name, t.user_pages, t.base);
-}
-
-/// Load a task without saying so (the caller does).
+/// Load a task without saying so (`announce` does).
 fn load_task(tid: usize, name: &str, image: &'static [u8], driver: bool, pci: bool, restart: bool) {
     let t = &mut k().tasks[tid];
     set_name(t, name);
@@ -619,8 +609,9 @@ pub fn init(bi: &BootInfo) {
     k().fb = Some(bi.fb);
     k().initrd = initrd(bi);
     spawn_idle();
-    spawn(TID_CONSOLE, "console", module(bi, "console"), true, true);
-    // The rest start a few lines' worth at a time (`ps` has the details).
+    // The console: a driver (the framebuffer, the PS/2 keyboard).
+    load_task(TID_CONSOLE, "console", module(bi, "console"), true, false, true);
+    // They are announced a few to a line (`ps` has the details).
     // Those kiln.kconfig turns off aren't loaded (or looked for): calls to
     // their endpoints get E_DEAD.
     use abi::config::{PROG_ACPI, PROG_EDU, PROG_NVME, PROG_RNG, PROG_XHCI};
@@ -640,7 +631,7 @@ pub fn init(bi: &BootInfo) {
     if PROG_RNG {
         load_task(TID_RNG, "rng", module(bi, "rng"), false, true, true);
     }
-    announce("2-4, 11", &[TID_EDU, TID_XHCI, TID_ACPI, TID_RNG]);
+    announce("1-4, 11", &[TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RNG]);
     // The file system: a ramdisk holding the bytes, and the fs server,
     // which keeps its log there. Neither is a driver.
     load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);

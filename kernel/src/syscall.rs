@@ -723,6 +723,8 @@ fn sysinfo(uptr: u64) -> u64 {
         spawned: k.spawned,
         mem_objects,
         mem_pages,
+        rtc_secs: arch::wall().0,
+        rtc_ns: arch::wall().1,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }

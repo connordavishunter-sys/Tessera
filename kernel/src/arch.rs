@@ -733,6 +733,58 @@ pub fn tsc_hz() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// The CMOS real-time clock, read once at boot for the time service
+// ---------------------------------------------------------------------------
+
+/// What the RTC said (seconds since 1970) and `now_ns` when it said it;
+/// (0, 0) if there is no clock or it made no sense.
+static WALL: KCell<(i64, u64)> = KCell::new((0, 0));
+
+fn cmos(reg: u8) -> u8 {
+    outb(0x70, reg);
+    inb(0x71)
+}
+
+/// Wait for the RTC to finish updating its registers (it does once a
+/// second, for under 2 ms); false if it never does (no clock reads 0xFF).
+fn rtc_settled() -> bool {
+    let start = now_ns();
+    while cmos(abi::time::RTC_STATUS_A) & abi::time::RTC_UPDATING != 0 {
+        if now_ns() - start > 10_000_000 {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Read the date twice, until both reads agree, so an update between
+/// registers can't give a time that never was.
+fn init_rtc() {
+    for _ in 0..5 {
+        if !rtc_settled() {
+            return;
+        }
+        let a = abi::time::RTC_REGS.map(cmos);
+        if !rtc_settled() {
+            return;
+        }
+        if a == abi::time::RTC_REGS.map(cmos) {
+            if let Some(secs) = abi::time::rtc_secs(a, cmos(abi::time::RTC_STATUS_B)) {
+                *WALL.get() = (secs, now_ns().max(1));
+            }
+            return;
+        }
+    }
+}
+
+/// The RTC's reading at boot: (seconds since 1970, `now_ns` then), or
+/// (0, 0) without one.
+pub fn wall() -> (i64, u64) {
+    *WALL.get()
+}
+
+// ---------------------------------------------------------------------------
 // Memory protection features
 // ---------------------------------------------------------------------------
 
@@ -897,6 +949,7 @@ pub fn init() {
     init_apic();
     init_pic();
     init_timer();
+    init_rtc();
     let c = CLOCK.get();
     kinfo!(
         "kiln: GDT/TSS/IDT loaded, syscall/sysret on, device IRQs through {}",

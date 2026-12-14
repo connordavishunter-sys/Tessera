@@ -5,10 +5,10 @@ spaces, scheduling, IPC and interrupt delivery. The console driver, the
 glaze shell, the filter servers that glaze chains into pipelines, a
 WebAssembly runtime, a log-structured file system, a name server, init and
 the drivers (USB keyboards, ACPI, an NVMe driver, a virtio entropy driver
-on a shared virtio library) are ordinary user-mode
+on a shared virtio library) and a time service are ordinary user-mode
 tasks that talk over message passing. The kernel starts only the drivers,
 the servers and init. init starts the rest from the file system: glaze,
-ping, the filters and the wasm runtime come from the initial ramdisk the
+ping, the filters, the wasm runtime and the time service come from the initial ramdisk the
 loader reads, each with the handles `/etc/init` gives it, and the kernel
 restarts them if they crash. glaze spawns more programs at run time, from the
 ramdisk or from `/disk`, a volume on the disk's kiln partition that survives
@@ -30,11 +30,18 @@ kiln> ps
   ...
   17  wasm        recv-blocked     0.0    179         0  0x1d2cf000
   18  shout       recv-blocked     0.0     21         0  0x5fca4000
-  19  glaze       running          0.0     55         0  0x43e46000
+  19  time        recv-blocked     0.0     22         0  0x6b27b000
+  20  glaze       running          0.0     56         0  0x43e46000
 kiln> ps | grep ping | upper
   12  PING        RECV-BLOCKED     0.0     20         0  0X4F6CC000
 kiln> rng 8
 rng: 8 bytes: 3f 9a 07 c2 51 e8 6d 14
+kiln> time
+Sunday 13 December 2026 AD, 20:51:07 UTC (1797195067, from the CMOS clock)
+kiln> time set 500 BC
+time: set to Tuesday 1 January 500 BC, 00:00:00 UTC (-77914137600)
+kiln> time 9223372036854775807
+9223372036854775807: Sunday 4 December 292277026596 AD, 15:30:07 UTC
 kiln> wasm run fib 25
 wasm: main returned 75025 (2792027 instructions)
 kiln> wasm run traps.oob
@@ -106,7 +113,7 @@ and the programs use:
 | Menu | Options |
 | --- | --- |
 | Running in QEMU | guest memory, KVM, the CPU model (the accelerator's default, `max`, or one you name), `make run` without a window |
-| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme with the disk fs, rng); wasm and hello in the initial ramdisk (glaze, ping and filter always are) |
+| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme with the disk fs, rng); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
 | File system | the ramdisk's size (2 to 6 MiB, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
 | Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
 
@@ -157,7 +164,7 @@ make test                       # boot headless, drive glaze over serial, check 
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
 make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
-make kx-test                    # only the host tests (KX format, CPUID clock math, the file system, mkvol, NVMe and GPT...; see below)
+make kx-test                    # only the host tests (KX format, CPUID clock math, dates, the file system, mkvol, NVMe and GPT...; see below)
 ```
 
 `make test` runs the host tests, then `tools/boot_test.py`, then the
@@ -211,6 +218,10 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - a virtio entropy device limited to 100 bytes a minute: three 32-byte
   reads get all they ask for and the fourth the 4 bytes left, so the device
   fills a buffer part way and the driver passes on only what it wrote;
+- the CMOS clock at 4 July 2085 and at 31 December 1998 (QEMU's `-rtc
+  base=`): `time` shows the date, so the kernel read the clock's BCD
+  registers and its century register (the year's last two digits alone
+  would make 2085 1985). OVMF keeps the century register only for 1998-2097;
 - two PCIe root ports, one empty and one with an xHCI controller behind it:
   the kernel finds the device behind the bridge and reports the empty one;
 - no serial port and a full-speed (USB 1.1) keyboard on the xHCI controller,
@@ -266,6 +277,22 @@ different each time and never all zero, and checks a bad count is refused;
 at once, and the 800 replies are all different and none zero (each came
 from its own buffer); `rng_restart` crashes the driver, and the restarted one resets the device,
 sets its queue up again and passes all of that again.
+
+`abi::time`'s host tests check every day from 3000 BC to 3000 AD against a
+calendar counted one day at a time (date, weekday, leap days), known dates
+(1 January 1 AD was a Monday; 1 BC, a leap year, came just before it, with no
+year 0), the first and last second an i64 holds (292277022658 BC and
+292277026596 AD), dates read back from what they show across that whole
+range, the errors (year 0, 29 February 2001, a month 13, past the range), and
+the CMOS clock's registers (BCD or binary, 12 or 24 hours, with and without
+a century register, and nonsense). In QEMU, `time` checks the time service
+against the host's clock (QEMU's CMOS clock is the host's UTC) and that it
+runs on; dates for any second, BC and AD, checked against Python's
+`datetime`; dates read back, and the errors; that setting it needs the
+`SET` right; `time set 500 BC`; and setting it two seconds before the last
+second an i64 holds, after which it runs on into 292277022658 BC.
+`time_restart` crashes the service, which forgets what it was set to and
+starts again from the CMOS clock.
 The main suite runs with a USB keyboard on QEMU's xHCI controller, which
 offers only MSI-X (QEMU's default). `usb_poke` has the driver write to its
 MSI-X table: the kernel maps it read-only, so the driver dies of a page
@@ -432,7 +459,7 @@ The spawned-task tests:
   same slot on the same endpoint, its job's task handle still naming it;
   killed for good (its endpoint dead), a `-r` task exiting with 0 not
   restarted, a memory handle refused, and no memory lost;
-- the 14 free spawn slots filling up and being freed;
+- the 13 free spawn slots filling up and being freed;
 - services: init's `shout`, a spawned task looking it up and using it,
   glaze serving another, a name registered twice refused, and a dead
   service's endpoint failing with `E_DEAD` and its name dropped;
@@ -478,7 +505,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
 | `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards, and the slots of any handles the reply carried (`call 12 OPEN =0 notes` opens a file). `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs and rng endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng and time endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
@@ -486,6 +513,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
+| `time [<when>]`, `time set <when>`, `time crash` | the time now (and whether it came from the CMOS clock or a `set`); the date of `<when>`, which is seconds since 1970 (any i64, so 292 billion BC to 292 billion AD) or a date, `YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC\|AD]`, shown as seconds; `set` sets the clock (`time set 500 BC`), which runs on from there; `crash` kills the time service, and the restarted one has forgotten |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
 | `exit` | glaze exits (with status 1), and the kernel respawns it |
@@ -498,6 +526,7 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
   src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings
   src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
+  src/time.rs     dates BC and AD for any i64 of seconds, and the CMOS clock's registers (tested on the host)
   src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
   src/pci.rs      BAR decoding, the capability walk, class names (tested on the host)
   src/fs.rs       the file system's volume: a log of chunks, checkpoints, roll-forward, cleaning (tested on the host)
@@ -506,7 +535,8 @@ abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
-  src/arch.rs     GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC clock
+  src/arch.rs     GDT, TSS + I/O bitmap, IDT, I/O APICs (8259 PIC without ACPI), LAPIC timer + TSC clock,
+                  the CMOS clock (read once at boot)
   src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
   src/power.rs    reset (FADT register, 8042, 0xCF9, triple fault) and QEMU power-off
   src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
@@ -536,11 +566,12 @@ user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and the
   names.rs    the name server (task 8)
   init.rs     init (task 9): starts the services /etc/init lists, with the handles it gives each
   rng.rs      the virtio entropy driver (task 11), on ulib::virtio
-  In the initial ramdisk, started by init (tasks 12-19, in /etc/init's order):
+  In the initial ramdisk, started by init (tasks 12-20, in /etc/init's order):
   ping.rs     IPC echo server (task 12)
   filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 13-16, and shout)
   wasm.rs     the WebAssembly runtime server (task 17)
-  glaze.rs    the glaze shell (task 19)
+  time.rs     the time service (task 19)
+  glaze.rs    the glaze shell (task 20)
   hello.rs    the test program, for run and start
 initrd/      files for the initial ramdisk besides the programs: etc/init
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
@@ -572,7 +603,7 @@ build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
 build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng
                                  (edu, xhci, acpi, nvme and rng unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init and, in /bin,
-                                 glaze, ping, filter, wasm and hello (wasm and hello unless left out)
+                                 glaze, ping, filter, time, wasm and hello (wasm and hello unless left out)
 ```
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
@@ -898,8 +929,8 @@ their handles went, so no task can fill the kernel's table of 64. `stats`
 counts objects and their pages.
 
 Programs come from the file system. The build makes an *initial ramdisk*,
-a kiln volume holding `/etc/init` and, in `/bin`, glaze, ping, filter, wasm
-and hello; the loader reads it, the kernel hands it to whoever asks
+a kiln volume holding `/etc/init` and, in `/bin`, glaze, ping, filter, time,
+wasm and hello; the loader reads it, the kernel hands it to whoever asks
 (`initrd_read`), and the ramdisk starts out holding it, so the fs server
 mounts it instead of a new volume. `init` (task 9) reads `/etc/init`, where
 each entry names a service, its protocol, a program, options and arguments.
@@ -918,10 +949,11 @@ ping     ping      ping     restart private 1=self
 upper    pipe      filter   restart private 1=self  upper
 ...
 shout    pipe      filter   upper
+time     time      time     restart private 1=self
 glaze    glaze     glaze    restart private spawn
          1=@console/call,grant,trace,POWER  2=ping/send,call,grant,trace  3=self
          4=upper/call,grant,trace,WIRE  ...  16=@diskfs/call,grant,trace,WRITE
-         17=@rng/call,grant,trace
+         17=@rng/call,grant,trace  18=time/call,grant,trace,SET
 ```
 
 An entry with no `N=` gets its endpoint, init's console and the name server
@@ -1085,6 +1117,19 @@ gets a queue entry of its own and is answered when the device has filled
 it, so several clients' reads can be in flight at once; one more than the
 queue holds gets `E_FULL`. Its self-test fills the whole queue with one
 notify, three rounds over.
+
+**Time.** The kernel reads the CMOS clock once at boot (twice over, until
+two reads agree, so an update between registers can't give a time that
+never was), and `sysinfo` reports what it said and when. The `time`
+service (task 19, started by init) counts on from there with the kernel's
+uptime, to the nanosecond. It also shows dates for any i64 of seconds since
+1970, from 292277022658 BC to 292277026596 AD, in the proleptic Gregorian
+calendar (today's leap years carried back, as ISO 8601 does) with years
+written the usual way: 1 BC is followed by 1 AD, with no year 0. It reads
+dates back as well. glaze's handle has the `SET` right, which setting the
+clock needs, so `time set 500 BC` makes it 500 BC, and the clock runs on
+from there. Set two seconds before the last second an i64 holds, it runs
+on into 292 billion BC.
 
 **USB keyboards.** The `xhci` driver (task 3) takes each xHCI controller
 from the firmware (the legacy-support handoff, which also stops the
@@ -1358,7 +1403,7 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   not mounted (no FAT or other file systems).
 - The boot tasks (the drivers, the servers and init), their endpoints and
   their handles are fixed in the boot manifest. 22 tasks can be spawned,
-  init's eight among them, from programs of at most 1 MiB (the kernel's
+  init's nine among them, from programs of at most 1 MiB (the kernel's
   limit), with at most 54 run-time endpoints. Spawned tasks are not
   counted against any memory limit (each may take up to `HEAP_MAX` with
   `mem_alloc`, and a restartable one's image copy is kernel memory), and
@@ -1372,6 +1417,12 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   Programs come from the initial ramdisk the build makes, or files written
   later, on `/disk` too. WebAssembly modules run in
   the one `wasm` server, one at a time, without floats or tables.
+- Time: UTC only, no time zones; no leap seconds (as in Unix time); the
+  CMOS clock is read once, at boot, to the second, and never written, so
+  `time set` lasts until the time service restarts (it starts again from
+  the CMOS clock) or the machine reboots. Only glaze may set it: the
+  service is private, as the name server would hand out its `SET` right
+  with every lookup.
 - Shared memory: objects of up to 1 MiB (256 pages), 64 in the system
   and 8 alive per creating task, up to 8 mappings per task; no resizing,
   no mapping part of an object, and no way to take a mapping away from a

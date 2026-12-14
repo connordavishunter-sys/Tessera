@@ -16,6 +16,7 @@ Exit status: 0 if every test passed, 1 otherwise.
 import argparse
 import hashlib
 import base64
+import datetime
 import os
 import re
 import socket
@@ -164,7 +165,7 @@ def free_kib(m):
 
 BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init", "rng")
 # What the initial ramdisk's /bin holds: what init starts, and hello.
-INITRD_PROGRAMS = ("glaze", "ping", "filter", "wasm", "hello")
+INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello")
 # The boot programs and the initial ramdisk.
 BOOT_MODULES = len(BOOT_PROGRAMS) + 1
 
@@ -209,12 +210,12 @@ def test_boot(m, st):
     m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
     m.expect(r"kiln: PCI: 9 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
-    f = m.expect(r"kiln: started task 1 'console' \(\d+ pages\) at 0x([0-9a-f]+)\s")
+    f = m.expect(r"kiln: started tasks 1-4, 11 'console' at 0x([0-9a-f]+)\s")
     st.boot_bases = {"console": int(f[1], 16)}
     m.expect(r"kiln: starting scheduler")
     # init starts the rest from the initial ramdisk, as /etc/init lists
     # them: glaze last, with handles to the servers before it.
-    for tid, task in ((12, "ping"), (19, "glaze")):
+    for tid, task in ((12, "ping"), (19, "time"), (20, "glaze")):
         f = m.expect(rf"kiln: task 9 'init' spawned task {tid} '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
         st.boot_bases[task] = int(f[1], 16)
     m.expect(r"Type 'help' for a list of commands\.")
@@ -226,7 +227,7 @@ def test_boot(m, st):
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
     # The ramdisk starts with the initial ramdisk image, which the fs
     # server mounts; init starts the service /etc/init lists.
-    wait_for(m, r"fs: mounted: replayed 0 chunks in \d+ us: 6 files, 2 directories, \d+ bytes\n", 20)
+    wait_for(m, r"fs: mounted: replayed 0 chunks in \d+ us: 7 files, 2 directories, \d+ bytes\n", 20)
     wait_for(m, r"kiln: task 9 'init' spawned task 18 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
     wait_for(m, r"init: started 'shout' \(filter upper\) as task 18, pipe registered\n", 20)
     # The disk fs (task 10) makes a new volume on the test disk's kiln
@@ -673,7 +674,7 @@ def test_acpi_power_right(m, st):
 
 def spawned(out, name):
     """The kernel's line for a task glaze spawned: its slot."""
-    f = re.search(rf"kiln: task 19 'glaze' spawned task (\d+) '{name}' \(\d+ pages\) at 0x[0-9a-f]+\n", out)
+    f = re.search(rf"kiln: task 20 'glaze' spawned task (\d+) '{name}' \(\d+ pages\) at 0x[0-9a-f]+\n", out)
     check(f, f"no spawn line for '{name}'", out)
     return int(f[1])
 
@@ -684,7 +685,7 @@ def test_spawn(m, st):
     exit, or a fault."""
     out = m.run("run hello")
     tid = spawned(out, "hello")
-    check(tid >= 20, f"spawned into slot {tid}: 12-19 are what init starts, below are the boot tasks")
+    check(tid >= 21, f"spawned into slot {tid}: 12-20 are what init starts, below are the boot tasks")
     check(re.search(r"^hello: I am 'hello', spawned at 0x[0-9a-f]+ with \d+ pages, and no arguments$", out, re.M), "hello", out)
     check(out.endswith(f"run: task {tid} 'hello' exited with 0\n"), "exit status", out)
     out = m.run("run hello exit 7")
@@ -776,7 +777,7 @@ def test_spawn_bad_images(m, st):
     changing anything."""
     before = free_kib(m)
     out = m.run("run /etc/init")
-    check(re.search(r"kiln: task 19 'glaze' could not spawn 'init': .+\n", out) and out.endswith("run: /etc/init: E_INVAL\n"),
+    check(re.search(r"kiln: task 20 'glaze' could not spawn 'init': .+\n", out) and out.endswith("run: /etc/init: E_INVAL\n"),
           "a text file was loaded", out)
     m.run("echo KX not really > docs/fake.kx")
     out = m.run("run /docs/fake.kx")
@@ -858,16 +859,16 @@ def test_restartable(m, st):
 
 
 def test_task_slots(m, st):
-    """Slots 12-33 are for spawned tasks: what init starts has 12-19 (glaze
-    is 19), so 14 more fit, and the next spawn is refused. Killing them
+    """Slots 12-33 are for spawned tasks: what init starts has 12-20 (glaze
+    is 20), so 13 more fit, and the next spawn is refused. Killing them
     frees them all."""
     before = free_kib(m)
-    for j in range(1, 15):
+    for j in range(1, 14):
         out = m.run("start hello forever")
-        check(out.endswith(f"start: job {j}: task {19 + j} 'hello'\n"), f"start {j}", out)
+        check(out.endswith(f"start: job {j}: task {20 + j} 'hello'\n"), f"start {j}", out)
     out = m.run("start hello forever")
-    check(out == "start: hello: E_NOSPACE\n", "a 15th spawned task", out)
-    for j in range(1, 15):
+    check(out == "start: hello: E_NOSPACE\n", "a 14th spawned task", out)
+    for j in range(1, 14):
         check("was killed" in m.run(f"kill {j}"), f"kill {j}")
     check(m.run("run hello exit 1").endswith("exited with 1\n"), "spawning after the slots were freed")
     check(free_kib(m) == before, "spawned tasks leaked memory")
@@ -1115,6 +1116,89 @@ def test_rng_restart(m, st):
     since(m, start, r"kiln: PCI 00:08\.0 claimed by 'rng'")
     test_rng(m, st)
 
+def date_of(secs):
+    """What the time service shows for `secs` seconds since 1970, worked out
+    with Python's datetime: shifted by whole 400-year cycles (146097 days,
+    a whole number of weeks) into its range."""
+    days, s = divmod(secs, 86400)
+    k = days // 146097
+    d = datetime.date(1970, 1, 1) + datetime.timedelta(days=days - k * 146097)
+    y = d.year + 400 * k
+    era = f"{y} AD" if y >= 1 else f"{1 - y} BC"
+    return f"{d.strftime('%A')} {d.day} {d.strftime('%B')} {era}, {s // 3600:02}:{s // 60 % 60:02}:{s % 60:02} UTC"
+
+
+def time_now(m):
+    """glaze's `time`: (seconds, where from), after checking the date shown
+    is those seconds'."""
+    out = m.run("time")
+    f = re.fullmatch(r"(.+) \((-?\d+), ([^)]+)\)\n", out)
+    check(f, "time", out)
+    secs = int(f[2])
+    check(f[1] == date_of(secs), f"time shows {f[1]!r} for {secs}, expected {date_of(secs)!r}")
+    return secs, f[3]
+
+
+def test_time(m, st):
+    """The time service counts on from the CMOS clock (QEMU's is the host's
+    UTC), shows any i64 of seconds as a date, BC or AD, reads dates back,
+    and lets glaze (with the SET right) make it 500 BC."""
+    # The kernel reads the CMOS clock as soon as its own clock starts, so
+    # within a few ms of uptime 0 (more, if it caught the clock updating).
+    f = re.search(r"^cmos clock    (-?\d+) s since 1970 at (\d+) us uptime$", m.run("stats"), re.M)
+    check(f and abs(int(f[1]) - time.time()) < 600 and int(f[2]) < 100_000, "stats: the CMOS clock at boot", f[0] if f else "")
+    secs, src = time_now(m)
+    check(src == "from the CMOS clock", "where the time came from", src)
+    check(abs(secs - time.time()) < 5, f"the time service says {secs}, the host {time.time():.0f}")
+    time.sleep(2.2)
+    later, _ = time_now(m)
+    check(2 <= later - secs <= 4, f"2.2 s later the clock moved {later - secs} s")
+    for t in (0, -1, 951782400, -62135596800, -62135596801, -77914137600, 2**63 - 1, -2**63, 1797166245):
+        check(m.run(f"time {t}") == f"{t}: {date_of(t)}\n", f"time {t}")
+    for text, t in (("500 BC", -77914137600), ("44-3-15 12:00 BC", -63517780800), ("1-12-31 23:59:59 bc", -62135596801),
+                    ("2000-02-29", 951782400), ("292277026596-12-04 15:30:07", 2**63 - 1),
+                    ("292277022658-01-27 08:29:52 BC", -2**63)):
+        check(m.run(f"time {text}") == f"{t}: {date_of(t)}\n", f"time {text}")
+    for text, why in (("0 AD", "there was no year 0 (1 BC is followed by 1 AD)"), ("2001-02-29", "no such day in that month"),
+                      ("2000-13-01", "no such month"), ("2000 24:00", "no such time of day"),
+                      ("9223372036854775808", "too far from 1970 for 64 bits of seconds"),
+                      ("292277022658-01-27 08:29:51 BC", "too far from 1970 for 64 bits of seconds"),
+                      ("half past nine", "expected YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD] [UTC]")):
+        check(m.run(f"time {text}") == f"time: {why}\n", f"time {text}")
+    # Setting it needs the SET right: a copy of glaze's handle without it
+    # is refused by the kernel, and reading through it still works.
+    noset = new_handle(m, "dup 18 call")
+    check(raw(m, f"call {noset} SET 5") == ("E_PERM", "ready"), "SET without the right was not refused")
+    check(raw(m, f"call {noset} NOW")[0] == "ok", "NOW without SET")
+    m.run(f"close {noset}")
+    out = m.run("time set 500 BC")
+    check(out == f"time: set to {date_of(-77914137600)} (-77914137600)\n", "time set 500 BC", out)
+    secs, src = time_now(m)
+    check(src == "as set" and -77914137600 <= secs <= -77914137600 + 2, "after time set 500 BC", f"{secs}, {src}")
+    # Two seconds before the last an i64 holds: it runs on into 292
+    # billion BC.
+    out = m.run("time set 9223372036854775806")
+    check(out == f"time: set to {date_of(2**63 - 2)} (9223372036854775806)\n", "time set to the end", out)
+    time.sleep(3.2)
+    secs, _ = time_now(m)
+    check(-2**63 <= secs <= -2**63 + 3, f"3 s after the last second but two the clock says {secs}")
+    check(m.run("time set") == "usage: time set <seconds since 1970 | YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD]>\n", "time set alone")
+    check(m.run("time set 0 AD") == "time: there was no year 0 (1 BC is followed by 1 AD)\n", "time set to a bad date")
+    check(time_now(m)[1] == "as set", "a bad SET changed the clock")
+
+
+def test_time_restart(m, st):
+    """What SET said lives only in the time service: the restarted service
+    starts again from the CMOS clock."""
+    m.run("time set 500 BC")
+    start = len(m.text())
+    out = m.run("time crash")
+    check(out.endswith("time: E_DEAD\n"), "the crash call didn't fail with E_DEAD", out)
+    since(m, start, r"kiln: restarted task 19 'time'")
+    secs, src = time_now(m)
+    check(src == "from the CMOS clock" and abs(secs - time.time()) < 5, "after a restart", f"{secs}, {src}")
+
+
 def test_echo(m, st):
     out = m.run("echo hello   kiln world")
     check(out == "hello kiln world\n", "echo output wrong", out)
@@ -1155,7 +1239,8 @@ def test_ps(m, st):
         "wc": (16, "recv-blocked"),
         "wasm": (17, "recv-blocked"),
         "shout": (18, "recv-blocked"),
-        "glaze": (19, "running"),
+        "time": (19, "recv-blocked"),
+        "glaze": (20, "running"),
     }
     for name, (tid, state) in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")
@@ -1202,7 +1287,7 @@ def in_glaze(st, addr):
 
 
 def expect_new_glaze_base(m, st, why, restart):
-    f = m.expect(r"kiln: restarted task 19 'glaze' at 0x([0-9a-f]+)\s")
+    f = m.expect(r"kiln: restarted task 20 'glaze' at 0x([0-9a-f]+)\s")
     m.expect(rf"\[glaze restarted by the kernel, restart #{restart}\]")
     m.expect(re.escape(PROMPT))
     base = int(f[1], 16)
@@ -1244,6 +1329,8 @@ def test_handles(m, st):
     want[16] = ("client", "0x00000001", "fs", "ready", restarts["diskfs"], ["call", "grant", "trace", "WRITE"])
     # The virtio entropy driver.
     want[17] = ("client", "'glaze'", "rng", "ready", restarts["rng"], ["call", "grant", "trace"])
+    # The time service, which glaze may set.
+    want[18] = ("client", "'glaze'", "time", "ready", restarts["time"], ["call", "grant", "trace", "SET"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1450,7 +1537,7 @@ def test_tickless(m, st):
 def test_crash_restarts_glaze(m, st):
     m.type("crash kernel\r")
     m.expect(r"reading kernel memory at 0xffffffff80000000")
-    m.expect(r"kiln: task 19 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
+    m.expect(r"kiln: task 20 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
     expect_new_glaze_base(m, st, "after a crash", 1)
     check("isolation is broken" not in m.text(), "user mode read kernel memory")
     rows = ps(m)
@@ -1482,7 +1569,7 @@ def test_exit_restarts_glaze(m, st):
 def test_nx_stack(m, st):
     m.type("crash nx\r")
     m.expect(r"jumping to code on the stack at 0x7fff")
-    m.expect(r"kiln: task 19 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
+    m.expect(r"kiln: task 20 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
     expect_new_glaze_base(m, st, "after an NX fault", 3)
     check("NX is not enforced" not in m.text(), "user code ran from the stack")
 
@@ -1491,7 +1578,7 @@ def test_wx_text(m, st):
     m.type("crash wx\r")
     f = m.expect(r"writing to my own code at 0x([0-9a-f]+)\.\.\.")
     check(in_glaze(st, int(f[1], 16)), f"glaze's code at {f[1]} is outside its image at {st.glaze_base:#x}")
-    m.expect(rf"kiln: task 19 'glaze' killed: page fault .*\(protection violation on write at 0x{f[1]}\)")
+    m.expect(rf"kiln: task 20 'glaze' killed: page fault .*\(protection violation on write at 0x{f[1]}\)")
     expect_new_glaze_base(m, st, "after a W^X fault", 4)
     check("text is writable" not in m.text(), "user code wrote to its own text")
 
@@ -1502,7 +1589,7 @@ def nx_image_data(m, st, kind, what, restart):
     m.type(f"crash {kind}\r")
     f = m.expect(rf"jumping to {what} data at 0x([0-9a-f]+)\.\.\.")
     check(in_glaze(st, int(f[1], 16)), f"glaze's {what} data at {f[1]} is outside its image at {st.glaze_base:#x}")
-    m.expect(rf"kiln: task 19 'glaze' killed: page fault at rip=0x{f[1]} \(instruction fetch from non-executable page")
+    m.expect(rf"kiln: task 20 'glaze' killed: page fault at rip=0x{f[1]} \(instruction fetch from non-executable page")
     expect_new_glaze_base(m, st, f"after an NX fault in {what} data", restart)
     check("it is executable" not in m.text(), f"user code ran from {what} data")
 
@@ -1519,7 +1606,7 @@ def test_int80_is_gone(m, st):
     # Every system call so far went through `syscall`; the old `int 0x80`
     # gate must no longer be reachable from user mode (#GP, error = vector*8+2).
     m.type("crash int80\r")
-    f = m.expect(r"kiln: task 19 'glaze' killed: general protection fault at rip=0x([0-9a-f]+) \(error code 0x402\)")
+    f = m.expect(r"kiln: task 20 'glaze' killed: general protection fault at rip=0x([0-9a-f]+) \(error code 0x402\)")
     check(in_glaze(st, int(f[1], 16)), f"the fault at rip={f[1]} is outside glaze's image at {st.glaze_base:#x}")
     expect_new_glaze_base(m, st, "after int 0x80", 7)
     check("int 0x80 still works" not in m.text(), "int 0x80 still enters the kernel")
@@ -1587,7 +1674,7 @@ def test_replay(m, st):
     # sees the answer, and its handle is still in a known state.
     out, res = call("call 2 FLAKY =1 +1")
     check(out.count("killed: page fault") == 1, "ping should crash once", out)
-    check("died in a call from task 19; replaying it" in out, "no replay", out)
+    check("died in a call from task 20; replaying it" in out, "no replay", out)
     check(res == ("ok", "session"), f"a replayed call: {res}", out)
     check("reply args[0] = 1" in out, "the server should see one replay", out)
     check(ps(m)["ping"][3] == r0 + 1, "ping restarts after one replay")
@@ -2436,6 +2523,8 @@ TESTS = [
     test_rng,
     test_rng_clients,
     test_rng_restart,
+    test_time,
+    test_time_restart,
     test_nvme,
     test_nvme_read,
     test_nvme_sum,

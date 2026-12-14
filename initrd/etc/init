@@ -11,6 +11,9 @@ wc       pipe      filter   restart private 1=self  wc
 wasm     wasm      wasm     restart private 1=self
 # A service anyone can look up.
 shout    pipe      filter   upper
+# The time of day, from the CMOS clock at boot. Private: only glaze, which
+# may SET it, has a handle.
+time     time      time     restart private 1=self
 # The shell: the operator's handles, from init's (@...) and to the servers
 # above. It may spawn tasks, and its console handle may reboot and power off.
 glaze    glaze     glaze    restart private spawn
@@ -21,4 +24,4 @@ glaze    glaze     glaze    restart private spawn
          11=@acpi/call,trace,POWER  12=@fs/call,grant,trace,WRITE
          13=@block/call,trace  14=@disk/call,trace
          15=@names/call,grant,trace,REGISTER  16=@diskfs/call,grant,trace,WRITE
-         17=@rng/call,grant,trace
+         17=@rng/call,grant,trace  18=time/call,grant,trace,SET

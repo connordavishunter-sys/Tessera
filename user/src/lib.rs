@@ -133,7 +133,7 @@ pub fn ep_create(protocol: u64) -> u64 {
 /// POWER and the pipe's WIRE).
 pub const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 8] = [
+pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 9] = [
     ("console", R_CON_POWER, "POWER"),
     ("console", R_CON_INPUT, "INPUT"),
     ("pipe", R_PIPE_WIRE, "WIRE"),
@@ -142,6 +142,7 @@ pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 8] = [
     ("block", R_BLK_WRITE, "WRITE"),
     ("disk", R_DISK_WRITE, "WRITE"),
     ("names", R_NAMES_REGISTER, "REGISTER"),
+    ("time", R_TIME_SET, "SET"),
 ];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.

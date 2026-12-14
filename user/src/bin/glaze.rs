@@ -174,6 +174,7 @@ fn run(cmdline: &str) {
         "pci" => pci(parts),
         "edu" => edu(parts.next()),
         "rng" => rng(parts.next()),
+        "time" => time(parts),
         "usb" => usb(parts.next()),
         "nvme" => nvme(parts),
         "acpi" => acpi(parts.next()),
@@ -420,6 +421,9 @@ fn help() {
     println!("  edu [crash]     run the edu driver's self-test (QEMU -device edu), or crash it");
     println!("  rng [n|test|crash]  n random bytes (default 32) from the virtio entropy driver,");
     println!("                  its self-test, or crash it (QEMU -device virtio-rng-pci)");
+    println!("  time [<when>]   the time now, or the date of <when>: seconds since 1970 (any i64)");
+    println!("                  or YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD], which it shows as seconds");
+    println!("  time set <when>  set the clock (500 BC, say); time crash: crash the time service");
     println!("  usb [poke]      the USB controllers and devices the xhci driver found;");
     println!("                  poke: the driver writes its MSI-X table (it should die and restart)");
     println!("  nvme            the NVMe disk: controller, namespace, partitions, free space");
@@ -472,6 +476,11 @@ fn stats() {
     let ms = si.uptime_ns / 1_000_000;
     println!("uptime        {}.{:03} s (TSC {} MHz)", ms / 1000, ms % 1000, si.tsc_hz / 1_000_000);
     println!("timer irqs    {} (tickless: only when a timeout or time slice is due)", si.timer_irqs);
+    if si.rtc_ns == 0 {
+        println!("cmos clock    none");
+    } else {
+        println!("cmos clock    {} s since 1970 at {} us uptime", si.rtc_secs, si.rtc_ns / 1000);
+    }
     println!(
         "memory        {} KiB free of {} KiB ({} MiB), {} KiB in task page tables",
         si.free_frames * 4,
@@ -851,7 +860,7 @@ fn crash(what: &str) {
 // ---------------------------------------------------------------------------
 
 /// The handles glaze traces through, and each one's read cursor.
-const NT: usize = 12;
+const NT: usize = 13;
 const TRACED: [(u64, &str); NT] = [
     (H_CONSOLE, "console"),
     (H_PING, "ping"),
@@ -865,6 +874,7 @@ const TRACED: [(u64, &str); NT] = [
     (H_DISK, "nvme"),
     (H_DISKFS, "diskfs"),
     (H_RNG, "rng"),
+    (H_TIME, "time"),
 ];
 static CURSORS: [core::sync::atomic::AtomicU64; NT] = [const { core::sync::atomic::AtomicU64::new(0) }; NT];
 
@@ -1229,6 +1239,80 @@ fn rng(what: Option<&str>) {
         print!(" {:02x}", b);
     }
     println!();
+}
+
+/// The time service: NOW, FORMAT, PARSE, SET (glaze's handle has the SET
+/// right) or CRASH.
+fn time<'a>(parts: impl Iterator<Item = &'a str>) {
+    // The words, joined by single spaces.
+    let mut text = [0u8; MSG_DATA];
+    let mut len = 0;
+    for w in parts {
+        for b in (if len > 0 { " " } else { "" }).bytes().chain(w.bytes()) {
+            if len == MSG_DATA {
+                return println!("time: too long");
+            }
+            text[len] = b;
+            len += 1;
+        }
+    }
+    let text = core::str::from_utf8(&text[..len]).unwrap_or("");
+    let ask = |label: u64, args: u64, data: &str, m: &mut Message| -> bool {
+        *m = Message::new(label);
+        m.args[0] = args;
+        m.set_bytes(data.as_bytes());
+        let r = call_timeout(H_TIME, m, 5_000);
+        let r = if is_err(r) { r } else { m.label };
+        if is_err(r) {
+            let why = core::str::from_utf8(m.bytes()).unwrap_or("");
+            let why = if r == m.label && !why.is_empty() { why } else { err_name(r) };
+            println!("time: {}", why);
+        }
+        !is_err(r)
+    };
+    let mut m = Message::new(0);
+    if text == "crash" {
+        if ask(TIME_CRASH, 0, "", &mut m) {
+            println!("time: it didn't crash");
+        }
+        return;
+    }
+    let (set, when) = match text.strip_prefix("set") {
+        Some(w) if w.is_empty() || w.starts_with(' ') => (true, w.trim_start()),
+        _ => (false, text),
+    };
+    let secs = if when.is_empty() {
+        None
+    } else if let Ok(n) = when.parse::<i64>() {
+        Some(n)
+    } else if ask(TIME_PARSE, 0, when, &mut m) {
+        Some(m.args[0] as i64)
+    } else {
+        return;
+    };
+    match (set, secs) {
+        (true, None) => println!("usage: time set <seconds since 1970 | YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD]>"),
+        (true, Some(t)) => {
+            if ask(TIME_SET, t as u64, "", &mut m) {
+                println!("time: set to {} ({})", core::str::from_utf8(m.bytes()).unwrap_or("?"), m.args[0] as i64);
+            }
+        }
+        (false, Some(t)) => {
+            if ask(TIME_FORMAT, t as u64, "", &mut m) {
+                println!("{}: {}", t, core::str::from_utf8(m.bytes()).unwrap_or("?"));
+            }
+        }
+        (false, None) => {
+            if ask(TIME_NOW, 0, "", &mut m) {
+                let from = match m.args[2] {
+                    TIME_FROM_RTC => "from the CMOS clock",
+                    TIME_FROM_SET => "as set",
+                    _ => "no clock: counted from 1970 at boot",
+                };
+                println!("{} ({}, {})", core::str::from_utf8(m.bytes()).unwrap_or("?"), m.args[0] as i64, from);
+            }
+        }
+    }
 }
 
 fn task_name(tid: u8) -> [u8; 16] {
