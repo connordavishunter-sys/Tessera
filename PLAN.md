@@ -42,23 +42,20 @@ times, update the README.
    tasks (22 spawned), run-time endpoints (55), handles per task (48),
    shared-memory objects (64), and program size (1 MiB). Count each
    spawned task's memory against a limit.
-8. **SMP** (QEMU `-smp`). Start the other CPUs, lock the kernel's tables,
-   flush TLBs across CPUs (shootdowns), and give each CPU its own run
-   queue or a shared one. This is the biggest kernel change, and it gets
-   harder with each feature.
-9. **Threads within a task.** Several schedulable contexts sharing one
+8. **Threads within a task.** Several schedulable contexts sharing one
    address space and one handle table: a render thread beside the event
-   loop.
-10. **Lifecycle cleanup.**
-    - Task handles that can be passed, so a session manager can end apps.
-    - A restart backoff for crash loops.
-    - The name server keeping its registrations across a restart, or init
-      re-registering its services.
-11. **virtio-input.** Keyboard (all keys, layouts), mouse and tablet
+   loop. Even on one CPU, ulib's heap then needs a lock, since a thread
+   can be preempted mid-allocation.
+9. **Lifecycle cleanup.**
+   - Task handles that can be passed, so a session manager can end apps.
+   - A restart backoff for crash loops.
+   - The name server keeping its registrations across a restart, or init
+     re-registering its services.
+10. **virtio-input.** Keyboard (all keys, layouts), mouse and tablet
     events, through an input server that clients subscribe to.
-12. **virtio-gpu (2D).** Mode setting, resources backed by shared memory,
+11. **virtio-gpu (2D).** Mode setting, resources backed by shared memory,
     and a transfer and flush per damaged rectangle.
-13. **Frame timing and wall-clock time.** A reliable ~60 Hz tick (or the
+12. **Frame timing and wall-clock time.** A reliable ~60 Hz tick (or the
     device's vsync), and the date and time from the CMOS RTC.
 
 Helpful along the way, not blocking:
@@ -74,9 +71,23 @@ virtio-net isn't needed for the GUI; it can go before or after.
 
 ## The GUI
 
-14. **Compositor / display server.** Owns virtio-gpu and the input server.
+13. **Compositor / display server.** Owns virtio-gpu and the input server.
     Clients draw into shared surfaces and send damage; it composes,
     flushes, and routes input to the focused window.
-15. **Toolkit.** Font rendering (from the DejaVu font already used by the
+14. **Toolkit.** Font rendering (from the DejaVu font already used by the
     console), basic widgets, and an event loop on top of step 6.
-16. **A terminal running glaze**, the first real app.
+15. **A terminal running glaze**, the first real app.
+
+## Later, optional
+
+SMP is not needed for the GUI: one core composes and flushes a 1080p
+frame at 60 Hz comfortably. It waits until after the GUI, or for good.
+Meanwhile new kernel code keeps it cheap to add later: state lives in the
+kernel's tables rather than scattered globals, the current task is reached
+through one accessor, and code takes a lock rather than relying on
+interrupts being off where either would do.
+
+- **SMP** (QEMU `-smp`). Start the other CPUs, lock the kernel's tables,
+  flush TLBs across CPUs (shootdowns), and give each CPU its own run queue
+  or a shared one. This is the biggest kernel change, and it gets harder
+  with each feature.
