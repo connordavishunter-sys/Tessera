@@ -52,6 +52,12 @@ def boot_privileges():
 
 
 BOOT_PRIVILEGES = boot_privileges()
+# What `ps` may show for the console between commands. QEMU's UART takes
+# each byte at once, so the console is always back in recv. A UART that
+# sends at line rate (tools/bochs.py's) interrupts the console while glaze
+# runs, and the kernel switches to a woken driver at once only from idle:
+# the console may be waiting its turn there.
+CONSOLE_STATES = ("recv-blocked",)
 INIT_CONF = os.path.join(os.path.dirname(__file__), "..", "initrd", "etc", "init")
 INIT_SERVICES = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t"]
 # Those init lets spawn (the `spawn` option).
@@ -251,6 +257,8 @@ def test_boot(m, st):
         st.boot_bases[task] = int(f[1], 16)
     m.expect(r"Type 'help' for a list of commands\.")
     m.expect(re.escape(PROMPT))
+    # QEMU's UART takes each byte at once: the console writes it directly.
+    check("console: COM1 sends at line rate" not in m.text(), "the console took QEMU's UART for a slow one", m.tail())
     # The USB driver prints what it found when it is ready, before or after
     # glaze's prompt: wait for it, so it doesn't land in a later test's output.
     wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
@@ -741,7 +749,7 @@ def test_acpi_check(m, st):
     out = m.run("acpi check")
     # RAM, LAPIC, I/O APIC, ECAM, five ports, the edu device's configuration
     # and BAR, IRQ 1, the heap.
-    check(re.search(r"^acpi check: 13 of 13 refused$", out, re.M), "the kernel allowed the ACPI server something", out)
+    check(re.search(r"^acpi check: 14 of 14 refused$", out, re.M), "the kernel allowed the ACPI server something", out)
 
 
 def test_acpi_power_right(m, st):
@@ -1476,7 +1484,8 @@ def test_ps(m, st):
     del expect["idle"]
     for name, state in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")
-        check(rows[name][1] == state, f"ps '{name}' is {rows[name][1]}, expected {state}")
+        ok = rows[name][1] in CONSOLE_STATES if name == "console" else rows[name][1] == state
+        check(ok, f"ps '{name}' is {rows[name][1]}, expected {state}")
         check(rows[name][3] == 0, f"'{name}' already restarted {rows[name][3]} times")
     st.glaze_pages = rows["glaze"][2]
 
@@ -1797,7 +1806,7 @@ def test_handle_passing(m, st):
         m.run(f"close {h}")
     test_handles(m, st)  # back to the boot handles
     rows = ps(m)
-    check(rows["ping"][1] == "recv-blocked" and rows["console"][1] == "recv-blocked", f"a server is stuck: {rows}")
+    check(rows["ping"][1] == "recv-blocked" and rows["console"][1] in CONSOLE_STATES, f"a server is stuck: {rows}")
 
 
 def test_sleep(m, st):
@@ -2027,7 +2036,11 @@ def test_trace(m, st):
         evs = trace_events(out)
         check(evs, f"{cmd!r} traced nothing", out)
         check([e[0] for e in evs] == sorted(e[0] for e in evs), "trace not in time order", out)
-        return out, [(a, v, r) for _, a, v, r in evs if " WRITE" not in r and "ping" in (a + r) or a == "kiln"]
+        # Leave out the output: glaze's WRITEs and, where the UART sends at
+        # line rate (tools/bochs.py), the console's interrupts for it (the
+        # UART's, and the kernel's log growing).
+        output = lambda a, v, r: " WRITE" in r or ((a, v) == ("kiln", "irq") and r.endswith("-> console"))
+        return out, [(a, v, r) for _, a, v, r in evs if not output(a, v, r) and ("ping" in (a + r) or a == "kiln")]
 
     out, evs = ping_events("trace call 2 ECHO =41")
     want = [
@@ -2125,8 +2138,10 @@ def test_pipelines(m, st):
     check(out == "DLROW NLIK OLLEH\n", "echo | rev | upper | console", out)
 
     # Any command is a source; grep takes an argument; wc counts at the end.
-    plain = [l for l in m.run("ps").splitlines() if "recv-blocked" in l]
-    out = m.run("ps | grep recv-blocked | wc")
+    # (The tasks without privileges: what ps shows of the console's state
+    # may differ from one run to the next; see CONSOLE_STATES.)
+    plain = [l for l in m.run("ps").splitlines() if "----" in l]
+    out = m.run("ps | grep ---- | wc")
     f = re.fullmatch(r"\s*(\d+)\s+(\d+)\s+(\d+)\n", out)
     check(f, "ps | grep | wc printed no counts", out)
     words = sum(len(l.split()) for l in plain)

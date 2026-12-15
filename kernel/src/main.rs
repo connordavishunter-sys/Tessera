@@ -107,6 +107,7 @@ pub fn kernel_main(bi: &'static BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     static PANICKING: KCell<bool> = KCell::new(false);
+    serial::reclaim(); // to the UART directly: the console may never relay it
     if !core::mem::replace(PANICKING.get(), true) {
         // A machine without a serial port shows the panic only on screen.
         fbcon::take_over();

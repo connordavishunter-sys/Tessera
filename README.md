@@ -162,6 +162,58 @@ E_DEAD. Without wasm in the initial ramdisk, init says it can't read
 configuration for one run. The tests expect the defaults: `make test`
 prints which options differ before it starts, and runs anyway.
 
+### Run in Bochs
+
+Bochs is slower than QEMU (no KVM, about 100 million instructions a
+second), but a run repeats exactly: two boots print the same bytes, with
+the same load addresses and the same timings, which makes it useful for
+debugging something that happens only sometimes. `tools/bochs.py` boots
+the ESP with Bochs's own OVMF build (`fw_cfg`):
+
+```bash
+make bochs        # glaze in this terminal (Ctrl-] quits)
+make bochs-debug  # the Bochs debugger in this terminal; serial in build/bochs/serial.log
+make bochs-test   # two boots must match; then 42 tests shared with make test
+```
+
+`BOCHS=/path/to/bochs` picks the binary. It needs Bochs 3.1 or later,
+built with x86-64, the debugger and the nogui display. Distribution
+packages may lack those, and one built with AVX `-march` flags crashed in
+Bochs's CPUID emulation (an aligned vector store to an unaligned object).
+Bochs also needs `-fno-strict-aliasing`: its 128-bit division helper casts
+between signed and unsigned structs, and at `-O2` without the flag 64-bit
+`idiv` gives wrong answers (the wasm test catches it). From the Bochs
+3.1 source:
+
+```bash
+F="-O2 -fno-strict-aliasing -march=x86-64 -mtune=generic"
+CFLAGS="$F" CXXFLAGS="$F" ./configure --prefix=$HOME/.local/opt/bochs \
+  --enable-x86-64 --enable-cpu-level=6 --enable-debugger --disable-debugger-gui \
+  --enable-x86-debugger --enable-pci --enable-usb --enable-usb-xhci --enable-avx --enable-evex --enable-vmx=2 \
+  --enable-configurable-msrs --enable-all-optimizations --with-nogui --with-term
+make -j && make install
+```
+
+The machine is an i440FX PC: PCI through ports 0xCF8/0xCFC (no MCFG), and
+no virtio, NVMe or edu device, so those drivers say so and carry on. What
+makes it repeat:
+
+- Bochs keeps time by counting instructions (`clock: sync=none`, a fixed
+  `time0` of 1 January 2000, the VGA timer on that clock too), and CPUID
+  gives the TSC at that rate.
+- The disk is an image of the ESP made the same way each time
+  (`mkfs.fat --invariant`, fixed GUIDs and file times), not Bochs's
+  vvfat, and `TZ=UTC` (Bochs applies the host's time zone to `time0`).
+- RDRAND and RDSEED are hidden: Bochs seeds them from the host clock.
+  kiln then draws its load addresses from the TSC.
+- Bochs runs under `setarch -R`. With address-space randomization, its
+  own host addresses leak into the guest, and boots differed (now and then
+  OVMF even crashed).
+
+Typing arrives on host time, so a run with input repeats only up to the
+first key. Tests that need QEMU (its monitor, the q35 devices, a UART that
+takes bytes instantly, the host's clock) are left out of `bochs-test`.
+
 `make run` gives you two consoles. The QEMU window shows the framebuffer,
 and the terminal shows the serial port, which also carries the kernel log.
 You can type into either one.
@@ -201,6 +253,7 @@ make test                       # boot headless, drive glaze over serial, check 
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
 make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
+make bochs-test                 # in Bochs: two boots match, then a smoke suite (not part of make test; see Run in Bochs)
 make kx-test                    # only the host tests: cargo test --workspace (KX format, CPUID clock math, dates, the file system, mkvol, NVMe and GPT, the config...; see below)
 ```
 
@@ -893,6 +946,7 @@ struct definitions. It does the following:
 | 39 | `mem_unmap(va)` | removes that mapping |
 | 40 | `mem_revoke(h)` | needs `REVOKE`: unmaps the object from every other task and revokes every other handle to it; returns how many mappings it took back |
 | 41 | `handle_find(name)` | the slot of the caller's handle called `name` (up to 8 bytes), or `E_NOENT`: how a task finds the handles it was given |
+| 42 | `klog_serial(h)` | the kernel stops writing its log to COM1 and sends `IRQ_BADGE \| KLOG_IRQ` (32) to the endpoint behind owner handle `h` when the log grows; returns the log's end, to relay from. A panic, or the task's death, gives the port back to the kernel; drivers only (the console) |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -1268,6 +1322,25 @@ than glaze reads it (such as a module for `wasm load`) arrives whole.
   copy of every character cell and redraws from it, scrolling included: it
   never reads the framebuffer back, which on a real GPU means slow reads
   across PCIe.
+
+**A fast or a slow serial port.** QEMU's UART takes each byte at once, so
+the console writes it and moves on. A real 16550 (or Bochs's) sends at
+115200 baud, about 87 µs a byte, and waiting for each one would keep the
+console busy for most of every line glaze prints. The console tells them
+apart by the UART's own behaviour: after each of its first bytes it reads
+the line status, and if the transmitter is still busy three times in a
+row, it switches to interrupts. From then on its output goes into an
+8 KiB ring, the FIFO (16 bytes, where the UART has one) is filled on each
+transmit interrupt, and `WRITE` returns at once. A full ring falls back to
+waiting byte by byte, and reboot and power-off drain the ring first.
+
+The kernel's own log would then cut into the middle of queued lines, so
+on that switch the console takes the port over with `klog_serial`: the
+kernel stops writing COM1 and notifies the console (as interrupt 32) when
+its log grows, at the end of a trap or before it schedules, never while
+it holds a lock. The console reads the new lines with `klog_read` into the
+same ring, so the two come out in order. A panic takes the port back and
+writes to it directly, as does the console's death.
 
 **PCI drivers in user space.** The kernel lists the PCI functions at boot,
 reading configuration space through the ACPI MCFG's window (ECAM), which

@@ -258,6 +258,12 @@ pub fn klog_read(cursor: u64, buf: &mut [u8]) -> u64 {
     syscall3(SYS_KLOG_READ, cursor, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+/// Take the serial port over from the kernel's log (see `SYS_KLOG_SERIAL`):
+/// returns the log cursor to relay from.
+pub fn klog_serial(h: u64) -> u64 {
+    syscall(SYS_KLOG_SERIAL, h, 0)
+}
+
 /// Nanoseconds since boot.
 pub fn now_ns() -> u64 {
     let mut si = SysInfo::default();

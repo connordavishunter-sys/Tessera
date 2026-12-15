@@ -2,7 +2,11 @@
 //! the framebuffer log (`fbcon`).
 //!
 //! The console *driver* is a user task; the kernel only writes its own log
-//! lines here (boot messages, task faults, panics).
+//! lines here (boot messages, task faults, panics). Where the UART sends at
+//! line rate the console drains its output by interrupt, and then takes the
+//! port over (`klog_serial`): the kernel stops writing to it, which would
+//! put its lines in the middle of the console's queued output, and the
+//! console copies the log out in order with its own.
 
 use crate::arch;
 use core::fmt::{self, Write};
@@ -18,6 +22,37 @@ pub fn init() {
 
 fn putc(b: u8) {
     arch::console_putc(b);
+}
+
+/// The log grew since the console (having taken the port over) was last
+/// told: see `task::notify_klog`.
+static GROWN: crate::KCell<bool> = crate::KCell::new(false);
+/// A panic takes the port back: nobody is left to relay the log.
+static RECLAIMED: crate::KCell<bool> = crate::KCell::new(false);
+
+/// Has a task taken the serial port over? (Its binding goes when it dies.)
+fn handed_over() -> bool {
+    !*RECLAIMED.get() && crate::task::k().irq_ep[abi::KLOG_IRQ as usize].is_some()
+}
+
+/// The log grew since this was last asked, and a task relays it.
+pub fn take_grown() -> bool {
+    core::mem::replace(GROWN.get(), false) && handed_over()
+}
+
+/// Write the log to the UART again (for a panic).
+pub fn reclaim() {
+    *RECLAIMED.get() = true;
+}
+
+/// The position after the last byte logged (a `log_read` cursor).
+pub fn log_end() -> u64 {
+    LOG.get().1
+}
+
+/// Is there a UART for the log (and so one to hand over)?
+pub fn present() -> bool {
+    *PRESENT.get()
 }
 
 /// The last `LOG_SIZE` bytes of the log, for `klog_read`: a machine without
@@ -48,7 +83,8 @@ pub struct Serial;
 
 impl Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if *PRESENT.get() {
+        let relayed = handed_over();
+        if *PRESENT.get() && !relayed {
             for b in s.bytes() {
                 if b == b'\n' {
                     putc(b'\r');
@@ -61,6 +97,9 @@ impl Write for Serial {
         for b in s.bytes() {
             buf[(*total % LOG_SIZE as u64) as usize] = b;
             *total += 1;
+        }
+        if relayed {
+            *GROWN.get() = true;
         }
         Ok(())
     }

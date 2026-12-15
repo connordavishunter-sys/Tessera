@@ -90,20 +90,20 @@ optional.
 - **R9. Names (optional).** "kiln" names the kernel; the OS around it could
   be laid out as `kernel/`, `system/` (drivers and services) and `apps/`.
 
-## Bochs, after the refactor
+## Bochs
 
-A second emulator for deterministic debugging. Recent Bochs runs UEFI
-firmware, so the existing loader and ESP should boot as they are (to
-confirm first: which Bochs release, and which firmware build it needs;
-both are downloads, so ask before fetching).
+A second emulator for deterministic debugging: Bochs 3.1, built from
+source, with its own OVMF build (see the README's "Run in Bochs").
 
-- **`make bochs`** with a bochsrc that repeats exactly: `clock: sync=none`
-  and a fixed `time0`, so the same input gives the same instruction stream
-  and interrupt timing. CPU features kiln needs (x2APIC, TSC-deadline,
-  SMEP/SMAP) are enabled there; one assumed without a CPUID check shows up.
-- **A smoke suite**: boot to glaze and run the tests that need no device.
-  Bochs has no virtio, so the virtio drivers find nothing and their tests
-  skip; it is an interpreter, too slow for the full suite.
+- **`make bochs`**, `bochs-debug` and `bochs-test`. *Done.* Two boots print
+  the same bytes: instruction-count time, a fixed `time0` and `TZ`, a
+  reproducible disk image, no RDRAND, and Bochs without ASLR (its host
+  addresses leaked into the guest).
+- **A smoke suite**. *Done.* 42 of `make test`'s tests run unchanged; the
+  rest need QEMU's monitor or devices, an instant UART or the host clock.
+  What Bochs found: the console busy-waited on a real-speed UART (now an
+  interrupt-driven ring, with the kernel's log relayed through it), and
+  Bochs itself needs `-fno-strict-aliasing` for a correct 64-bit `idiv`.
 - **Replaying a failure**: how to rerun a failing case under the Bochs
   debugger (stop at an instruction count or physical address; dump page
   tables, GDT/IDT/TSS and the LAPIC). This also gives a reference run for

@@ -74,6 +74,9 @@ pub extern "C" fn trap_handler(f: &mut TrapFrame) {
         0x80 => syscall::dispatch(f), // pushed by syscall_entry
         _ => {} // APIC spurious
     }
+    // The log grew (a message above, say) and the console relays it: tell
+    // it, now that waking a task is safe.
+    task::notify_klog(true);
     // Whatever this trap changed (a task blocked with a timeout, one woke
     // up), set the one-shot timer for what is due next.
     task::program_timer();

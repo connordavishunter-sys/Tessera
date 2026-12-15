@@ -285,24 +285,175 @@ fn serial_init() {
     if !present {
         return;
     }
-    outb(COM1 + 1, 0x01); // interrupt on received data
+    outb(COM1 + 1, IER_RX);
     outb(COM1 + 4, 0x0B); // DTR | RTS | OUT2 (OUT2 gates the IRQ line)
 }
 
-fn serial_putc(b: u8) {
-    while inb(COM1 + 5) & 0x20 == 0 {}
-    outb(COM1, b);
+/// LSR bits: transmit holding register empty (room for a byte, or with the
+/// FIFO on, an empty FIFO) and transmitter empty (the line is idle).
+const LSR_THRE: u8 = 0x20;
+const LSR_TEMT: u8 = 0x40;
+/// IER: interrupt on received data; also on the holding register emptying.
+const IER_RX: u8 = 0x01;
+const IER_TX: u8 = 0x02;
+/// How many bytes in a row must still be on the line just after we wrote
+/// them before the console takes the UART for one that sends at line rate.
+const SLOW_PROBES: u8 = 3;
+/// Output waiting for the UART, when it sends at line rate.
+const TX_RING: usize = 8192;
+
+#[derive(PartialEq)]
+enum TxMode {
+    /// Not yet known: polling, and looking at each byte just written.
+    Probing(u8),
+    /// The UART takes a byte at once (QEMU sends it before the write
+    /// returns): polling costs nothing.
+    Poll,
+    /// The UART sends at line rate (115200 baud: 87 us a byte, on real
+    /// hardware and in Bochs): output goes into a ring and the UART's
+    /// transmit interrupt drains it, instead of the console spinning.
+    Interrupt,
 }
 
-fn serial_write(bytes: &[u8]) {
-    if !have_com1() {
-        return;
+/// COM1 output.
+struct Tx {
+    mode: TxMode,
+    ring: [u8; TX_RING],
+    head: usize,
+    len: usize,
+    /// Bytes the UART takes per transmit interrupt: 16 with a FIFO.
+    burst: usize,
+    /// Where in the kernel's log to relay from, once the kernel has handed
+    /// the port over (in interrupt mode): its lines then go out through the
+    /// ring, in order with ours, instead of in the middle of them.
+    klog: Option<u64>,
+    /// The switch to interrupts is still to be reported (at the next line).
+    notice: bool,
+}
+
+impl Tx {
+    const fn new() -> Tx {
+        Tx { mode: TxMode::Probing(0), ring: [0; TX_RING], head: 0, len: 0, burst: 1, klog: None, notice: false }
     }
-    for &b in bytes {
-        if b == b'\n' {
-            serial_putc(b'\r');
+
+    fn write(&mut self, bytes: &[u8]) {
+        if !have_com1() {
+            return;
         }
-        serial_putc(b);
+        self.queue(bytes);
+        if self.mode == TxMode::Interrupt {
+            self.refill();
+        }
+    }
+
+    fn queue(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.putc(b'\r');
+            }
+            self.putc(b);
+            if b == b'\n' && self.notice {
+                self.say_switched();
+            }
+        }
+    }
+
+    fn putc(&mut self, b: u8) {
+        if self.mode != TxMode::Interrupt {
+            while inb(COM1 + 5) & LSR_THRE == 0 {}
+            outb(COM1, b);
+            if let TxMode::Probing(n) = self.mode {
+                self.mode = if inb(COM1 + 5) & LSR_TEMT != 0 {
+                    TxMode::Poll
+                } else if n + 1 < SLOW_PROBES {
+                    TxMode::Probing(n + 1)
+                } else {
+                    self.mode = TxMode::Interrupt;
+                    self.interrupt_mode();
+                    TxMode::Interrupt
+                };
+            }
+            return;
+        }
+        while self.len == TX_RING {
+            // Full: wait for the UART (as polling would) rather than drop.
+            while inb(COM1 + 5) & LSR_THRE == 0 {}
+            self.refill();
+        }
+        self.ring[(self.head + self.len) % TX_RING] = b;
+        self.len += 1;
+    }
+
+    /// Turn on the FIFO if the UART has one (a 16550A reports it in IIR),
+    /// and take the port over from the kernel's log.
+    fn interrupt_mode(&mut self) {
+        // The last probe's byte is still going out: clearing the FIFO now
+        // would cut it short.
+        while inb(COM1 + 5) & LSR_TEMT == 0 {}
+        outb(COM1 + 2, 0x07); // FIFO on, both cleared, receive trigger at 1 byte
+        self.burst = if inb(COM1 + 2) & 0xC0 == 0xC0 { 16 } else { 1 };
+        let cursor = klog_serial(service());
+        self.klog = (!is_err(cursor)).then_some(cursor);
+        self.notice = true;
+    }
+
+    /// Say so, between lines: the switch comes in the middle of one.
+    fn say_switched(&mut self) {
+        self.notice = false;
+        self.queue(b"console: COM1 sends at line rate: output through interrupts, ");
+        self.queue(if self.burst == 16 { b"a 16-byte FIFO" } else { b"no FIFO" });
+        self.queue(if self.klog.is_some() { b", the kernel's log relayed\n" } else { b"\n" });
+    }
+
+    /// The kernel's log grew: queue what is new.
+    fn relay_klog(&mut self) {
+        let Some(mut cursor) = self.klog else { return };
+        let mut buf = [0u8; 512];
+        loop {
+            let n = klog_read(cursor, &mut buf);
+            if n == 0 || is_err(n) {
+                break;
+            }
+            self.queue(&buf[..n as usize]);
+            cursor += n;
+        }
+        self.klog = Some(cursor);
+        self.refill();
+    }
+
+    /// Give the UART what it has room for, and ask for an interrupt when
+    /// it has room again while output is waiting.
+    fn refill(&mut self) {
+        if inb(COM1 + 5) & LSR_THRE != 0 {
+            for _ in 0..self.burst.min(self.len) {
+                outb(COM1, self.ring[self.head]);
+                self.head = (self.head + 1) % TX_RING;
+                self.len -= 1;
+            }
+        }
+        outb(COM1 + 1, if self.len > 0 { IER_RX | IER_TX } else { IER_RX });
+    }
+
+    /// A COM1 interrupt: read IIR until nothing is pending (IRQ 4 is edge
+    /// triggered, so a cause left pending would never interrupt again).
+    fn interrupt(&mut self, input: &mut Input) {
+        for _ in 0..16 {
+            if inb(COM1 + 2) & 1 != 0 {
+                break;
+            }
+            drain_com1(input);
+            if self.mode == TxMode::Interrupt {
+                self.refill();
+            }
+        }
+    }
+
+    /// Send everything waiting (before the machine resets or powers off).
+    fn flush(&mut self) {
+        while self.mode == TxMode::Interrupt && self.len > 0 {
+            while inb(COM1 + 5) & LSR_THRE == 0 {}
+            self.refill();
+        }
     }
 }
 
@@ -505,6 +656,9 @@ fn main() {
     let mut kbd = Kbd { shift: false, ctrl: false, extended: false };
     let mut readers = Readers { q: [(0, 0); 8], len: 0 };
     let mut m = Message::new(0);
+    // In a static: the ring is too big for the stack.
+    static mut TX: Tx = Tx::new();
+    let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX) };
 
     loop {
         let r = recv(service(), &mut m);
@@ -523,7 +677,8 @@ fn main() {
                         }
                     }
                 }
-                IRQ_COM1 => drain_com1(&mut input),
+                IRQ_COM1 => tx.interrupt(&mut input),
+                KLOG_IRQ => tx.relay_klog(),
                 _ => {}
             }
         } else if r == 0 {
@@ -531,7 +686,7 @@ fn main() {
         } else {
             match m.label {
                 proto::console::WRITE => {
-                    serial_write(m.bytes());
+                    tx.write(m.bytes());
                     if let Some(t) = term.as_mut() {
                         t.write(m.bytes());
                     }
@@ -548,7 +703,7 @@ fn main() {
                     }
                 }
                 proto::console::CLEAR => {
-                    serial_write(b"\x1b[2J\x1b[H");
+                    tx.write(b"\x1b[2J\x1b[H");
                     if let Some(t) = term.as_mut() {
                         t.hide_cursor();
                         t.clear();
@@ -566,6 +721,7 @@ fn main() {
                     reply(r, &m);
                 }
                 proto::console::REBOOT => {
+                    tx.flush();
                     // The kernel tries every reset method it knows; it
                     // returns only if none worked.
                     m.label = power(POWER_RESET);
@@ -573,6 +729,7 @@ fn main() {
                     reply(r, &m);
                 }
                 proto::console::POWEROFF => {
+                    tx.flush();
                     let e = power(POWER_OFF);
                     if e == 0 {
                         sleep(POWER_GRACE_MS);

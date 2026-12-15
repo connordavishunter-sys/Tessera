@@ -87,7 +87,7 @@ pub struct Endpoint {
     pub epoch: u32,
     /// Interrupts bound here that arrived while the owner wasn't receiving
     /// on this endpoint (bit n: IRQ n; MSI slots from bit 16).
-    pub irq_pending: u32,
+    pub irq_pending: u64,
     /// Its messages are recorded in the trace ring (see trace.rs).
     pub traced: bool,
     /// It has an owner. A run-time endpoint dies with its owner; its slot

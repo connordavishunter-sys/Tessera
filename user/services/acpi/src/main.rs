@@ -720,6 +720,7 @@ fn check(out: &mut Line) -> bool {
         i += 1;
     }
     want(out, format_args!("IRQ 1"), irq_register(1, service()), E_PERM);
+    want(out, format_args!("the serial port"), klog_serial(service()), E_PERM);
     want(out, format_args!("heap past HEAP_MAX"), mem_alloc(HEAP_MAX / 4096 + 1), E_NOSPACE);
     let _ = write!(out, "acpi check: {} of {} refused{}", tried - bad, tried, fails.as_str());
     bad == 0

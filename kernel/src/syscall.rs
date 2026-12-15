@@ -54,6 +54,7 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_TRACE_READ => trace_read(a, b, c),
         SYS_POWER => power(a),
         SYS_KLOG_READ => klog_read(a, b, c),
+        SYS_KLOG_SERIAL => klog_serial(a),
         SYS_PCI_INFO => pci_info(a, b),
         SYS_PCI_CLAIM => pci_call(|t| crate::pci::claim(t, a as usize)),
         SYS_PCI_CONFIG_READ => pci_call(|t| crate::pci::config_read(t, a as usize, b, c)),
@@ -547,6 +548,27 @@ fn dma_alloc(cur: usize, pages: u64, uptr: u64) -> u64 {
 }
 
 /// Copy the kernel log into user memory, a page-sized chunk at a time.
+/// Hand the serial port over from the kernel's log (see `SYS_KLOG_SERIAL`).
+fn klog_serial(h: u64) -> u64 {
+    let k = task::k();
+    let cur = k.current;
+    if !k.tasks[cur].driver {
+        return E_PERM;
+    }
+    if !crate::serial::present() {
+        return E_INVAL; // no UART: nothing to hand over
+    }
+    let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Owner {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & R_RECV == 0 {
+        return E_PERM;
+    }
+    k.irq_ep[KLOG_IRQ as usize] = Some(hd.object);
+    crate::serial::log_end()
+}
+
 fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
     if !task::k().tasks[task::current()].driver {
         return E_PERM;

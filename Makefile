@@ -9,6 +9,9 @@
 #   make um         kiln as a Linux program (arch/um): kernel/target/.../kiln
 #   make run-um     run it in this terminal (Ctrl-A then X quits)
 #   make um-test    drive it through glaze: tools/um_test.py
+#   make bochs      kiln in Bochs (tools/bochs.py): glaze in this terminal (Ctrl-] quits)
+#   make bochs-debug  the same under the Bochs debugger (serial to build/bochs/serial.log)
+#   make bochs-test a boot-repeat check and a smoke suite in Bochs (not part of make test)
 #   make config     the build options, in a menu in the terminal
 #   make xconfig    the build options in a window, with buttons for make's targets
 #   make defconfig  every option back to its default
@@ -119,6 +122,7 @@ RUN_DISK = -drive if=none,id=disk,format=raw,file=$(DISK) \
   -device virtio-blk-pci,disable-legacy=on,drive=disk,serial=kiln-disk
 
 .PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test um run-um um-test \
+  bochs bochs-debug bochs-test \
   config xconfig defconfig kconfig-tool config-note FORCE
 
 all: $(EFI)
@@ -171,6 +175,20 @@ run-um: um
 
 um-test: config-note um
 	python3 tools/um_test.py --kernel $(UM_KERNEL) --boot $(UM_BOOT) $(TEST_ARGS)
+
+# Bochs: a slower emulator whose runs repeat exactly (tools/bochs.py, and
+# the README for building it). BOCHS=... for one not on PATH.
+BOCHS ?= bochs
+BOCHS_ARGS = --bochs $(BOCHS) --esp $(ESP) --memory $(MEMORY)
+
+bochs: all
+	python3 tools/bochs.py run $(BOCHS_ARGS)
+
+bochs-debug: all
+	python3 tools/bochs.py debug $(BOCHS_ARGS)
+
+bochs-test: config-note all
+	python3 tools/bochs.py test $(BOCHS_ARGS) $(TEST_ARGS)
 
 # The ESP: the loader, plus the kernel, the boot programs and the initial
 # ramdisk as files it reads at boot.

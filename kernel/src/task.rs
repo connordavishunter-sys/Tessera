@@ -6,7 +6,7 @@ use crate::mm::{self, PAGE, PTE_U, PTE_W};
 use crate::cap::{self, Handle};
 use crate::trace;
 use abi::kx;
-use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
+use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, KLOG_IRQ, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
 pub const MAX_TASKS: usize = 35;
 
@@ -194,7 +194,7 @@ pub struct Kernel {
     pub syscalls: u64,
     /// The endpoint each IRQ is bound to: ISA IRQs 0-15, then the MSI
     /// slots (pci::MSI_IRQ_BASE).
-    pub irq_ep: [Option<u16>; 32],
+    pub irq_ep: [Option<u16>; 33],
     pub fb: Option<Framebuffer>,
     /// The last serial number handed out.
     pub serial: u64,
@@ -216,7 +216,7 @@ static K: KCell<Kernel> = KCell::new(Kernel {
     ctx_switches: 0,
     ipc_messages: 0,
     syscalls: 0,
-    irq_ep: [None; 32],
+    irq_ep: [None; 33],
     fb: None,
     serial: 0,
     spawned: 0,
@@ -631,6 +631,7 @@ pub fn start() -> ! {
 /// first (a still-`Running` caller is just preempted and stays runnable).
 pub fn schedule() {
     reap();
+    notify_klog(false);
     let kk = k();
     let cur = kk.current;
     let now = arch::now_ns();
@@ -750,6 +751,22 @@ fn expire_timeouts(now: u64) {
 /// endpoint it is bound to, or leave it pending there until the owner next
 /// receives on it (pending interrupts survive a driver restart).
 pub fn deliver_irq(irq: u8) {
+    deliver(irq, true);
+}
+
+/// Tell whoever took the serial port over (`klog_serial`) that the kernel's
+/// log grew. The log is written from anywhere (the scheduler, a task's
+/// death), so writing only marks it (`serial::take_grown`); the message goes
+/// out here, from the end of a trap or the start of `schedule`, where
+/// waking a task is safe. `may_schedule`: switch to the console now if the
+/// idle task is running (not from inside `schedule` itself).
+pub fn notify_klog(may_schedule: bool) {
+    if crate::serial::take_grown() {
+        deliver(KLOG_IRQ as u8, may_schedule);
+    }
+}
+
+fn deliver(irq: u8, may_schedule: bool) {
     let kk = k();
     let Some(ep) = kk.irq_ep[irq as usize] else { return };
     let e = cap::endpoint(ep as usize);
@@ -764,7 +781,7 @@ pub fn deliver_irq(irq: u8) {
         t.status = 0;
         t.recv_ret = 0;
         t.state = State::Ready;
-        if kk.current == 0 {
+        if kk.current == 0 && may_schedule {
             schedule(); // run the driver now (otherwise it waits for the slice to end)
         }
     } else {

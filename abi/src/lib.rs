@@ -257,6 +257,16 @@ pub const SYS_MEM_REVOKE: u64 = 40;
 /// by the boot manifest, a spawned task's by its spawner
 /// (`SpawnArgs::names`); handles made or received at run time have no name.
 pub const SYS_HANDLE_FIND: u64 = 41;
+/// `klog_serial(h) -> cursor`: the caller takes the serial port over from
+/// the kernel's log (drivers only; the console, when its UART sends at line
+/// rate and so drains its output by interrupt). The kernel stops writing its
+/// log to the UART, which would land in the middle of the console's queued
+/// output, and instead sends `IRQ_BADGE | KLOG_IRQ` on the endpoint behind
+/// owner handle `h` when the log grows; the caller copies it out with
+/// `klog_read`, from the returned cursor (all before it already went out).
+/// The kernel takes the port back if the caller dies, and to report a
+/// panic.
+pub const SYS_KLOG_SERIAL: u64 = 42;
 /// Largest memory object: 64 MiB (a 3840x2160 32-bit surface is 32).
 pub const MEM_MAX_PAGES: u64 = 16384;
 /// Mappings a task may hold at once.
@@ -280,6 +290,10 @@ pub const TIMEOUT_NEVER: u64 = u64::MAX;
 /// Badge of an interrupt message: `IRQ_BADGE | irq`. Client badges never
 /// have the top bit set.
 pub const IRQ_BADGE: u64 = 1 << 63;
+
+/// The "interrupt" `klog_serial` binds: the kernel's log grew. Past the
+/// legacy IRQs (0-15) and the MSI slots (16-31).
+pub const KLOG_IRQ: u64 = 32;
 
 // Error returns (negative numbers as u64).
 pub const E_INVAL: u64 = -1i64 as u64;
