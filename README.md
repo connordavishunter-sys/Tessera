@@ -544,7 +544,7 @@ once the console has it.
 
 Each copy's serial log is in `build/boot-test/<scenario>/`.
 
-`tools/qemu_test.py` (Python 3, stdlib only) boots once and runs the tests in
+`tools/qemu_test.py` boots once and runs the tests in
 order: boot (each boot program read from the ESP, at its file size, and
 seen by the kernel as a module, and init starting ping to glaze from the
 initial ramdisk), shell basics, `ps`, load addresses (every task at its own
@@ -608,7 +608,22 @@ The spawned-task tests:
   times through that churn: each restart's copy still names the dead
   endpoint, never a live new one in its slot;
 - a name server restart, which loses the registrations but not the
-  services. Before booting, `make test`
+  services.
+
+The harness is `tools/ktest/`, a Python package (stdlib only):
+`session.py` (a running machine: wait on its serial output, type into it),
+`qemu.py` (the QEMU command line and its monitor), `check.py` (`check`,
+the one assertion: a condition, or `got` and `want`, dicts naming each
+value so a failure lists only those that differ), `runner.py` (the
+shared `State` and the driver that runs a suite and reports), and the
+tests in `tests/`, a module per area (boot, glaze, IPC, memory, tasks,
+trace, wasm, fs, disks, drivers, ACPI, clock), whose `__init__.py` has
+the suite's order. `qemu_test.py`, `um_test.py`, `boot_test.py` and
+`bochs.py` are its entry points; each picks its tests and machine and
+hands them to the same driver. `TEST_ARGS="-k name"` stops after that
+test.
+
+Before booting, `make test`
 runs `tools/wat2wasm.py --check`, so a committed `.wasm` can't drift from
 its `.wat`. QEMU gets an `isa-debug-exit` device, so a kernel
 panic ends the run right away (QEMU exit status 33) instead of waiting for a
@@ -759,8 +774,11 @@ third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSI
 tools/acpi/        the test SSDT: a battery, an AC adapter and a lid
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
+tools/ktest/       the test harness (see Testing): machine sessions, the driver, and the tests by area
+tools/qemu_test.py the main suite, in QEMU (make test)
 tools/boot_test.py boots altered ESPs (missing or corrupt files)
-tools/um_test.py   the tests for user mode: boot, ps, power-off, and the shared tests of qemu_test.py
+tools/um_test.py   the tests for user mode: boot, ps, power-off, and the QEMU suite's tests that apply
+tools/bochs.py     kiln in Bochs: run, debug, and a smoke suite
 tools/kx/          host tools (kx-tools): elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk)
 tools/config/      the configuration's core (kiln.kconfig, .config, abi::config) and the terminal menu (kconfig)
 tools/xconfig/     the configuration in a window (egui), with make's targets

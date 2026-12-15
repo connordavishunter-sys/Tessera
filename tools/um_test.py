@@ -10,13 +10,16 @@ Run by `make um-test`; TEST_ARGS="-k name" stops after that test.
 """
 
 import argparse
-import os
 import re
 import sys
 import time
 
-import qemu_test as q
-from qemu_test import PROMPT, TestFailure, check
+from ktest import runner
+from ktest.check import TestFailure, check
+from ktest.session import PROMPT, Machine
+from ktest.shell import ps
+from ktest.tests import BY_NAME, SUITE
+from ktest.tests.glaze import check_task_layout
 
 # The user-mode boot programs: the PC's drivers aren't started.
 UM_PROGRAMS = ("console", "ramdisk", "fs", "names", "init")
@@ -42,8 +45,8 @@ def test_um_boot(m, st):
 
 def test_um_ps(m, st):
     """The boot tasks of user mode (no drivers for devices) and init's."""
-    rows = q.ps(m)
-    q.check_task_layout(m, rows)
+    rows = ps(m)
+    check_task_layout(m, rows)
     expect = {
         "idle": "ready", "console": "recv-blocked", "ramdisk": "recv-blocked", "fs": "recv-blocked",
         "names": "recv-blocked", "init": "sleeping", "ping": "recv-blocked", "upper": "recv-blocked",
@@ -66,7 +69,7 @@ def test_um_poweroff(m, st):
     check(status == 0, f"the process didn't exit with 0 (status {status})")
 
 
-# qemu_test's tests that don't need a PC's devices, in its order (they
+# The QEMU suite's tests that don't need a PC's devices, in its order (they
 # build on each other).
 SHARED = [
     "echo", "unknown_command", "ctrl_c_cancels_line", "help",
@@ -87,45 +90,26 @@ def main():
     ap.add_argument("--log", default="build/um-test.log")
     ap.add_argument("--boot-timeout", type=float, default=30)
     ap.add_argument("-k", metavar="SUBSTR", help="stop after the last test whose name contains SUBSTR")
-    ap.add_argument("--all", action="store_true", help="run every qemu_test test, going on after failures")
+    ap.add_argument("--all", action="store_true", help="run every test of the QEMU suite, going on after failures")
     args = ap.parse_args()
 
     UM_TESTS = {"um_ps": test_um_ps, "ps": test_um_ps}
-    names = [t.__name__.removeprefix("test_") for t in q.TESTS] if args.all else SHARED
-    tests = [test_um_boot] + [UM_TESTS.get(n) or getattr(q, "test_" + n) for n in names if n not in ("boot", "poweroff")] + [test_um_poweroff]
-    if args.k:
-        last = max((i for i, t in enumerate(tests) if args.k in t.__name__), default=None)
-        if last is None:
-            sys.exit(f"no test matches {args.k!r}")
-        tests = tests[: last + 1]
+    names = [n for n, _ in runner.named(SUITE)] if args.all else SHARED
+    tests = runner.named([test_um_boot]) + [(n, UM_TESTS.get(n) or BY_NAME[n]) for n in names if n not in ("boot", "poweroff")]
+    tests = runner.up_to(tests + runner.named([test_um_poweroff]), args.k)
 
-    st = q.State(args.boot_timeout, args.boot)
-    m = q.Machine([args.kernel, "--boot", args.boot], args.log)
-    passed, failed = 0, []
+    st = runner.State(args.boot_timeout, args.boot)
+    m = Machine([args.kernel, "--boot", args.boot], args.log)
     t0 = time.monotonic()
     try:
-        for test in tests:
-            name = test.__name__.removeprefix("test_")
-            start = time.monotonic()
-            try:
-                test(m, st)
-            except (TestFailure, AttributeError, KeyError, OSError) as e:
-                print(f"FAIL  {name}\n  {e}")
-                failed.append(name)
-                if not args.all:
-                    break
-                continue
-            passed += 1
-            print(f"ok    {name} ({time.monotonic() - start:.1f} s)")
+        passed, failed = runner.run(tests, lambda name, test: test(m, st), keep_going=args.all,
+                                    catch=(TestFailure, AttributeError, KeyError, OSError))
     finally:
         m.close()
-    for line in st.info:
-        print(f"      {line}")
-    print(f"\n{passed}/{len(tests)} passed in {time.monotonic() - t0:.1f} s (log: {args.log})")
+    status = runner.report(passed, len(tests), t0, f"log: {args.log}", st.info)
     if args.all and failed:
         print("failed: " + " ".join(failed))
-    sys.exit(0 if passed == len(tests) else 1)
-
+    sys.exit(status)
 
 if __name__ == "__main__":
     main()

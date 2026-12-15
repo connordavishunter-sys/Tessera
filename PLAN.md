@@ -82,7 +82,12 @@ optional.
 - **R6. The test harness as a package.** `tools/qemu_test.py` is 2,860
   lines. `tools/ktest/` gets a QEMU-session module, a file per area (boot,
   IPC, fs, drivers, time, wasm) and one assertion helper (no more passing
-  a tuple to `check()`). `boot_test.py` and `um_test.py` share its driver.
+  a tuple to `check()`). `boot_test.py` and `um_test.py` share its driver. *Done:*
+  `tools/ktest/` has `session`, `qemu`, `check`, `runner`, helpers
+  (`kiln`, `shell`, `images`, `screen`) and `tests/`, twelve area modules
+  with the suite's order in `__init__.py`. `check` compares named values
+  (`got=`/`want=` dicts). `qemu_test.py`, `um_test.py`, `boot_test.py` and
+  `bochs.py` are thin entry points over `runner`.
 - **R7. The kernel's core apart from its platform code.** `pci`, `acpi`,
   `fbcon`, `firmware` and `serial` move under `kernel/src/platform/`,
   leaving `task`, `cap`, `mm`, `syscall`, `shm` and `trace` as the core.

@@ -2,3 +2,4 @@ target/
 build/
 .config
 .config.tmp
+__pycache__/

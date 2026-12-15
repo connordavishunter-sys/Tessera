@@ -28,6 +28,7 @@ flags, crash in its CPUID emulation.
 
 import argparse
 import os
+import re
 import select
 import shutil
 import socket
@@ -41,6 +42,13 @@ import tty
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+
+from ktest import runner  # noqa: E402 (after the path)
+from ktest.check import TestFailure, check  # noqa: E402
+from ktest.session import PROMPT, Machine  # noqa: E402
+from ktest.shell import wait_for  # noqa: E402
+from ktest.tests import BY_NAME  # noqa: E402
+from ktest.tests.clock import time_now  # noqa: E402
 
 # The emulated instruction rate: Bochs time (and so kiln's) runs at this
 # many instructions per second, whatever the host's speed.
@@ -249,58 +257,53 @@ def debug(args):
 # ---------------------------------------------------------------------------
 
 
-def machine_class():
-    import qemu_test
+class BochsMachine(Machine):
+    """ktest's Machine over Bochs's serial socket. Bochs is far slower
+    than QEMU, so every wait is longer by `slow`."""
 
-    class BochsMachine(qemu_test.Machine):
-        """qemu_test's Machine over Bochs's serial socket. Bochs is far
-        slower than QEMU, so every wait is longer by `slow`."""
+    def __init__(self, proc, sock, log_path, slow):
+        self.proc, self.sock, self.slow = proc, sock, slow
+        self.log = open(log_path, "wb")
+        self.raw, self.pos = "", 0
+        self.cond = threading.Condition()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
-        def __init__(self, proc, sock, log_path, slow):
-            self.proc, self.sock, self.slow = proc, sock, slow
-            self.log = open(log_path, "wb")
-            self.raw, self.pos = "", 0
-            self.cond = threading.Condition()
-            self.reader = threading.Thread(target=self._read, daemon=True)
-            self.reader.start()
-
-        def _read(self):
-            while True:
-                try:
-                    chunk = self.sock.recv(4096)
-                except OSError:
-                    chunk = b""
-                if not chunk:
-                    break
-                self.log.write(chunk)
-                self.log.flush()
-                with self.cond:
-                    self.raw += chunk.decode("utf-8", "replace")
-                    self.cond.notify_all()
-            with self.cond:
-                self.cond.notify_all()
-
-        def expect(self, pattern, timeout=15.0):
-            return super().expect(pattern, timeout * self.slow)
-
-        def type(self, s):
-            self.sock.sendall(s.encode())
-
-        def close(self):
+    def _read(self):
+        while True:
             try:
-                self.sock.close()
+                chunk = self.sock.recv(4096)
             except OSError:
-                pass
-            if self.proc.poll() is None:
-                self.proc.kill()
-                self.proc.wait()
-            self.reader.join(2)
-            self.log.close()
+                chunk = b""
+            if not chunk:
+                break
+            self.log.write(chunk)
+            self.log.flush()
+            with self.cond:
+                self.raw += chunk.decode("utf-8", "replace")
+                self.cond.notify_all()
+        with self.cond:
+            self.cond.notify_all()
 
-    return qemu_test, BochsMachine
+    def expect(self, pattern, timeout=15.0):
+        return super().expect(pattern, timeout * self.slow)
+
+    def type(self, s):
+        self.sock.sendall(s.encode())
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self.reader.join(2)
+        self.log.close()
 
 
-def boot_to_prompt(qt, m, st):
+def boot_to_prompt(m, st):
     """What an i440FX PC under Bochs's OVMF looks like to kiln."""
     m.expect(r"kiln-boot: framebuffer \d+x\d+ at 0x[0-9a-f]+", timeout=st.boot_timeout)
     m.expect(r"kiln: microkernel booting")
@@ -318,45 +321,45 @@ def boot_to_prompt(qt, m, st):
         f = m.expect(rf"kiln: task \d+ 'init' spawned task \d+ '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
         st.boot_bases[task] = int(f[1], 16)
     m.expect(r"Type 'help' for a list of commands\.")
-    m.expect(qt.re.escape(qt.PROMPT))
+    m.expect(re.escape(PROMPT))
     # Bochs's UART sends at 115200 baud: the console found it slow, early
     # (while reprinting the kernel's log), and took the port over.
-    qt.check("console: COM1 sends at line rate: output through interrupts, a 16-byte FIFO, the kernel's log relayed\n"
+    check("console: COM1 sends at line rate: output through interrupts, a 16-byte FIFO, the kernel's log relayed\n"
              in m.text(), "the console didn't switch to interrupts", m.tail())
     # ... without cutting short the byte its last probe sent (a FIFO reset
     # mid-byte comes out as a NUL).
-    qt.check("\0" not in m.raw, "a byte was lost at the switch", m.tail())
+    check("\0" not in m.raw, "a byte was lost at the switch", m.tail())
     # The drivers whose devices this PC lacks say so; the rest come up.
     for line in (r"nvme: no NVMe controller\n", r"vblk: no virtio block device\n",
                  r"diskfs: no disk: nothing to mount\n",
                  r"acpi: ready: DSDT and 0 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, \d+ warnings?\n",
                  r"fs: mounted: replayed 0 chunks in \d+ us: 7 files, 2 directories, \d+ bytes\n",
                  r"init: started 'shout' \(filter upper\) as task \d+, pipe registered\n"):
-        qt.wait_for(m, line, 20 * m.slow)
+        wait_for(m, line, 20 * m.slow)
 
 
-def test_clock(qt, m, st):
-    """The CMOS clock starts at time0, not the host's time (qemu_test's
-    `time` compares it with the host clock): within the minute OVMF takes."""
-    f = qt.re.search(r"^cmos clock    (-?\d+) s since 1970 at (\d+) us uptime$", m.run("stats"), qt.re.M)
-    qt.check(f and TIME0 <= int(f[1]) < TIME0 + 60, "stats: the CMOS clock at boot", f[0] if f else "")
+def test_clock(m, st):
+    """The CMOS clock starts at time0, not the host's time (the QEMU
+    suite's `time` compares it with the host clock): within the minute OVMF takes."""
+    f = re.search(r"^cmos clock    (-?\d+) s since 1970 at (\d+) us uptime$", m.run("stats"), re.M)
+    check(f and TIME0 <= int(f[1]) < TIME0 + 60, "stats: the CMOS clock at boot", f[0] if f else "")
     # Guest time, which runs far ahead of the host's while Bochs skips idle
     # stretches: some minutes on by now, but still 1 January 2000.
-    secs, src = qt.time_now(m)
-    qt.check(src == "from the CMOS clock" and int(f[1]) <= secs < TIME0 + 86400,
+    secs, src = time_now(m)
+    check(src == "from the CMOS clock" and int(f[1]) <= secs < TIME0 + 86400,
              f"the time service says {secs} ({src}), the CMOS clock was {f[1]}")
 
 
-def test_poweroff(qt, m, st):
+def test_poweroff(m, st):
     """ACPI soft power-off ends Bochs."""
     m.type("poweroff\r")
     try:
         m.proc.wait(60 * m.slow)
     except subprocess.TimeoutExpired:
-        raise qt.TestFailure("Bochs still running after poweroff\n" + m.tail())
+        raise TestFailure("Bochs still running after poweroff\n" + m.tail())
 
 
-# qemu_test's tests that hold on this machine, in their order there (later
+# The QEMU suite's tests that hold on this machine, in their order there (later
 # ones rely on earlier ones). The rest need QEMU: its monitor (screen, key
 # presses, hot-plugged CPUs), or the q35 devices the harness adds. Left out
 # too: `tickless`, which counts timer interrupts against QEMU's instant
@@ -414,36 +417,18 @@ def test(args):
         sys.exit(1)
     print(f"ok    repeat ({time.monotonic() - t0:.1f} s): two boots print the same {cut} bytes")
 
-    qt, BochsMachine = machine_class()
-    qt.CONSOLE_STATES = ("recv-blocked", "ready")
-    tests = [("boot", boot_to_prompt)] + [(n, getattr(qt, "test_" + n)) for n in SUITE] + [("clock", test_clock), ("poweroff", test_poweroff)]
-    if args.k:
-        last = max((i for i, (n, _) in enumerate(tests) if args.k in n), default=None)
-        if last is None:
-            sys.exit(f"no test matches {args.k!r}")
-        tests = tests[: last + 1]
+    tests = [("boot", boot_to_prompt)] + [(n, BY_NAME[n]) for n in SUITE] + runner.named([test_clock, test_poweroff])
+    tests = runner.up_to(tests, args.k)
     proc, sock = start(args, "test", serial_port=free_port())
     m = BochsMachine(proc, sock, os.path.join(ROOT, "build", "bochs", "test.serial"), args.slow)
-    st = qt.State(args.boot_timeout, args.esp)
-    st.monitor = None
-    passed = 0
+    st = runner.State(args.boot_timeout, args.esp)
+    st.console_states = ("recv-blocked", "ready")
     try:
-        for name, fn in tests:
-            start_t = time.monotonic()
-            try:
-                fn(qt, m, st) if fn in (boot_to_prompt, test_clock, test_poweroff) else fn(m, st)
-            except qt.TestFailure as e:
-                print(f"FAIL  {name}\n  {e}")
-                break
-            passed += 1
-            print(f"ok    {name} ({time.monotonic() - start_t:.1f} s)")
+        passed, _ = runner.run(tests, lambda name, test: test(m, st))
     finally:
         m.close()
-    for line in st.info:
-        print(f"      {line}")
-    print(f"\n{passed + 1}/{len(tests) + 1} passed in {time.monotonic() - t0:.1f} s (serial log: build/bochs/test.serial)")
-    sys.exit(0 if passed == len(tests) else 1)
-
+    # The repeat check counts as a test.
+    sys.exit(runner.report(passed + 1, len(tests) + 1, t0, "serial log: build/bochs/test.serial", st.info))
 
 def mib(s):
     """'256', '256M' or '1G' in MiB."""

@@ -21,7 +21,14 @@ import subprocess
 import sys
 import time
 
-from qemu_test import date_of, BOOT_MODULES, KILN_FIRST, KILN_SIZE, PROMPT, XHCI, Machine, TestFailure, file_hash, hmp, nvme_image, outside_kiln_hash, qemu_command, read_screen, screendump
+from ktest import runner
+from ktest.check import TestFailure
+from ktest.images import KILN_FIRST, file_hash, nvme_image, outside_kiln_hash
+from ktest.kiln import BOOT_MODULES
+from ktest.qemu import XHCI, hmp, qemu_command, screendump
+from ktest.screen import read_screen
+from ktest.session import PROMPT, Machine
+from ktest.shell import date_of
 
 KILN = "kiln"
 
@@ -614,12 +621,10 @@ def main():
     ap.add_argument("-k", metavar="SUBSTR", help="run only scenarios whose name contains SUBSTR")
     args = ap.parse_args()
 
-    scenarios = [s for s in SCENARIOS if not args.k or args.k in s.__name__]
+    scenarios = runner.up_to([(s.__name__, s) for s in SCENARIOS], args.k, only=True)
     shutil.rmtree(args.work, ignore_errors=True)
-    passed = 0
-    t0 = time.monotonic()
-    for scenario in scenarios:
-        name = scenario.__name__
+
+    def boot(name, scenario):
         d = os.path.join(args.work, name)
         esp = os.path.join(d, "esp")
         shutil.copytree(args.esp, esp)
@@ -632,28 +637,22 @@ def main():
         cmd = qemu_command(args.qemu, boot.accel or args.accel, boot.cpu or args.cpu, boot.memory or args.memory, args.ovmf_code, vars_copy, esp,
                            monitor, serial=boot.serial, debug_exit=boot.debug_exit, xhci=boot.xhci,
                            usb_keyboard=boot.usb_keyboard, nvme=boot.nvme, virtio_rng=boot.virtio_rng) + boot.args
-        start = time.monotonic()
-        try:
-            for i, check in enumerate([boot.check] + boot.again):
-                log = os.path.join(d, "serial.log" if i == 0 else f"serial-{i + 1}.log")
-                m = Machine(cmd, log)
-                m.monitor = monitor
-                if monitor:
-                    deadline = time.monotonic() + 5
-                    while not os.path.exists(monitor) and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                try:
-                    check(m, args.boot_timeout)
-                finally:
-                    m.close()
-        except TestFailure as e:
-            print(f"FAIL  {name}\n  {e}")
-        else:
-            passed += 1
-            print(f"ok    {name} ({time.monotonic() - start:.1f} s)")
-    print(f"\n{passed}/{len(scenarios)} boot scenarios passed in {time.monotonic() - t0:.1f} s (logs: {args.work}/*/serial.log)")
-    sys.exit(0 if passed == len(scenarios) else 1)
+        for i, check in enumerate([boot.check] + boot.again):
+            log = os.path.join(d, "serial.log" if i == 0 else f"serial-{i + 1}.log")
+            m = Machine(cmd, log)
+            m.monitor = monitor
+            if monitor:
+                deadline = time.monotonic() + 5
+                while not os.path.exists(monitor) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            try:
+                check(m, args.boot_timeout)
+            finally:
+                m.close()
 
+    t0 = time.monotonic()
+    passed, _ = runner.run(scenarios, boot, keep_going=True)
+    sys.exit(runner.report(passed, len(scenarios), t0, f"logs: {args.work}/*/serial.log", what="boot scenarios passed"))
 
 if __name__ == "__main__":
     main()
