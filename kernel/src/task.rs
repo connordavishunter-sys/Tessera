@@ -5,7 +5,7 @@ use crate::arch::{self, TrapFrame};
 use crate::mm::{self, PAGE, PTE_U, PTE_W};
 use crate::cap::{self, Handle};
 use crate::trace;
-use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, KLOG_IRQ, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
+use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, KLOG_IRQ, TIMER_IRQ, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
 pub const MAX_TASKS: usize = 35;
 
@@ -185,6 +185,11 @@ pub struct Kernel {
     /// be earlier than any that is left (the task was woken some other way):
     /// the timer then just goes off early, and `expire_timeouts` recomputes it.
     pub next_deadline: u64,
+    /// A task its endpoint's timer just woke: it runs next, ahead of the
+    /// round, so a frame tick isn't kept waiting by a busy task's slice.
+    /// (Only a task blocked in `recv` is woken this way, so a task that
+    /// keeps the CPU busy never gets ahead by it.)
+    pub prefer: usize,
     pub timer_irqs: u64,
     /// Interrupts on the ACPI SCI's line (a storm shows here).
     pub sci_irqs: u64,
@@ -210,6 +215,7 @@ static K: KCell<Kernel> = KCell::new(Kernel {
     switched_at: 0,
     timer_at: NEVER,
     next_deadline: NEVER,
+    prefer: 0,
     timer_irqs: 0,
         sci_irqs: 0,
     ctx_switches: 0,
@@ -640,7 +646,11 @@ pub fn schedule() {
         kk.tasks[cur].state = State::Ready;
     }
     let mut next = 0; // idle if nothing else is ready
-    for i in 1..=MAX_TASKS {
+    let prefer = core::mem::take(&mut kk.prefer);
+    if prefer != 0 && prefer != cur && kk.tasks[prefer].state == State::Ready {
+        next = prefer;
+    }
+    for i in (1..=MAX_TASKS).take_while(|_| next == 0) {
         let t = (cur + i) % MAX_TASKS;
         if t != 0 && kk.tasks[t].state == State::Ready {
             next = t;
@@ -686,7 +696,7 @@ pub fn timer_interrupt() {
     kk.timer_at = NEVER;
     let now = arch::now_ns();
     expire_timeouts(now);
-    if kk.current == 0 || now >= kk.slice_end {
+    if kk.current == 0 || now >= kk.slice_end || kk.prefer != 0 {
         schedule();
     }
 }
@@ -788,6 +798,9 @@ pub fn post(ep: u16, irq: u8, may_schedule: bool) {
         t.status = 0;
         t.recv_ret = 0;
         t.state = State::Ready;
+        if irq as u64 == TIMER_IRQ {
+            kk.prefer = e.owner;
+        }
         if kk.current == 0 && may_schedule {
             schedule(); // run the driver now (otherwise it waits for the slice to end)
         }

@@ -423,7 +423,11 @@ Shift is pressed, the mouse moved and clicked (`mouse_move`,
 corner (QMP's `input-send-event`, as HMP has no absolute move), and checks
 each device's events in order. `events` (in user mode too) has a child
 notify glaze's endpoint while its timer ticks, and sleeps through ticks
-to see them counted in one message. `console_input_right`
+to see them counted in one message. `frames` takes 60 ticks of a 60 Hz
+timer idle and beside two spinning tasks, and checks none was missed or
+off schedule and each came within 2 ms; and a receiver that sleeps
+through the first 100 ms gets those six ticks in one message, the rest on
+time. `console_input_right`
 checks that glaze can't type into the console itself.
 
 The main suite also adds an SSDT (`tools/acpi/test-devices.asl`, compiled
@@ -670,6 +674,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
+| `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -892,7 +897,10 @@ struct definitions. It does the following:
   double fault on its own IST stack, which panics and names the task. NMI and
   machine checks also get an IST stack, because they can arrive in the first
   instructions of `syscall_entry`, before it has left the user stack.
-- **Scheduling.** Preemptive round-robin with 10 ms time slices (`KERNEL_TIMESLICE_MS`), and
+- **Scheduling.** Preemptive round-robin with 10 ms time slices (`KERNEL_TIMESLICE_MS`),
+  except that a task woken by its endpoint's timer runs next, at once, so a
+  frame tick isn't kept waiting by busy tasks' slices (only a task blocked
+  receiving is woken that way, so spinning never earns it). And
   *tickless*: there is no periodic timer interrupt. The TSC is the clock
   (kernel time is in nanoseconds), and the local APIC timer is armed in
   one-shot mode for the next moment the kernel has to act: the earliest
@@ -988,7 +996,7 @@ struct definitions. It does the following:
 | 41 | `handle_find(name)` | the slot of the caller's handle called `name` (up to 8 bytes), or `E_NOENT`: how a task finds the handles it was given |
 | 42 | `klog_serial(h)` | the kernel stops writing its log to COM1 and sends `IRQ_BADGE \| KLOG_IRQ` (32) to the endpoint behind owner handle `h` when the log grows; returns the log's end, to relay from. A panic, or the task's death, gives the port back to the kernel; drivers only (the console) |
 | 43 | `notify(h, bits)` | needs a client handle with `R_SEND`; never blocks: ORs `bits` into the endpoint's pending ones, which its owner receives all at once as `IRQ_BADGE \| NOTIFY_IRQ` (33) with the bits in `args[0]` |
-| 44 | `timer(h, first_us, period_us)` | arms the endpoint behind owner handle `h` to receive `IRQ_BADGE \| TIMER_IRQ` (34) after `first_us`, then every `period_us` (0: once; at least 100 µs), with the ticks since the last such message in `args[0]`; `TIMEOUT_NEVER` disarms it, as does the owner's death |
+| 44 | `timer(h, first_us, period_us)` | arms the endpoint behind owner handle `h` to receive `IRQ_BADGE \| TIMER_IRQ` (34) after `first_us`, then every `period_us` (0: once; at least 100 µs), with the ticks since the last such message in `args[0]`, when the last of them was due in `args[1]` and when the next is in `args[2]` (ns since boot); the owner runs next when a tick wakes it; `TIMEOUT_NEVER` disarms it, as does the owner's death |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -1006,6 +1014,15 @@ endpoint's own `timer` ticks; both arrive like interrupts (badge
 `IRQ_BADGE | n`), pending until the owner receives, so many notifications
 or ticks become one message carrying them all. Neither needs a thread or
 a timeout loop.
+
+**Frame timing.** A 60 Hz `timer` is the frame tick (there is no vsync
+without virtio-gpu). Its ticks are due on a fixed schedule, each a period
+after the one before, however late the owner gets to them, and each
+message says when its last tick was due and when the next is, so a client
+times a frame by the schedule rather than by when it woke. Under KVM a
+tick reaches its owner within about 0.3 ms idle (the CPU wakes from `hlt`)
+and within 10 µs beside busy tasks. Wall-clock time comes from the time
+service.
 
 **IPC** is synchronous and rendezvous-based, in the style of L4/QNX, with
 fixed 256-byte messages copied by the kernel. A message carries a badge, a

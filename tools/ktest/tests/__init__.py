@@ -71,6 +71,7 @@ SUITE = [
     drivers.test_rng_restart,
     clock.test_time,
     clock.test_time_restart,
+    clock.test_frames,
     disks.test_nvme,
     disks.test_nvme_read,
     disks.test_nvme_sum,

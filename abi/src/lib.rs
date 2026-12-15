@@ -270,7 +270,10 @@ pub const SYS_NOTIFY: u64 = 43;
 /// `timer(h, first_us, period_us)`: arm the endpoint behind owner handle
 /// `h` to receive `IRQ_BADGE | TIMER_IRQ` after `first_us` microseconds,
 /// then every `period_us` (0: once). `args[0]` counts the ticks since the
-/// last such message (more than 1 if the owner fell behind). `first_us`
+/// last such message (more than 1 if the owner fell behind), `args[1]` is
+/// when the last of them was due and `args[2]` when the next one is (0:
+/// none), in ns since boot (`now_ns`'s clock): a frame's time by the
+/// schedule. The owner, woken by a tick, runs next. `first_us`
 /// `TIMEOUT_NEVER` disarms it, as does the owner's death. One timer per
 /// endpoint; arming it again replaces it.
 pub const SYS_TIMER: u64 = 44;

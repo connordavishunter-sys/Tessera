@@ -18,7 +18,8 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
   `usb-tablet` for absolute positions) in the xHCI driver, and an input
   server that clients subscribe to for keys and pointer events. Done.
 - **G3. Frame timing.** A ~60 Hz tick from the timer (step 12; no vsync
-  without virtio-gpu).
+  without virtio-gpu). Done: ticks carry their due times, and a tick's
+  owner runs next.
 - **G4. Compositor** (step 13), drawing on the UEFI framebuffer: clients
   draw into shared surfaces and send damage; it composes, draws the
   cursor, and routes input to the focused window.

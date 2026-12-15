@@ -76,3 +76,49 @@ def test_time_restart(m, st):
     since(m, start, r"kiln: restarted task \d+ 'time'")
     secs, src = time_now(m)
     check(src == "from the CMOS clock" and abs(secs - time.time()) < 5, "after a restart", f"{secs}, {src}")
+
+
+FRAMES = (r"frames: (?P<got>\d+) ticks at (?P<hz>\d+) Hz \(every (?P<period>\d+) us\) in (?P<ms>\d+) ms, "
+          r"(?P<msgs>\d+) messages: (?P<missed>\d+) missed, (?P<off>\d+) off schedule, (?P<bad_next>\d+) with a wrong next\n"
+          r"frames: wake latency min/avg/max (?P<min>\d+)/(?P<avg>\d+)/(?P<max>\d+) us\n")
+
+
+def frames(m, n, hz=60, late=0):
+    out = m.run(f"frames {n} {hz} {late}", timeout=n / hz + 10)
+    f = re.fullmatch(FRAMES, out)
+    check(f, f"frames {n} {hz} {late}", out)
+    return {k: int(v) for k, v in f.groupdict().items()}, out
+
+
+def test_frames(m, st):
+    """A 60 Hz frame tick, from an endpoint's timer: every tick is due
+    exactly a period after the one before (the schedule doesn't drift with
+    when the owner wakes), says when the next is due, and arrives within a
+    millisecond or two, none missed. The same with two tasks spinning: a
+    task its timer wakes runs next, rather than after the busy tasks'
+    slices (10 ms each, which would miss frames)."""
+    want = {"got": 60, "hz": 60, "period": 16667, "ms": 59 * 16667 // 1000, "missed": 0, "off": 0, "bad_next": 0}
+    got, out = frames(m, 60)
+    check(msg="an idle machine's frame tick", output=out, got={k: got[k] for k in want} | {"slow": got["max"] > 2000},
+          want=want | {"slow": False})
+    st.info.append(f"frames: wake latency idle {got['avg']} us avg, {got['max']} us max")
+    # Asleep for the first 100 ms: six ticks come in one message (the last
+    # of them due at 100 ms), then the rest on time and on schedule.
+    got, out = frames(m, 30, 60, 100)
+    check(msg="a receiver that fell behind", output=out,
+          got={k: got[k] for k in ("got", "missed", "off", "bad_next")} | {"messages": got["msgs"]},
+          want={"got": 30, "missed": 5, "off": 0, "bad_next": 0, "messages": 25})
+    jobs = []
+    for _ in range(2):
+        out = m.run("start hello spin")
+        f = re.search(r"start: job (\d+): task \d+ 'hello'\n", out)
+        check(f, "start hello spin", out)
+        jobs.append(f[1])
+    try:
+        got, out = frames(m, 60)
+    finally:
+        for j in jobs:
+            check("was killed" in m.run(f"kill {j}"), f"kill job {j}")
+    check(msg="the frame tick beside two busy tasks", output=out,
+          got={k: got[k] for k in want} | {"slow": got["max"] > 2000}, want=want | {"slow": False})
+    st.info.append(f"frames: wake latency busy {got['avg']} us avg, {got['max']} us max")
