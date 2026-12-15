@@ -303,6 +303,7 @@ pub mod display {
         pub idle_ticks: u64,
         pub surfaces: u64,
         pub composed: u64,
+        pub focus: u64,
     }
 
     /// Show `w` x `h` pixels from memory object `mem` at (`x`, `y`),
@@ -324,6 +325,21 @@ pub mod display {
     }
     pub fn move_to(h: u64, id: u64, x: i32, y: i32) -> Result<()> {
         call_in(h, &mut request(MOVE, &[id, x as u32 as u64, y as u32 as u64], b""), 5_000)
+    }
+    /// Surface `id`'s events waiting, into `out`: (how many, how many were
+    /// dropped, how many are still waiting).
+    pub fn read(h: u64, id: u64, out: &mut [input::Event; input::EVENTS_PER_MSG]) -> Result<(usize, u64, u64)> {
+        let mut m = request(READ, &[id], b"");
+        call_in(h, &mut m, 5_000)?;
+        let n = (m.args[0] as usize).min(input::EVENTS_PER_MSG);
+        for (i, e) in out[..n].iter_mut().enumerate() {
+            *e = input::Event::get(&m.data[i * input::EVENT_SIZE..]);
+        }
+        Ok((n, m.args[1], m.args[2]))
+    }
+    /// Move surface `id` with the pointer while the left button is down.
+    pub fn grab(h: u64, id: u64) -> Result<()> {
+        call_in(h, &mut request(GRAB, &[id], b""), 5_000)
     }
 
     pub fn on(h: u64) -> Result<()> {
@@ -350,6 +366,7 @@ pub mod display {
             idle_ticks: n(3),
             surfaces: n(4),
             composed: n(5),
+            focus: n(6),
         })
     }
 }

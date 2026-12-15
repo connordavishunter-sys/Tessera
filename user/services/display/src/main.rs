@@ -13,13 +13,20 @@
 //! real hardware (video memory across PCIe), so it is only ever written.
 //! Then each client whose damage went out is notified (`FRAME_BIT`).
 //!
+//! Input is routed to surfaces as it comes: the pointer's to the surface
+//! under it (or the one a held button went down on), keys to the focused
+//! one, each queued for its surface and its client notified
+//! (`INPUT_BIT`). A press raises and focuses its surface; a drag (the
+//! client's `GRAB`, or Alt held) moves it.
+//!
 //! When it starts (a restart too) it tells the console to take the screen
 //! back, so a display server that died never leaves the screen to nobody.
 #![no_std]
 #![no_main]
 
 use ulib::proto::{console, display::*, input};
-use ulib::proto::display::MAX_SURFACES;
+use ulib::proto::display::{MAX_SURFACES, QUEUE};
+use ulib::proto::input::Event;
 use ulib::*;
 
 ulib::entry!(main);
@@ -33,6 +40,9 @@ const FRAME_US: u64 = 16_667;
 const KEY_F12: u16 = 0x45;
 /// The badge input notifications come with.
 const BADGE_INPUT: u64 = 1;
+/// The Alt keys (HID usages): held, a press drags the surface under it.
+const KEY_LALT: u16 = 0xE2;
+const KEY_RALT: u16 = 0xE6;
 
 /// The pointer: `#` black (outline), `.` white, ` ` clear; its hot spot is
 /// the top left corner.
@@ -114,12 +124,52 @@ struct Surface {
     /// tick (the client is told once the frame is drawn).
     damaged: bool,
     shown: bool,
+    /// Its events not read yet: `queued` of them from `head`, oldest
+    /// first; `dropped` since the last READ; `woken`: it has new ones its
+    /// client hasn't been told of.
+    queue: [Event; QUEUE],
+    head: usize,
+    queued: usize,
+    dropped: u64,
+    woken: bool,
 }
 
 impl Surface {
     fn rect(&self) -> Rect {
         Rect::new(self.x, self.y, self.w, self.h)
     }
+
+    fn contains(&self, (x, y): (usize, usize)) -> bool {
+        let (x, y) = (x as i64, y as i64);
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// Queue `e`, with the pointer at `p` (screen) made the surface's own.
+    fn push(&mut self, mut e: Event, p: (usize, usize)) {
+        if e.kind != input::KEY && e.kind != FOCUS && e.kind != LEAVE {
+            (e.x, e.y) = ((p.0 as i64 - self.x) as i32, (p.1 as i64 - self.y) as i32);
+        }
+        self.woken = true;
+        // The pointer's position: only the latest matters.
+        if e.kind == POINTER && self.queued > 0 {
+            let last = (self.head + self.queued - 1) % QUEUE;
+            if self.queue[last].kind == POINTER {
+                self.queue[last] = e;
+                return;
+            }
+        }
+        if self.queued == QUEUE {
+            self.head = (self.head + 1) % QUEUE;
+            self.queued -= 1;
+            self.dropped += 1;
+        }
+        self.queue[(self.head + self.queued) % QUEUE] = e;
+        self.queued += 1;
+    }
+}
+
+const fn ev(kind: u16, code: u16, value: i32) -> Event {
+    Event { kind, code, value, x: 0, y: 0 }
 }
 
 struct Screen {
@@ -220,6 +270,17 @@ struct Display {
     ticks: u64,
     idle_ticks: u64,
     composed: u64,
+    /// Surface ids (0: none): the focused one, the one the pointer was
+    /// last over, the one the buttons went down on (it has the pointer
+    /// until they are all up), and one being dragged, with the pointer's
+    /// offset from its corner.
+    focus: u64,
+    hover: u64,
+    pressed: u64,
+    drag: Option<(u64, i64, i64)>,
+    /// Buttons down (bit n-1 for button n), and whether an Alt key is.
+    buttons: u32,
+    alt: u32,
 }
 
 const NONE: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
@@ -255,6 +316,7 @@ impl Display {
         }
         self.on = false;
         self.drawn = None;
+        (self.hover, self.pressed, self.drag, self.buttons, self.alt) = (0, 0, None, 0, 0);
         timer_off(service());
         let _ = input::unsubscribe(handle("input"));
         let _ = console::screen(handle("console"), false);
@@ -281,6 +343,133 @@ impl Display {
         }
     }
 
+    /// Tell the clients of surfaces with new events (after each message:
+    /// input, a press, a surface's coming and going all queue them).
+    fn wake(&mut self) {
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            if let Some(s) = self.surfaces[i].as_mut().filter(|s| s.woken) {
+                s.woken = false;
+                if notify(s.to, INPUT_BIT) == E_DEAD {
+                    // Gone: what that changed may wake ones already passed.
+                    self.remove(i);
+                    i = 0;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// The index of surface `id`.
+    fn index(&self, id: u64) -> Option<usize> {
+        if id == 0 {
+            return None;
+        }
+        self.surfaces.iter().position(|s| s.as_ref().is_some_and(|s| s.id == id))
+    }
+
+    /// Queue `e` for surface `id`, if it is there.
+    fn send(&mut self, id: u64, e: Event) {
+        let p = self.pointer;
+        if let Some(i) = self.index(id) {
+            self.surfaces[i].as_mut().unwrap().push(e, p);
+        }
+    }
+
+    /// The topmost surface under the pointer.
+    fn under_pointer(&self) -> u64 {
+        self.surfaces.iter().flatten().rev().find(|s| s.contains(self.pointer)).map_or(0, |s| s.id)
+    }
+
+    /// Give surface `id` (0: none) the keyboard.
+    fn set_focus(&mut self, id: u64) {
+        if self.focus != id {
+            self.send(self.focus, ev(FOCUS, 0, 0));
+            self.focus = id;
+            self.send(id, ev(FOCUS, 0, 1));
+        }
+    }
+
+    /// Put surface `id` on top of the others.
+    fn raise(&mut self, id: u64) {
+        let Some(i) = self.index(id) else { return };
+        let top = self.surfaces.iter().rposition(|s| s.is_some()).unwrap();
+        if i == top {
+            return;
+        }
+        let s = self.surfaces[i].take();
+        for j in i..top {
+            self.surfaces[j] = self.surfaces[j + 1].take();
+        }
+        self.dirty = self.dirty.union(s.as_ref().unwrap().rect());
+        self.surfaces[top] = s;
+    }
+
+    /// The pointer moved: drag, or tell the surface it is over now (and
+    /// the one it left).
+    fn pointer_moved(&mut self) {
+        if let Some((id, ox, oy)) = self.drag {
+            if let Some(i) = self.index(id) {
+                let s = self.surfaces[i].as_mut().unwrap();
+                let old = s.rect();
+                (s.x, s.y) = (self.pointer.0 as i64 - ox, self.pointer.1 as i64 - oy);
+                self.dirty = self.dirty.union(old).union(s.rect());
+            }
+            return;
+        }
+        let over = if self.pressed != 0 { self.pressed } else { self.under_pointer() };
+        if over != self.hover {
+            self.send(self.hover, ev(LEAVE, 0, 0));
+            self.hover = over;
+        }
+        self.send(over, ev(POINTER, 0, 0));
+    }
+
+    fn button(&mut self, code: u16, down: bool) {
+        let bit = 1u32.checked_shl(code as u32 - 1).unwrap_or(0);
+        if down {
+            if self.buttons == 0 {
+                let id = self.under_pointer();
+                self.raise(id);
+                if id != 0 {
+                    self.set_focus(id);
+                }
+                if code == 1 && self.alt != 0 && id != 0 {
+                    self.start_drag(id);
+                } else {
+                    self.pressed = id;
+                }
+            }
+            self.buttons |= bit;
+        } else {
+            self.buttons &= !bit;
+        }
+        if self.drag.is_some() {
+            if code == 1 && !down {
+                self.drag = None;
+                self.pointer_moved();
+            }
+            return;
+        }
+        self.send(self.pressed, Event { kind: input::BUTTON, code, value: down as i32, x: 0, y: 0 });
+        if self.buttons == 0 && self.pressed != 0 {
+            self.pressed = 0;
+            self.pointer_moved();
+        }
+    }
+
+    fn start_drag(&mut self, id: u64) {
+        let Some(i) = self.index(id) else { return };
+        let s = self.surfaces[i].as_ref().unwrap();
+        self.drag = Some((id, self.pointer.0 as i64 - s.x, self.pointer.1 as i64 - s.y));
+        self.pressed = 0;
+        if self.hover != 0 {
+            self.send(self.hover, ev(LEAVE, 0, 0));
+            self.hover = 0;
+        }
+    }
+
     fn event(&mut self, e: &input::Event) {
         self.events += 1;
         let Some(s) = self.screen.as_ref() else { return };
@@ -289,12 +478,26 @@ impl Display {
             input::ABSOLUTE => {
                 let scale = |v: i32, n: i64| (v as i64 * (n - 1) / input::ABS_MAX as i64).clamp(0, n - 1) as usize;
                 self.pointer = (scale(e.x, w), scale(e.y, h));
+                self.pointer_moved();
             }
             input::MOTION => {
                 let (x, y) = (self.pointer.0 as i64 + e.x as i64, self.pointer.1 as i64 + e.y as i64);
                 self.pointer = (x.clamp(0, w - 1) as usize, y.clamp(0, h - 1) as usize);
+                self.pointer_moved();
             }
             input::KEY if e.code == KEY_F12 && e.value == 1 => self.turn_off(),
+            input::KEY => {
+                if e.code == KEY_LALT || e.code == KEY_RALT {
+                    let bit = if e.code == KEY_LALT { 1 } else { 2 };
+                    self.alt = if e.value != 0 { self.alt | bit } else { self.alt & !bit };
+                }
+                self.send(self.focus, *e);
+            }
+            input::BUTTON if (1..=32).contains(&e.code) => self.button(e.code, e.value != 0),
+            input::WHEEL if self.drag.is_none() => {
+                let to = if self.pressed != 0 { self.pressed } else { self.under_pointer() };
+                self.send(to, *e);
+            }
             _ => {}
         }
     }
@@ -366,6 +569,21 @@ impl Display {
         for j in i..MAX_SURFACES - 1 {
             self.surfaces[j] = self.surfaces[j + 1].take();
         }
+        if self.hover == s.id {
+            self.hover = 0;
+        }
+        if self.pressed == s.id {
+            self.pressed = 0;
+        }
+        if self.drag.is_some_and(|d| d.0 == s.id) {
+            self.drag = None;
+        }
+        // The keyboard goes to the surface on top.
+        if self.focus == s.id {
+            self.focus = 0;
+            let top = self.surfaces.iter().flatten().last().map_or(0, |t| t.id);
+            self.set_focus(top);
+        }
     }
 
     /// Take away the surfaces of clients that have died.
@@ -428,9 +646,28 @@ impl Display {
             return Err(va);
         }
         self.next_id += 1;
-        let s = Surface { id: self.next_id, badge: m.badge, mem, pixels: va as *const u32, w, h, x, y, to, damaged: true, shown: false };
+        let s = Surface {
+            id: self.next_id,
+            badge: m.badge,
+            mem,
+            pixels: va as *const u32,
+            w,
+            h,
+            x,
+            y,
+            to,
+            damaged: true,
+            shown: false,
+            queue: [ev(0, 0, 0); QUEUE],
+            head: 0,
+            queued: 0,
+            dropped: 0,
+            woken: false,
+        };
         self.dirty = self.dirty.union(s.rect());
         self.surfaces[slot] = Some(s);
+        // A new surface has the keyboard.
+        self.set_focus(self.next_id);
         Ok(self.next_id)
     }
 
@@ -450,6 +687,35 @@ impl Display {
             s.damaged = false;
             notify(s.to, FRAME_BIT);
         }
+        0
+    }
+
+    fn read(&mut self, m: &Message, out: &mut Message) -> u64 {
+        let i = match self.find(m.args[0], m.badge) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let s = self.surfaces[i].as_mut().unwrap();
+        let n = s.queued.min(input::EVENTS_PER_MSG);
+        for k in 0..n {
+            s.queue[(s.head + k) % QUEUE].put(&mut out.data[k * input::EVENT_SIZE..]);
+        }
+        (s.head, s.queued) = ((s.head + n) % QUEUE, s.queued - n);
+        out.args = [n as u64, core::mem::take(&mut s.dropped), s.queued as u64, 0];
+        out.len = (n * input::EVENT_SIZE) as u64;
+        0
+    }
+
+    fn grab(&mut self, m: &Message) -> u64 {
+        let i = match self.find(m.args[0], m.badge) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let id = self.surfaces[i].as_ref().unwrap().id;
+        if self.buttons & 1 == 0 || self.pressed != id {
+            return E_INVAL;
+        }
+        self.start_drag(id);
         0
     }
 
@@ -501,6 +767,12 @@ fn main() {
         ticks: 0,
         idle_ticks: 0,
         composed: 0,
+        focus: 0,
+        hover: 0,
+        pressed: 0,
+        drag: None,
+        buttons: 0,
+        alt: 0,
     };
     let mut m = Message::new(0);
     loop {
@@ -510,11 +782,13 @@ fn main() {
         }
         if m.badge == IRQ_BADGE | NOTIFY_IRQ {
             d.input();
+            d.wake();
             continue;
         }
         if m.badge == IRQ_BADGE | TIMER_IRQ {
             d.take_damage();
             d.frame();
+            d.wake();
             continue;
         }
         if r == 0 {
@@ -535,10 +809,10 @@ fn main() {
                 let (w, h) = d.screen.as_ref().map_or((0, 0), |s| (s.w as u64, s.h as u64));
                 out.args = [d.on as u64, w, h, (d.pointer.0 as u64) << 32 | d.pointer.1 as u64];
                 let n = d.surfaces.iter().flatten().count() as u64;
-                for (i, v) in [d.frames, d.events, d.ticks, d.idle_ticks, n, d.composed].iter().enumerate() {
+                for (i, v) in [d.frames, d.events, d.ticks, d.idle_ticks, n, d.composed, d.focus].iter().enumerate() {
                     out.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
                 }
-                out.len = 48;
+                out.len = 56;
                 0
             }
             CRASH => unsafe {
@@ -555,8 +829,11 @@ fn main() {
                 Err(e) => e,
             },
             MOVE => d.move_to(&m),
+            READ => d.read(&m, &mut out),
+            GRAB => d.grab(&m),
             _ => E_INVAL, // the kernel lets nothing else through
         };
         reply(r, &out);
+        d.wake();
     }
 }

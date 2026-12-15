@@ -10,6 +10,18 @@
 //! client drawing on each notification draws no faster than the screen
 //! changes. A surface whose client has died is taken away: the server
 //! finds out when a notification fails, and checks once a second.
+//!
+//! Input goes to surfaces: the pointer's to the one under it (or, while a
+//! button is held, to the one it was pressed on), keys to the focused one.
+//! Each surface has a queue of events (`input::Event`, with positions in
+//! the surface's own pixels); the server notifies the client's endpoint
+//! (`INPUT_BIT`) when it has new ones, and the client fetches them with
+//! `READ`. Pressing a button on a surface raises it to the top and focuses
+//! it, as does creating it. A surface moves with the pointer while the
+//! button stays down if its client asks (`GRAB`, on a press: a title bar),
+//! or if the press came with Alt held (any surface; the client hears
+//! nothing of that press). While the display server has the screen, the
+//! keyboard types into the focused surface rather than the console.
 
 use super::*;
 
@@ -26,8 +38,8 @@ pub const OFF: u64 = 2;
 /// The state: `args[0]` 1 if on, `args[1]` width and `args[2]` height in
 /// pixels (0 without a framebuffer), `args[3]` the pointer (x << 32 | y);
 /// `data`: six u64s, frames drawn, input events taken, frame ticks, ticks
-/// that came while nothing had changed, surfaces, and frames composed
-/// with a client's damage.
+/// that came while nothing had changed, surfaces, frames composed with a
+/// client's damage, and the focused surface (0: none).
 pub const INFO: u64 = 3;
 /// Die (a fault), to show the restarted server giving the screen back.
 /// Needs `R_SHOW`.
@@ -48,9 +60,33 @@ pub const DAMAGE: u64 = 6;
 pub const DESTROY: u64 = 7;
 /// `args[0]` a surface, `args[1]` and `args[2]` its new top left corner.
 pub const MOVE: u64 = 8;
+/// `args[0]` a surface: its events waiting, oldest first, up to
+/// `EVENTS_PER_MSG` in `data`. Reply `args[0]`: how many; `args[1]`: how
+/// many were dropped (its queue was full) since the last `READ`;
+/// `args[2]`: how many are still waiting.
+pub const READ: u64 = 9;
+/// `args[0]` a surface: move it with the pointer until the button that is
+/// down on it (left) comes up; the client hears nothing more of the
+/// pointer meanwhile. `E_INVAL` unless the left button is down on it.
+pub const GRAB: u64 = 10;
 
 /// The notification a client gets when its damage is on screen.
 pub const FRAME_BIT: u64 = 1;
+/// The notification a client gets when a surface of its has new events.
+pub const INPUT_BIT: u64 = 2;
+
+// The events a surface gets (`input::Event`), besides `input::KEY` (to the
+// focused surface), `input::BUTTON` and `input::WHEEL` (with the pointer's
+// position, `x` and `y`, in the surface).
+/// The pointer is at (`x`, `y`) in the surface. Only the latest of these
+/// is kept while a client hasn't read them.
+pub const POINTER: u16 = 16;
+/// The pointer left the surface.
+pub const LEAVE: u16 = 17;
+/// The surface got the keyboard (`value` 1) or lost it (0).
+pub const FOCUS: u16 = 18;
+/// Events queued for each surface: past that, the oldest are dropped.
+pub const QUEUE: usize = 32;
 /// Surfaces the server shows at once.
 pub const MAX_SURFACES: usize = 8;
 
@@ -66,6 +102,8 @@ pub const PROTOCOL: Protocol = Protocol {
         ("DAMAGE", DAMAGE),
         ("DESTROY", DESTROY),
         ("MOVE", MOVE),
+        ("READ", READ),
+        ("GRAB", GRAB),
     ],
     rules: &[
         rule(0, ON, OP_CALL, R_SHOW, 0),
@@ -76,5 +114,7 @@ pub const PROTOCOL: Protocol = Protocol {
         rule(0, DAMAGE, OP_CALL, 0, 0),
         rule(0, DESTROY, OP_CALL, 0, 0),
         rule(0, MOVE, OP_CALL, 0, 0),
+        rule(0, READ, OP_CALL, 0, 0),
+        rule(0, GRAB, OP_CALL, 0, 0),
     ],
 };

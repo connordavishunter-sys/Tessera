@@ -28,7 +28,7 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
   2. surfaces: clients draw into shared memory and send damage; composed
      on the frame tick, clients told when their frame is out. Done.
   3. input routing: focus, raising and dragging windows, keys to the
-     focused one;
+     focused one. Done.
   4. a restartable compositor: clients keep their surfaces and reattach.
 - **G5. Toolkit** (step 14).
 - **G6. A terminal running glaze** (step 15).

@@ -20,7 +20,8 @@ pub const POWEROFF: u64 = 5;
 pub const INPUT: u64 = 6;
 /// `args[0]` 1: stop drawing on the screen, which someone else (the
 /// display server) now draws on; the text goes on being kept, and to
-/// serial. 0: take it back, redrawing everything. Needs `R_SCREEN`.
+/// serial, and `INPUT` is dropped (the keys are the display server's).
+/// 0: take it back, redrawing everything. Needs `R_SCREEN`.
 pub const SCREEN: u64 = 7;
 
 /// One state: the protocol enforces the label set and the POWER right.

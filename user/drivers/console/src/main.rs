@@ -5,7 +5,8 @@
 //! Interrupts arrive as IPC messages from the kernel. Clients talk to it with
 //! `call`: proto::console::WRITE, proto::console::READ (deferred reply until input arrives), ...
 //! The display server may take the screen (`SCREEN`): the text is kept
-//! meanwhile, and redrawn when the screen comes back.
+//! meanwhile, and redrawn when the screen comes back; the USB keyboard's
+//! keys are the display server's meanwhile (serial and PS/2 still type).
 #![no_std]
 #![no_main]
 
@@ -742,9 +743,13 @@ fn main() {
                     reply(r, &m);
                 }
                 proto::console::INPUT => {
-                    // Key presses from the USB keyboard driver, as typed.
-                    for &c in m.bytes() {
-                        input.push(c);
+                    // Key presses from the USB keyboard driver, as typed;
+                    // while the display server has the screen they are
+                    // its (it hears them from the input server).
+                    if !term.as_ref().is_some_and(|t| t.hidden) {
+                        for &c in m.bytes() {
+                            input.push(c);
+                        }
                     }
                     m.label = 0;
                     m.len = 0;

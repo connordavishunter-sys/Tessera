@@ -3,7 +3,10 @@
 //! spawner passed (`arg1`):
 //!
 //! - `demo <w> <h> <x> <y>`: a still picture (red rising left to right,
-//!   green top to bottom, blue 0x80) until killed;
+//!   green top to bottom, blue 0x80, under a title bar, blue while it has
+//!   the keyboard and grey while not) until killed. It says what input it
+//!   gets (`demo 1: key 0x04 down`), but not the pointer's moves; a press
+//!   on the title bar asks the display server to drag it (`GRAB`);
 //! - `demo <w> <h> <x> <y> <frames>`: the same with a white bar sweeping
 //!   across, a step each frame: it redraws and damages only the columns
 //!   the bar left and entered, then waits for the display server to say
@@ -12,7 +15,7 @@
 #![no_std]
 #![no_main]
 
-use ulib::proto::display;
+use ulib::proto::{display, input};
 use ulib::*;
 
 ulib::entry!(main);
@@ -20,8 +23,17 @@ ulib::entry!(main);
 const BAR: usize = 8;
 const STEP: usize = 6;
 
+/// The title bar: its height, and its colour with the keyboard and
+/// without.
+const TITLE: usize = 16;
+const TITLE_FOCUSED: u32 = 0x3A6EA5;
+const TITLE_UNFOCUSED: u32 = 0x5A5A5A;
+
 /// The picture's pixel at (x, y) of a w x h surface (0x00RRGGBB).
-fn pattern(x: usize, y: usize, w: usize, h: usize) -> u32 {
+fn pattern(x: usize, y: usize, w: usize, h: usize, focused: bool) -> u32 {
+    if y < TITLE {
+        return if focused { TITLE_FOCUSED } else { TITLE_UNFOCUSED };
+    }
     let r = (x * 255 / (w - 1).max(1)) as u32;
     let g = (y * 255 / (h - 1).max(1)) as u32;
     r << 16 | g << 8 | 0x80
@@ -49,7 +61,7 @@ fn main() {
     let px = unsafe { core::slice::from_raw_parts_mut(va as *mut u32, w * h) };
     for yy in 0..h {
         for xx in 0..w {
-            px[yy * w + xx] = pattern(xx, yy, w, h);
+            px[yy * w + xx] = pattern(xx, yy, w, h, false);
         }
     }
     let id = match display::create(disp, mem, to, w as u32, h as u32, x as i32, y as i32) {
@@ -66,8 +78,19 @@ fn main() {
     };
     wait_frame(&mut m);
     if frames == 0 {
+        // The keyboard may have come with the first frame: read before waiting.
+        let mut evs = [input::Event::default(); input::EVENTS_PER_MSG];
         loop {
-            recv(ep, &mut m);
+            loop {
+                let Ok((n, _, left)) = display::read(disp, id, &mut evs) else { break };
+                for e in &evs[..n] {
+                    event(disp, id, px, w, h, e);
+                }
+                if left == 0 {
+                    break;
+                }
+            }
+            while !(recv(ep, &mut m) == 0 && m.badge == IRQ_BADGE | NOTIFY_IRQ && m.args[0] & display::INPUT_BIT != 0) {}
         }
     }
     let start = now_ns();
@@ -77,7 +100,7 @@ fn main() {
         bar = (f as usize * STEP) % (w - BAR).max(1);
         for yy in 0..h {
             for xx in old..old + BAR {
-                px[yy * w + xx] = pattern(xx, yy, w, h);
+                px[yy * w + xx] = pattern(xx, yy, w, h, false);
             }
             for xx in bar..bar + BAR {
                 px[yy * w + xx] = 0xFFFFFF;
@@ -92,4 +115,32 @@ fn main() {
     let ms = (now_ns() - start) / 1_000_000;
     println!("demo: {} frames in {} ms", frames, ms);
     let _ = display::destroy(disp, id);
+}
+
+/// What surface `id` heard: said, and acted on.
+fn event(disp: u64, id: u64, px: &mut [u32], w: usize, h: usize, e: &input::Event) {
+    let updown = |v: i32| if v != 0 { "down" } else { "up" };
+    match e.kind {
+        display::FOCUS => {
+            println!("demo {}: focus {}", id, if e.value != 0 { "in" } else { "out" });
+            for yy in 0..TITLE.min(h) {
+                for xx in 0..w {
+                    px[yy * w + xx] = pattern(xx, yy, w, h, e.value != 0);
+                }
+            }
+            let _ = display::damage(disp, id, 0, 0, w as u32, TITLE.min(h) as u32);
+        }
+        input::KEY => println!("demo {}: key {:#04x} {}", id, e.code, updown(e.value)),
+        input::BUTTON => {
+            println!("demo {}: button {} {} at {},{}", id, e.code, updown(e.value), e.x, e.y);
+            if e.code == 1 && e.value != 0 && (0..TITLE as i32).contains(&e.y) {
+                match display::grab(disp, id) {
+                    Ok(()) => println!("demo {}: dragged", id),
+                    Err(err) => println!("demo {}: grab: {}", id, err),
+                }
+            }
+        }
+        input::WHEEL => println!("demo {}: wheel {:+} at {},{}", id, e.value, e.x, e.y),
+        _ => {} // the pointer's moves, and leaving
+    }
 }

@@ -436,7 +436,13 @@ that crashes with the screen gives it back when it restarts. `surfaces`
 shows two of `demo`'s surfaces, one overlapping the other, and checks
 their pixels; runs an animated one for 60 frames, which take about a
 second as each waits for the last to be on screen; and kills the clients,
-whose surfaces go.
+whose surfaces go. `windows` clicks, scrolls, types and drags with QMP's
+tablet and keys: a press raises the surface under it and gives it the
+keyboard (both clients' title bars change colour), the client hears the
+press and the wheel where they were in it, keys reach the focused client
+and neither the other nor glaze, a press on a title bar drags the surface
+and Alt drags one without its client hearing, and when the focused
+client is killed the other gets the keyboard.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -685,7 +691,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
-| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it, and the restarted one gives the screen back to the console. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface |
+| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it, and the restarted one gives the screen back to the console. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt) |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -1562,7 +1568,23 @@ faster. A surface whose client has died goes, and what was under it comes
 back: the server finds out when a notification fails, and checks every
 surface's client once a second. `demo` (in the ramdisk) is such a client:
 `run +display demo <w> <h> <x> <y> [frames]` shows a picture, or animates
-a bar across it, damaging only the columns that changed. F12 or `display off`
+a bar across it, damaging only the columns that changed.
+
+Input goes to surfaces. The pointer's events go to the surface under it,
+or, while a button is held, to the one it went down on; keys go to the
+focused surface, and while the display server has the screen the USB
+keyboard no longer types into the console. Each surface has a queue of
+32 events, positions in its own pixels, and the server notifies its
+client (`INPUT_BIT`) when there are new ones; the client fetches them
+(`READ`). Pressing a button on a surface raises it and gives it the
+keyboard, which a new surface also gets, and the one left on top when
+the focused one goes. A drag moves a surface: when its client asks
+(`GRAB`, as `demo` does for a press on its title bar), or when Alt is
+held, for any surface, whose client then hears nothing of that press.
+`demo` says what it hears, and draws its title bar blue while it has the
+keyboard.
+
+F12 or `display off`
 gives the screen back, and the console redraws all of its text, what was
 written meanwhile included. When the display server starts, a restart
 included, it gives the screen back too, so one that crashed never leaves

@@ -10,7 +10,7 @@ from ktest.screen import check_screen, read_screen
 from ktest.shell import since
 from ktest.tests.drivers import sendkeys
 
-INFO = (r"display: (?P<on>on|off), (?P<w>\d+)x(?P<h>\d+), pointer at (?P<x>\d+),(?P<y>\d+); (?P<surfaces>\d+) surfaces; "
+INFO = (r"display: (?P<on>on|off), (?P<w>\d+)x(?P<h>\d+), pointer at (?P<x>\d+),(?P<y>\d+); (?P<surfaces>\d+) surfaces, focus (?P<focus>\d+); "
         r"(?P<frames>\d+) frames drawn \((?P<composed>\d+) with clients' damage\), "
         r"(?P<events>\d+) input events, (?P<ticks>\d+) ticks \((?P<idle>\d+) idle\)\n")
 TOP, BOTTOM = 0x1F3A5C, 0x0B1422
@@ -108,25 +108,33 @@ def test_display(m, st):
     check_screen(m, st, "after the display server's restart")
 
 
-def pattern(x, y, w, h):
-    """The demo client's picture at (x, y) of a w x h surface (RGB)."""
+TITLE = 16
+
+
+def pattern(x, y, w, h, focused=False):
+    """The demo client's picture at (x, y) of a w x h surface (RGB): its
+    title bar, blue while it has the keyboard, then the gradient."""
+    if y < TITLE:
+        return (0x3A, 0x6E, 0xA5) if focused else (0x5A, 0x5A, 0x5A)
     return (x * 255 // (w - 1), y * 255 // (h - 1), 0x80)
 
 
 def start_demo(m, w, h, x, y):
+    """A still demo client: its job and its surface's id."""
     out = m.run(f"start +display demo {w} {h} {x} {y}")
     f = re.search(r"start: job (\d+): task \d+ 'demo'\n", out)
     check(f, "start demo", out)
-    m.expect(rf"demo: surface \d+, {w}x{h} at {x},{y}\n", 5)
-    return f[1]
+    s = m.expect(rf"demo: surface (\d+), {w}x{h} at {x},{y}\n", 5)
+    return f[1], s[1]
 
 
-def check_surface(px, sx, sy, w, h, what, region=None):
+def check_surface(px, sx, sy, w, h, what, region=None, focused=False):
     """Sample a grid of the surface at (sx, sy) (or of `region` of it:
     x0, y0, x1, y1) against the demo's picture."""
     x0, y0, x1, y1 = region or (0, 0, w, h)
-    bad = [(x, y, px(sx + x, sy + y), pattern(x, y, w, h))
-           for y in range(y0, y1, 7) for x in range(x0, x1, 9) if px(sx + x, sy + y) != pattern(x, y, w, h)]
+    want = lambda x, y: pattern(x, y, w, h, focused)
+    bad = [(x, y, px(sx + x, sy + y), want(x, y))
+           for y in range(y0, y1, 7) for x in range(x0, x1, 9) if px(sx + x, sy + y) != want(x, y)]
     check(not bad, f"{what}: {len(bad)} pixels wrong, e.g. (x, y, got, want) {bad[:3]}")
 
 
@@ -139,12 +147,12 @@ def test_surfaces(m, st):
     frames take a second at 60 Hz. When the client is killed, its surface
     goes (found within a second), and what was under it comes back."""
     check(m.run("display on").startswith("display: on"), "display on")
-    a = start_demo(m, 200, 120, 100, 80)
-    b = start_demo(m, 160, 100, 250, 150)
+    a, _ = start_demo(m, 200, 120, 100, 80)
+    b, _ = start_demo(m, 160, 100, 250, 150)
     time.sleep(0.2)
     w, h, px = shot(st)
     check_surface(px, 100, 80, 200, 120, "the first surface", region=(0, 0, 150, 120))
-    check_surface(px, 250, 150, 160, 100, "the second surface, on top where they overlap")
+    check_surface(px, 250, 150, 160, 100, "the second surface, on top where they overlap", focused=True)
     check(px(99, 80) == background(80, h) and px(100, 79) == background(79, h), "the background around the first")
     i = info(m)
     check(i["surfaces"] == 2, "two surfaces", i)
@@ -162,8 +170,114 @@ def test_surfaces(m, st):
     time.sleep(0.1)
     _, _, px = shot(st)
     check(px(110, 90) == background(90, h), "the background where the first was", px(110, 90))
-    check_surface(px, 250, 150, 160, 100, "the second, still there")
+    check_surface(px, 250, 150, 160, 100, "the second, still there", focused=True)
     check("was killed" in m.run(f"kill {b}"), "kill the second")
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the surfaces")
+
+
+def use_tablet(st):
+    hmp(st.monitor, "mouse_set " + re.search(r"Mouse #(\d+): QEMU HID Tablet", hmp(st.monitor, "info mice"))[1])
+
+
+def btn(button, down):
+    return {"type": "btn", "data": {"button": button, "down": down}}
+
+
+def key(qcode, down):
+    return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}
+
+
+def test_windows(m, st):
+    """Input routed to windows: a press raises the surface under the
+    pointer and gives it the keyboard (its client redraws its title bar
+    blue, the one that lost it grey); the client hears the press, and the
+    wheel, where in it they were. Keys go to the focused client, and not
+    to the console while the display server has the screen. A press on a
+    title bar has the client ask to be dragged (GRAB): the surface follows
+    the pointer until the button comes up. With Alt held, a press drags
+    any surface, and its client hears nothing of it. When the focused
+    client dies, the surface left on top gets the keyboard."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    at(w - 20, h - 20)  # out of the way
+    start = len(m.text())
+    a, ia = start_demo(m, 200, 120, 100, 80)
+    since(m, start, rf"demo {ia}: focus in\n", 5)
+    b, ib = start_demo(m, 160, 100, 250, 150)
+    since(m, start, rf"demo {ia}: focus out\n", 5)
+    since(m, start, rf"demo {ib}: focus in\n", 5)
+    check(info(m)["focus"] == int(ib), "the newest surface has the keyboard", info(m))
+    # A press on the first, where the second doesn't cover it.
+    start = len(m.text())
+    at(150, 140, btn("left", True))
+    at(150, 140, btn("left", False))
+    at(150, 140, btn("wheel-up", True))
+    at(150, 140, btn("wheel-up", False))
+    for want in (rf"demo {ia}: button 1 down at 50,60\n", rf"demo {ia}: button 1 up at 50,60\n",
+                 rf"demo {ia}: wheel \+1 at 50,60\n", rf"demo {ia}: focus in\n", rf"demo {ib}: focus out\n"):
+        since(m, start, want, 5)
+    check(info(m)["focus"] == int(ia), "the first has the keyboard", info(m))
+    at(w - 20, h - 20)  # the pointer out of the picture
+    time.sleep(0.2)
+    _, _, px = shot(st)
+    check_surface(px, 100, 80, 200, 120, "the first, raised over the second", focused=True)
+    check_surface(px, 250, 150, 160, 100, "the second, under it", region=(50, 0, 160, 100))
+    # Keys: to the first, not the second, not glaze.
+    start = len(m.text())
+    sendkeys(st, "f1 a")
+    for want in ("key 0x3a down", "key 0x3a up", "key 0x04 down", "key 0x04 up"):
+        since(m, start, rf"demo {ia}: {want}\n", 5)
+    # (an "a" typed into glaze would break this command)
+    check(info(m)["on"] == "on", "glaze typed nothing")
+    check(f"demo {ib}: key" not in m.text()[start:], "the second heard no keys", m.text()[start:])
+    # Dragged by its title bar, by 100,100.
+    start = len(m.text())
+    at(200, 85, btn("left", True))
+    since(m, start, rf"demo {ia}: button 1 down at 100,5\n", 5)
+    since(m, start, rf"demo {ia}: dragged\n", 5)
+    for i in range(1, 6):
+        at(200 + 20 * i, 85 + 20 * i)
+    at(300, 185, btn("left", False))
+    at(w - 20, h - 20)  # the pointer out of the picture
+    time.sleep(0.2)
+    check(f"demo {ia}: button 1 up" not in m.text()[start:], "the drag's release not the client's", m.text()[start:])
+    _, _, px = shot(st)
+    check_surface(px, 200, 180, 200, 120, "the first, dragged to 200,180", focused=True)
+    check_surface(px, 250, 150, 160, 100, "the second, uncovered above it", region=(0, 0, 160, 30))
+    check(px(110, 90) == background(90, h), "the background where the first was", px(110, 90))
+    # Alt-dragged: the second, by -150,+250.
+    start = len(m.text())
+    qmp(st.qmp, "input-send-event", events=[key("alt", True)])
+    at(330, 160, btn("left", True))
+    for i in range(1, 6):
+        at(330 - 30 * i, 160 + 50 * i)
+    at(180, 410, btn("left", False))
+    qmp(st.qmp, "input-send-event", events=[key("alt", False)])
+    since(m, start, rf"demo {ib}: focus in\n", 5)
+    since(m, start, rf"demo {ia}: focus out\n", 5)
+    at(w - 20, h - 20)  # the pointer out of the picture
+    time.sleep(0.2)
+    check(f"demo {ib}: button" not in m.text()[start:], "the client heard nothing of an Alt press", m.text()[start:])
+    _, _, px = shot(st)
+    check_surface(px, 100, 400, 160, 100, "the second, Alt-dragged to 100,400", focused=True)
+    check_surface(px, 200, 180, 200, 120, "the first, no longer focused")
+    check(px(330, 160) == background(160, h), "the background where the second was", px(330, 160))
+    # The focused client dies: the keyboard goes to the other.
+    start = len(m.text())
+    check("was killed" in m.run(f"kill {b}"), "kill the second")
+    since(m, start, rf"demo {ia}: focus in\n", 5)
+    wait_info(m, "the first left, with the keyboard", lambda i: i["surfaces"] == 1 and i["focus"] == int(ia))
+    check("was killed" in m.run(f"kill {a}"), "kill the first")
+    wait_info(m, "no surfaces, no focus", lambda i: i["surfaces"] == 0 and i["focus"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the windows")
