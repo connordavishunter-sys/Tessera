@@ -10,7 +10,8 @@ from ktest.screen import check_screen, read_screen
 from ktest.shell import since
 from ktest.tests.drivers import sendkeys
 
-INFO = (r"display: (?P<on>on|off), (?P<w>\d+)x(?P<h>\d+), pointer at (?P<x>\d+),(?P<y>\d+); (?P<frames>\d+) frames drawn, "
+INFO = (r"display: (?P<on>on|off), (?P<w>\d+)x(?P<h>\d+), pointer at (?P<x>\d+),(?P<y>\d+); (?P<surfaces>\d+) surfaces; "
+        r"(?P<frames>\d+) frames drawn \((?P<composed>\d+) with clients' damage\), "
         r"(?P<events>\d+) input events, (?P<ticks>\d+) ticks \((?P<idle>\d+) idle\)\n")
 TOP, BOTTOM = 0x1F3A5C, 0x0B1422
 
@@ -105,3 +106,64 @@ def test_display(m, st):
     since(m, start, r"kiln: restarted task \d+ 'display'")
     wait_info(m, "off after the restart", lambda i: i["on"] == "off")
     check_screen(m, st, "after the display server's restart")
+
+
+def pattern(x, y, w, h):
+    """The demo client's picture at (x, y) of a w x h surface (RGB)."""
+    return (x * 255 // (w - 1), y * 255 // (h - 1), 0x80)
+
+
+def start_demo(m, w, h, x, y):
+    out = m.run(f"start +display demo {w} {h} {x} {y}")
+    f = re.search(r"start: job (\d+): task \d+ 'demo'\n", out)
+    check(f, "start demo", out)
+    m.expect(rf"demo: surface \d+, {w}x{h} at {x},{y}\n", 5)
+    return f[1]
+
+
+def check_surface(px, sx, sy, w, h, what, region=None):
+    """Sample a grid of the surface at (sx, sy) (or of `region` of it:
+    x0, y0, x1, y1) against the demo's picture."""
+    x0, y0, x1, y1 = region or (0, 0, w, h)
+    bad = [(x, y, px(sx + x, sy + y), pattern(x, y, w, h))
+           for y in range(y0, y1, 7) for x in range(x0, x1, 9) if px(sx + x, sy + y) != pattern(x, y, w, h)]
+    check(not bad, f"{what}: {len(bad)} pixels wrong, e.g. (x, y, got, want) {bad[:3]}")
+
+
+def test_surfaces(m, st):
+    """Clients' surfaces: the demo client draws a picture in a memory object
+    of its own and the display server composes it where it asked, a second
+    one on top of the first where they overlap. An animated client redraws
+    a sweeping bar each frame and damages only the columns that changed;
+    it waits for each frame to be on screen before drawing the next, so 60
+    frames take a second at 60 Hz. When the client is killed, its surface
+    goes (found within a second), and what was under it comes back."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    a = start_demo(m, 200, 120, 100, 80)
+    b = start_demo(m, 160, 100, 250, 150)
+    time.sleep(0.2)
+    w, h, px = shot(st)
+    check_surface(px, 100, 80, 200, 120, "the first surface", region=(0, 0, 150, 120))
+    check_surface(px, 250, 150, 160, 100, "the second surface, on top where they overlap")
+    check(px(99, 80) == background(80, h) and px(100, 79) == background(79, h), "the background around the first")
+    i = info(m)
+    check(i["surfaces"] == 2, "two surfaces", i)
+    # An animated client, paced by the display server's frames.
+    out = m.run("run +display demo 300 60 400 500 60", timeout=20)
+    f = re.search(r"^demo: 60 frames in (\d+) ms$", out, re.M)
+    check(f and 850 <= int(f[1]) <= 1500, "60 frames, each waiting for the last to be on screen", out)
+    st.info.append(f"display: 60 frames of the demo in {f[1]} ms")
+    time.sleep(0.1)
+    _, _, px = shot(st)
+    check(px(400, 500) == background(500, h) and px(699, 559) == background(559, h), "the animated surface gone")
+    # The first client killed: its surface goes, the second stays.
+    check("was killed" in m.run(f"kill {a}"), "kill the first")
+    wait_info(m, "one surface left", lambda i: i["surfaces"] == 1)
+    time.sleep(0.1)
+    _, _, px = shot(st)
+    check(px(110, 90) == background(90, h), "the background where the first was", px(110, 90))
+    check_surface(px, 250, 150, 160, 100, "the second, still there")
+    check("was killed" in m.run(f"kill {b}"), "kill the second")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the surfaces")

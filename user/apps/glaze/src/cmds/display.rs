@@ -10,13 +10,15 @@ pub(crate) fn display(mut parts: core::str::SplitWhitespace) {
     let r = match parts.next() {
         None => proto::display::info(h).map(|i| {
             println!(
-                "display: {}, {}x{}, pointer at {},{}; {} frames drawn, {} input events, {} ticks ({} idle)",
+                "display: {}, {}x{}, pointer at {},{}; {} surfaces; {} frames drawn ({} with clients' damage), {} input events, {} ticks ({} idle)",
                 if i.on { "on" } else { "off" },
                 i.width,
                 i.height,
                 i.pointer.0,
                 i.pointer.1,
+                i.surfaces,
                 i.frames,
+                i.composed,
                 i.events,
                 i.ticks,
                 i.idle_ticks

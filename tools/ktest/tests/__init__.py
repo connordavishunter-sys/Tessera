@@ -87,6 +87,7 @@ SUITE = [
     drivers.test_usb_keyboard,
     drivers.test_input,
     gui.test_display,
+    gui.test_surfaces,
     drivers.test_usb_poke,
     acpi.test_acpi,
     acpi.test_acpi_sci,

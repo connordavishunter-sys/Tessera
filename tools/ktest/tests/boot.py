@@ -5,7 +5,7 @@ import re
 import time
 
 from ktest.check import check
-from ktest.kiln import BOOT_MODULES, BOOT_PROGRAMS
+from ktest.kiln import BOOT_MODULES, BOOT_PROGRAMS, INITRD_FILES
 from ktest.qemu import screendump
 from ktest.screen import read_screen
 from ktest.session import PANIC_EXIT, PROMPT
@@ -74,7 +74,7 @@ def test_boot(m, st):
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
     # The ramdisk starts with the initial ramdisk image, which the fs
     # server mounts; init starts the service /etc/init lists.
-    wait_for(m, r"fs: mounted: replayed 0 chunks in \d+ us: 7 files, 2 directories, \d+ bytes\n", 20)
+    wait_for(m, rf"fs: mounted: replayed 0 chunks in \d+ us: {INITRD_FILES} files, 2 directories, \d+ bytes\n", 20)
     wait_for(m, r"kiln: task \d+ 'init' spawned task \d+ 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
     wait_for(m, r"init: started 'shout' \(filter upper\) as task \d+, pipe registered\n", 20)
     # The disk fs makes a new volume on the virtio test disk's

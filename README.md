@@ -432,7 +432,11 @@ by pixel: the background's gradient on every row and the pointer in the
 middle; the tablet's position and the mouse's motion move it (and the
 background comes back where it was); F12 gives the screen back, and every
 cell the console redraws matches what it was sent; and a display server
-that crashes with the screen gives it back when it restarts.
+that crashes with the screen gives it back when it restarts. `surfaces`
+shows two of `demo`'s surfaces, one overlapping the other, and checks
+their pixels; runs an animated one for 60 frames, which take about a
+second as each waits for the last to be on screen; and kills the clients,
+whose surfaces go.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -681,7 +685,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
-| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, frames drawn, input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it, and the restarted one gives the screen back to the console |
+| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it, and the restarted one gives the screen back to the console. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -800,6 +804,7 @@ user/        user space, a crate per program
     wasm/        the WebAssembly runtime server; samples/, the .wat modules glaze
                  carries and their assembled .wasm
     hello/       the test program, for run and start
+    demo/        a display client: a surface in shared memory, still or animated
 initrd/      files for the initial ramdisk besides the programs: etc/init
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
 tools/acpi/        the test SSDT: a battery, an AC adapter and a lid
@@ -1532,17 +1537,32 @@ and the server `notify`s a subscriber when its queue stops being empty, so
 it never waits on one. The subscriber then `READ`s up to 12 events a call.
 A subscriber that has died is dropped on the next feed.
 
-**Display server.** The `display` server is the compositor to be. It
+**Display server.** The `display` server is the compositor. It
 starts idle: the console has the screen. `display on` (glaze) has it take
 the screen, with the console's `SCREEN` call (a right only it holds): the
 console stops drawing but keeps its text, and serial goes on as before.
-The display server then draws a background and a pointer, composed in a
-back buffer in memory and copied to the framebuffer only where something
-changed, since reading video memory back is very slow on real hardware.
-It waits on one endpoint for glaze's calls, the input server's
-notifications and its own 60 Hz frame tick; the pointer follows the
-tablet's positions and the mouse's motion, and is redrawn on the next tick
-if it moved (the background put back where it was). F12 or `display off`
+The display server then draws a background, the clients' surfaces and a
+pointer, composed in a back buffer in memory and copied to the
+framebuffer only where something changed, since reading video memory
+back is very slow on real hardware. It waits on one endpoint for calls,
+the input server's notifications and its own 60 Hz frame tick, and draws
+only on the tick: the pointer follows the tablet's positions and the
+mouse's motion, and is redrawn on the next tick if it moved (the scene
+put back where it was).
+
+A client shows a surface (`CREATE`): a memory object it draws into
+(pixels 0x00RRGGBB), which the server maps, and a send-only handle to the
+client's own endpoint. New surfaces go on top; up to eight at once. The
+client says what it changed (`DAMAGE`); on the next tick the server
+composes the union of everything damaged (the background, then each
+surface bottom to top), shows it, puts the pointer back on top, and
+notifies each client whose damage went out (`FRAME_BIT`). A client that
+draws its next frame when told runs at the screen's pace and never
+faster. A surface whose client has died goes, and what was under it comes
+back: the server finds out when a notification fails, and checks every
+surface's client once a second. `demo` (in the ramdisk) is such a client:
+`run +display demo <w> <h> <x> <y> [frames]` shows a picture, or animates
+a bar across it, damaging only the columns that changed. F12 or `display off`
 gives the screen back, and the console redraws all of its text, what was
 written meanwhile included. When the display server starts, a restart
 included, it gives the screen back too, so one that crashed never leaves

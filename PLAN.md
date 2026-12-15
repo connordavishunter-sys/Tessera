@@ -26,7 +26,7 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
   1. the display server takes the screen from the console (and gives it
      back), with a background and a pointer from the input server. Done.
   2. surfaces: clients draw into shared memory and send damage; composed
-     on the frame tick;
+     on the frame tick, clients told when their frame is out. Done.
   3. input routing: focus, raising and dragging windows, keys to the
      focused one;
   4. a restartable compositor: clients keep their surfaces and reattach.

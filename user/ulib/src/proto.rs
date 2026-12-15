@@ -301,6 +301,29 @@ pub mod display {
         pub events: u64,
         pub ticks: u64,
         pub idle_ticks: u64,
+        pub surfaces: u64,
+        pub composed: u64,
+    }
+
+    /// Show `w` x `h` pixels from memory object `mem` at (`x`, `y`),
+    /// notified through `to` when damage is on screen; the surface's id.
+    pub fn create(h: u64, mem: u64, to: u64, w: u32, h_px: u32, x: i32, y: i32) -> Result<u64> {
+        let mut m = request(CREATE, &[w as u64, h_px as u64, x as u32 as u64, y as u32 as u64], b"");
+        m.handles[0] = mem as u32;
+        m.handles[1] = to as u32;
+        call_in(h, &mut m, 5_000)?;
+        Ok(m.args[0])
+    }
+    /// What changed in surface `id` (`w` 0: all of it).
+    pub fn damage(h: u64, id: u64, x: u32, y: u32, w: u32, h_px: u32) -> Result<()> {
+        let a = [id, (x as u64) << 32 | y as u64, (w as u64) << 32 | h_px as u64];
+        call_in(h, &mut request(DAMAGE, &a, b""), 5_000)
+    }
+    pub fn destroy(h: u64, id: u64) -> Result<()> {
+        call_in(h, &mut request(DESTROY, &[id], b""), 5_000)
+    }
+    pub fn move_to(h: u64, id: u64, x: i32, y: i32) -> Result<()> {
+        call_in(h, &mut request(MOVE, &[id, x as u32 as u64, y as u32 as u64], b""), 5_000)
     }
 
     pub fn on(h: u64) -> Result<()> {
@@ -325,6 +348,8 @@ pub mod display {
             events: n(1),
             ticks: n(2),
             idle_ticks: n(3),
+            surfaces: n(4),
+            composed: n(5),
         })
     }
 }

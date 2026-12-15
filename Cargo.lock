@@ -37,6 +37,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "build-support",
+ "ulib",
+]
+
+[[package]]
 name = "display"
 version = "0.1.0"
 dependencies = [
