@@ -56,6 +56,7 @@ SUITE = [
     ipc.test_shm_surfaces,
     tasks.test_spawn_bad_images,
     tasks.test_jobs,
+    ipc.test_events,
     tasks.test_restartable,
     tasks.test_task_slots,
     tasks.test_services,

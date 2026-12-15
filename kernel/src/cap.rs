@@ -88,6 +88,13 @@ pub struct Endpoint {
     /// Interrupts bound here that arrived while the owner wasn't receiving
     /// on this endpoint (bit n: IRQ n; MSI slots from bit 16).
     pub irq_pending: u64,
+    /// Notification bits posted (`notify`) and not yet received.
+    pub notify: u64,
+    /// Its timer (`timer`): when it next goes off (ns since boot; 0: off),
+    /// its period (0: once), and the ticks not yet received.
+    pub timer_at: u64,
+    pub timer_period: u64,
+    pub ticks: u64,
     /// Its messages are recorded in the trace ring (see trace.rs).
     pub traced: bool,
     /// It has an owner. A run-time endpoint dies with its owner; its slot
@@ -99,12 +106,12 @@ pub struct Endpoint {
 }
 
 const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
-    Endpoint { owner, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true, kept: false }
+    Endpoint { owner, protocol, epoch: 0, irq_pending: 0, notify: 0, timer_at: 0, timer_period: 0, ticks: 0, traced: false, alive: true, kept: false }
 }
 
 /// An endpoint slot nobody has used yet.
 const UNUSED: Endpoint =
-    Endpoint { owner: 0, protocol: &proto::glaze::PROTOCOL, epoch: 0, irq_pending: 0, traced: false, alive: false, kept: false };
+    Endpoint { owner: 0, protocol: &proto::glaze::PROTOCOL, epoch: 0, irq_pending: 0, notify: 0, timer_at: 0, timer_period: 0, ticks: 0, traced: false, alive: false, kept: false };
 
 /// Endpoints `0..BOOT_EPS` are the boot tasks' (boot.rs); from there on
 /// they are made at run time (`ep_create`).
@@ -154,17 +161,65 @@ pub fn owner_restarted(tid: usize) {
     }
 }
 
+/// The message for kernel event `irq` on endpoint `e` (an interrupt, a
+/// notification, timer ticks), taking what the event carries.
+pub fn event_message(e: &mut Endpoint, irq: u64) -> Message {
+    let mut m = Message::new(irq);
+    m.badge = IRQ_BADGE | irq;
+    if irq == NOTIFY_IRQ {
+        m.args[0] = core::mem::take(&mut e.notify);
+    } else if irq == TIMER_IRQ {
+        m.args[0] = core::mem::take(&mut e.ticks);
+    }
+    e.irq_pending &= !(1 << irq);
+    m
+}
+
+/// Count the ticks of endpoint timers due by `now` and post them; returns
+/// when the next one is due (`u64::MAX`: none).
+pub fn expire_timers(now: u64) -> u64 {
+    let mut next = u64::MAX;
+    for i in 0..MAX_ENDPOINTS {
+        let e = endpoint(i);
+        if e.timer_at == 0 || !e.alive {
+            continue;
+        }
+        if e.timer_at <= now {
+            if e.timer_period == 0 {
+                e.ticks += 1;
+                e.timer_at = 0;
+            } else {
+                let n = (now - e.timer_at) / e.timer_period + 1;
+                e.ticks += n;
+                e.timer_at += n * e.timer_period;
+            }
+            task::post(i as u16, TIMER_IRQ as u8, false);
+        }
+        if e.timer_at != 0 {
+            next = next.min(e.timer_at);
+        }
+    }
+    next
+}
+
 /// `tid` is gone: its run-time endpoints die, and with `all`, its boot and
 /// kept endpoints too (it won't be restarted). Whoever is blocked sending
 /// to one, or waiting for an answer through one, gets `E_DEAD`.
 pub fn owner_gone(tid: usize, all: bool) {
     for (i, e) in ENDPOINTS.get().iter_mut().enumerate() {
+        if e.owner == tid {
+            // Its timer goes with this instance (a restarted owner arms its
+            // own); pending notifications stay, like interrupts.
+            e.timer_at = 0;
+            e.ticks = 0;
+        }
         if !e.alive || e.owner != tid || ((i < BOOT_EPS || e.kept) && !all) {
             continue;
         }
         e.alive = false;
         e.kept = false;
         e.irq_pending = 0;
+        e.notify = 0;
         for t in task::k().tasks.iter_mut() {
             if t.blocked_ep as usize == i && t.target == tid as u64 && matches!(t.state, State::Sending | State::WaitReply) {
                 t.status = E_DEAD;
@@ -196,7 +251,7 @@ pub fn ep_create(tid: usize, proto: u64) -> u64 {
         return E_NOSPACE;
     };
     *NEXT_EP.get() = BOOT_EPS + (i + 1 - BOOT_EPS) % n;
-    *endpoint(i) = Endpoint { owner: tid, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true, kept: false };
+    *endpoint(i) = Endpoint { owner: tid, protocol, epoch: 0, irq_pending: 0, notify: 0, timer_at: 0, timer_period: 0, ticks: 0, traced: false, alive: true, kept: false };
     crate::trace::forget(i as u16); // events of an earlier endpoint in this slot
     put(tid, Handle { kind: Kind::Owner, rights: (R_RECV | R_MINT) as u16, object: i as u16, badge: 0, state: 0, via: 0, name: 0 })
 }

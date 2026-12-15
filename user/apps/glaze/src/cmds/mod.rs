@@ -4,6 +4,7 @@
 mod acpi;
 mod disk;
 mod edu;
+mod events;
 mod handles;
 mod jobs;
 mod kernel;
@@ -20,6 +21,7 @@ mod wasm;
 pub(crate) use acpi::*;
 pub(crate) use disk::*;
 pub(crate) use edu::*;
+pub(crate) use events::*;
 pub(crate) use handles::*;
 pub(crate) use jobs::*;
 pub(crate) use kernel::*;

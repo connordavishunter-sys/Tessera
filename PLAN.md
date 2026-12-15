@@ -1,9 +1,32 @@
 # kiln: the road to a GUI
 
 kiln targets QEMU until it is fully featured. Real hardware waits. This is
-the order of work before a GUI, and then the GUI itself. Each step follows
-the usual routine: implement, fault-inject, run `make test KVM=1` three
-times, update the README.
+the order of work before a GUI, and then the GUI itself.
+
+The routine, lighter since 2026-12-15: implement; one `make test KVM=1`
+run (three when the scheduler, interrupts or IPC change); fault-inject
+only new kernel paths, parsers and other risky code; update the README in
+batches.
+
+## The GUI path (current)
+
+The shortest way to a working GUI, ahead of the rest of "Before the
+GUI": R7 to R9, and steps 7 to 11, wait until after it.
+
+- **G1. Waiting on several sources at once** (step 6).
+- **G2. A pointer.** USB mouse and tablet (boot protocol, and QEMU's
+  `usb-tablet` for absolute positions) in the xHCI driver, and an input
+  server that clients subscribe to for keys and pointer events.
+- **G3. Frame timing.** A ~60 Hz tick from the timer (step 12; no vsync
+  without virtio-gpu).
+- **G4. Compositor** (step 13), drawing on the UEFI framebuffer: clients
+  draw into shared surfaces and send damage; it composes, draws the
+  cursor, and routes input to the focused window.
+- **G5. Toolkit** (step 14).
+- **G6. A terminal running glaze** (step 15).
+
+Then: virtio-gpu and virtio-input (steps 10 and 11), limits (step 7) as
+the GUI runs into them, threads (step 8), lifecycle cleanup (step 9).
 
 ## Refactoring, before step 6
 
@@ -12,7 +35,7 @@ and its layout should say so. These go after step 5 and before step 6 of
 "Before the GUI". Each is its own commit and passes the full test run. The
 order is R1 and R2 first, since they cut the work every new service
 needs; then R3 and R4; then R5; R6 to R8 whenever convenient. R9 is
-optional.
+optional. R7 to R9 wait until after the GUI path.
 
 - **R1. No hard-coded task and handle numbers.** Every new service now
   shifts fixed numbers across the kernel (`TID_RNG = 11`), init, glaze

@@ -113,6 +113,19 @@ fn main() {
             rng(h, n, at, num(words.next()));
         }
         Some("handles") => handles(),
+        Some("notify") => {
+            // Post bit i on handle arg1, n times, `gap` ms apart.
+            let (h, n, gap) = (handle("arg1"), num(words.next()), num(words.next()));
+            for i in 0..n {
+                let r = notify(h, 1 << i);
+                if r != 0 {
+                    println!("hello: notify {}: {}", i, err_name(r));
+                    exit_with(1);
+                }
+                sleep(gap);
+            }
+            println!("hello: notified {} times", n);
+        }
         Some("find") => {
             let name = words.next().unwrap_or("");
             let r = syscall(SYS_HANDLE_FIND, handle_name(name), 0);

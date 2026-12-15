@@ -141,6 +141,25 @@ pub fn exit_with(code: u8) -> ! {
     unreachable!()
 }
 
+/// Post notification `bits` on the endpoint behind client handle `h`
+/// (`R_SEND`); never blocks. Its owner gets them all in one message
+/// (`IRQ_BADGE | NOTIFY_IRQ`, the bits in `args[0]`).
+pub fn notify(h: u64, bits: u64) -> u64 {
+    syscall(SYS_NOTIFY, h, bits)
+}
+
+/// Arm the timer of the endpoint behind owner handle `h`: a message
+/// (`IRQ_BADGE | TIMER_IRQ`, the ticks in `args[0]`) after `first_us`
+/// microseconds, then every `period_us` (0: once).
+pub fn timer(h: u64, first_us: u64, period_us: u64) -> u64 {
+    syscall3(SYS_TIMER, h, first_us, period_us)
+}
+
+/// Disarm the timer of the endpoint behind owner handle `h`.
+pub fn timer_off(h: u64) -> u64 {
+    syscall3(SYS_TIMER, h, TIMEOUT_NEVER, 0)
+}
+
 /// A new endpoint speaking `PROTOCOLS[protocol]`; returns an owner handle.
 pub fn ep_create(protocol: u64) -> u64 {
     syscall(SYS_EP_CREATE, protocol, 0)

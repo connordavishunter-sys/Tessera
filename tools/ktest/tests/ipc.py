@@ -516,3 +516,52 @@ def test_pipelines(m, st):
     test_handles(m, st)
     after = free_kib(m)
     check(after == free, f"free memory {after} KiB after the pipelines, {free} KiB before")
+
+
+EVENTS = r"events: in (\d+) ms: (\d+) timer messages \((\d+) ticks\), (\d+) notifications \(bits (0x[0-9a-f]+)\), (\d+) others\n"
+
+
+def test_events(m, st):
+    """One endpoint, one wait, several sources: its timer, notifications a
+    child posts, and nothing else. Ticks a slow receiver missed arrive
+    counted in one message; notifications never block the sender, and
+    their bits add up."""
+    before = free_kib(m)
+    out = m.run("events new")
+    f = re.fullmatch(r"events: endpoint in slot (\d+), a send-only client handle in slot (\d+)\n", out)
+    check(f, "events new", out)
+    client = int(f[2])
+    # The timer alone: every 10 ms for 200 ms.
+    out = m.run("events wait 200 10")
+    f = re.fullmatch(EVENTS, out)
+    check(f, "events wait", out)
+    ms, timers, ticks = int(f[1]), int(f[2]), int(f[3])
+    check(18 <= ticks <= 21 and 1 <= timers <= ticks, f"a 10 ms timer over {ms} ms", out)
+    check(msg="nothing else came", got={"notifications": f[4], "bits": f[5], "others": f[6]},
+          want={"notifications": "0", "bits": "0x0", "others": "0"})
+    # A receiver that falls behind gets the ticks it missed in one message.
+    out = m.run("events late 100 5")
+    f = re.fullmatch(EVENTS, out)
+    check(f and f[2] == "1" and 18 <= int(f[3]) <= 21, "100 ms of 5 ms ticks, received late", out)
+    # A child notifies four times, 30 ms apart, while the timer ticks.
+    out = m.run(f"start +{client} hello notify 4 30")
+    job = re.search(r"start: job (\d+): task \d+ 'hello'\n$", out)
+    check(job, "start the notifier", out)
+    # (The child prints to the console too, in the middle of glaze's output.)
+    out = m.run("events wait 300 10")
+    f = re.search("^" + EVENTS, out, re.M)
+    check(f, "events wait with a notifier", out)
+    check(int(f[3]) >= 25 and 1 <= int(f[4]) <= 4, "ticks and notifications together", out)
+    check(msg="the notifier's bits", got={"bits": f[5], "others": f[6]}, want={"bits": "0xf", "others": "0"})
+    waited = m.run(f"wait {job[1]}")
+    check("hello: notified 4 times\n" in out + waited and waited.endswith("exited with 0\n"), "the notifier", out + waited)
+    # The timer is off once `events wait` is done: nothing comes after it.
+    out = m.run("events wait 50")
+    check(re.fullmatch(EVENTS, out) and " 0 timer messages (0 ticks), 0 notifications" in out, "a disarmed timer", out)
+    # Notifying needs SEND.
+    ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {client} grant"))[1])
+    out = m.run(f"run +{ro} hello notify 1 0")
+    check("hello: notify 0: E_PERM\n" in out, "a notification without SEND", out)
+    m.run(f"close {ro}")
+    check(m.run("events free") == "events: freed\n", "events free")
+    check(free_kib(m) == before, "events leaked memory")

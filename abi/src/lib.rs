@@ -259,6 +259,21 @@ pub const SYS_HANDLE_FIND: u64 = 41;
 /// The kernel takes the port back if the caller dies, and to report a
 /// panic.
 pub const SYS_KLOG_SERIAL: u64 = 42;
+/// `notify(h, bits)`: post notification `bits` (not 0) on the endpoint
+/// behind client handle `h` (`R_SEND`). Never blocks: the bits are ORed into
+/// the endpoint's, and its owner receives them all at once, in a message
+/// with badge `IRQ_BADGE | NOTIFY_IRQ` and the bits in `args[0]`. What each
+/// bit means is up to the two sides; a notification has no label, so the
+/// protocol doesn't see it. For events a server must not wait to hand on,
+/// such as input to a display server.
+pub const SYS_NOTIFY: u64 = 43;
+/// `timer(h, first_us, period_us)`: arm the endpoint behind owner handle
+/// `h` to receive `IRQ_BADGE | TIMER_IRQ` after `first_us` microseconds,
+/// then every `period_us` (0: once). `args[0]` counts the ticks since the
+/// last such message (more than 1 if the owner fell behind). `first_us`
+/// `TIMEOUT_NEVER` disarms it, as does the owner's death. One timer per
+/// endpoint; arming it again replaces it.
+pub const SYS_TIMER: u64 = 44;
 /// Largest memory object: 64 MiB (a 3840x2160 32-bit surface is 32).
 pub const MEM_MAX_PAGES: u64 = 16384;
 /// Mappings a task may hold at once.
@@ -286,6 +301,11 @@ pub const IRQ_BADGE: u64 = 1 << 63;
 /// The "interrupt" `klog_serial` binds: the kernel's log grew. Past the
 /// legacy IRQs (0-15) and the MSI slots (16-31).
 pub const KLOG_IRQ: u64 = 32;
+/// The "interrupt" of a notification (`notify`): `args[0]` holds the bits.
+pub const NOTIFY_IRQ: u64 = 33;
+/// The "interrupt" of an endpoint's timer (`timer`): `args[0]` holds the
+/// number of ticks.
+pub const TIMER_IRQ: u64 = 34;
 
 // Error returns (negative numbers as u64).
 pub const E_INVAL: u64 = -1i64 as u64;

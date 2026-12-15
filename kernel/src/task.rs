@@ -724,7 +724,7 @@ pub fn program_timer() {
 /// the next one ends.
 fn expire_timeouts(now: u64) {
     let kk = k();
-    kk.next_deadline = NEVER;
+    kk.next_deadline = cap::expire_timers(now);
     for t in kk.tasks.iter_mut() {
         let blocked = matches!(t.state, State::Sending | State::Receiving | State::WaitReply | State::Sleeping | State::Waiting);
         if t.deadline == 0 || !blocked {
@@ -766,8 +766,17 @@ pub fn notify_klog(may_schedule: bool) {
 }
 
 fn deliver(irq: u8, may_schedule: bool) {
+    if let Some(ep) = k().irq_ep[irq as usize] {
+        post(ep, irq, may_schedule);
+    }
+}
+
+/// Kernel event `irq` (an interrupt, a notification, timer ticks) for
+/// endpoint `ep`: a message to its owner if it is receiving there, or
+/// pending until it next does. What the event carries (notification bits,
+/// ticks) is already in the endpoint.
+pub fn post(ep: u16, irq: u8, may_schedule: bool) {
     let kk = k();
-    let Some(ep) = kk.irq_ep[irq as usize] else { return };
     let e = cap::endpoint(ep as usize);
     if e.traced {
         let badge = IRQ_BADGE | irq as u64;
@@ -775,8 +784,7 @@ fn deliver(irq: u8, may_schedule: bool) {
     }
     let t = &mut kk.tasks[e.owner];
     if t.state == State::Receiving && t.blocked_ep == ep {
-        t.msg = Message::new(irq as u64);
-        t.msg.badge = IRQ_BADGE | irq as u64;
+        t.msg = cap::event_message(e, irq as u64);
         t.status = 0;
         t.recv_ret = 0;
         t.state = State::Ready;

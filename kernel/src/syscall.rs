@@ -55,6 +55,8 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_POWER => power(a),
         SYS_KLOG_READ => klog_read(a, b, c),
         SYS_KLOG_SERIAL => klog_serial(a),
+        SYS_NOTIFY => notify(a, b),
+        SYS_TIMER => timer(a, b, c),
         SYS_PCI_INFO => pci_info(a, b),
         SYS_PCI_CLAIM => pci_call(|t| crate::pci::claim(t, a as usize)),
         SYS_PCI_CONFIG_READ => pci_call(|t| crate::pci::config_read(t, a as usize, b, c)),
@@ -288,10 +290,7 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
     let e = cap::endpoint(ep as usize);
     if e.irq_pending != 0 {
         let irq = e.irq_pending.trailing_zeros() as u64;
-        e.irq_pending &= !(1 << irq);
-        let mut m = Message::new(irq);
-        m.badge = IRQ_BADGE | irq;
-        write_user(uptr, m);
+        write_user(uptr, cap::event_message(e, irq));
         return 0;
     }
 
@@ -567,6 +566,59 @@ fn klog_serial(h: u64) -> u64 {
     }
     k.irq_ep[KLOG_IRQ as usize] = Some(hd.object);
     crate::serial::log_end()
+}
+
+/// Post notification bits on the endpoint behind client handle `h`.
+fn notify(h: u64, bits: u64) -> u64 {
+    let cur = task::current();
+    let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Client {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & R_SEND == 0 {
+        return E_PERM;
+    }
+    if bits == 0 {
+        return E_INVAL;
+    }
+    let e = cap::endpoint(hd.object as usize);
+    if !e.alive {
+        return E_DEAD;
+    }
+    e.notify |= bits;
+    task::k().ipc_messages += 1;
+    task::post(hd.object, NOTIFY_IRQ as u8, false);
+    0
+}
+
+/// Arm (or disarm) the timer of the endpoint behind owner handle `h`.
+fn timer(h: u64, first_us: u64, period_us: u64) -> u64 {
+    let cur = task::current();
+    let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
+    if hd.kind != Kind::Owner {
+        return E_BADHANDLE;
+    }
+    if hd.rights as u64 & R_RECV == 0 {
+        return E_PERM;
+    }
+    let e = cap::endpoint(hd.object as usize);
+    e.ticks = 0;
+    e.irq_pending &= !(1 << TIMER_IRQ);
+    if first_us == TIMEOUT_NEVER {
+        e.timer_at = 0;
+        return 0;
+    }
+    // At least 100 us apart: a shorter period would keep the CPU in the
+    // timer interrupt.
+    if period_us != 0 && period_us < 100 {
+        return E_INVAL;
+    }
+    let at = arch::now_ns().saturating_add(first_us.saturating_mul(1000)).max(1);
+    e.timer_at = at;
+    e.timer_period = period_us * 1000;
+    let k = task::k();
+    k.next_deadline = k.next_deadline.min(at);
+    0
 }
 
 fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
