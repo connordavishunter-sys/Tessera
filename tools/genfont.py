@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render an 8x16 1-bit bitmap font (ASCII 32..126) from a TTF into Rust source.
 
-Usage: genfont.py [font.ttf] > user/src/font.rs
+Usage: genfont.py [font.ttf] > user/drivers/console/src/font.rs
 Default font: DejaVu Sans Mono (Bitstream Vera / DejaVu license).
 """
 import sys

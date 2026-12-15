@@ -1,0 +1,18 @@
+[package]
+name = "console"
+version = "0.1.0"
+edition = "2024"
+description = "The console driver: framebuffer text, the serial port, the PS/2 keyboard"
+
+[[bin]]
+name = "console"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

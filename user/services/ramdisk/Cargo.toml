@@ -1,0 +1,18 @@
+[package]
+name = "ramdisk"
+version = "0.1.0"
+edition = "2024"
+description = "The ramdisk: memory objects as a block device, kept across restarts"
+
+[[bin]]
+name = "ramdisk"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

@@ -1,0 +1,7 @@
+[package]
+name = "build-support"
+version = "0.1.0"
+edition = "2024"
+description = "The build script every kiln program shares: how it is linked"
+
+[dependencies]

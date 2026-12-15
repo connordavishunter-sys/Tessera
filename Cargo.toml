@@ -1,0 +1,40 @@
+# One workspace for everything built for the host's target: the user
+# programs (user/: built without `std`, linked for kiln by
+# user/build-support) and the host tools and their tests (abi, tools/kx,
+# tools/config). One lock file, one target/, and `cargo test --workspace`
+# runs the host tests.
+#
+# The kernel and the UEFI loader have targets of their own
+# (x86_64-unknown-none, x86_64-unknown-uefi) and build in their own
+# folders; tools/xconfig, a window, needs crates nothing else does.
+[workspace]
+resolver = "3"
+members = [
+    "abi",
+    "tools/kx",
+    "tools/config",
+    "user/build-support",
+    "user/ulib",
+    "user/ulib-virtio",
+    "user/ulib-disk",
+    "user/drivers/*",
+    "user/services/*",
+    "user/apps/*",
+]
+exclude = ["kernel", "boot", "tools/xconfig"]
+
+[workspace.dependencies]
+abi = { path = "abi" }
+ulib = { path = "user/ulib" }
+ulib-virtio = { path = "user/ulib-virtio" }
+ulib-disk = { path = "user/ulib-disk" }
+build-support = { path = "user/build-support" }
+
+# The programs abort on panic (ulib's handler ends the task); tests still
+# unwind, as cargo always builds them.
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[profile.dev]
+panic = "abort"

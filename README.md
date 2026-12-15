@@ -139,7 +139,7 @@ brings `.config` up to date with `kiln.kconfig`. A new option gets its
 default, and a line that names no option, or a value that doesn't fit, is
 dropped with a warning. `.config` is rewritten only when its content
 changes, so nothing rebuilds for nothing. The tools also run outside make:
-`tools/config/target/release/kconfig show` prints every value, `diff` the
+`target/release/kconfig show` prints every value, `diff` the
 ones that aren't defaults, and `check` validates.
 
 The options reach the build two ways. The Makefile includes `.config`
@@ -201,7 +201,7 @@ make test                       # boot headless, drive glaze over serial, check 
 make test TEST_ARGS="-k crash"  # run up to (and including) the tests matching "crash"
 make test KVM=1                 # the same under KVM (see above)
 make boot-test                  # only the broken-ESP boot scenarios (see below)
-make kx-test                    # only the host tests (KX format, CPUID clock math, dates, the file system, mkvol, NVMe and GPT...; see below)
+make kx-test                    # only the host tests: cargo test --workspace (KX format, CPUID clock math, dates, the file system, mkvol, NVMe and GPT, the config...; see below)
 ```
 
 `make test` runs the host tests, then `tools/boot_test.py`, then the
@@ -657,39 +657,49 @@ kernel/  the microkernel
   src/trace.rs    the IPC trace ring
   src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
-user/    user space: ulib (lib.rs, console.rs, proto.rs: a typed client for each
-         protocol, virtio.rs: virtio devices and their
-         split virtqueues; disk.rs: what disk drivers share (the GPT, the kiln partition,
-         lent buffers, the disk protocol); heap.rs: the global allocator, abi::heap on
-         mem_alloc; arch/x86_64.rs: the syscall instruction, rdtsc, port I/O, the C
-         memory functions) and the programs in src/bin/
-  The boot programs:
-  console.rs  framebuffer + serial + PS/2 keyboard driver
-  edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA
-  xhci.rs     xHCI host controller driver and USB boot keyboards
-  acpi.rs     the ACPI server: uACPI's kernel API, events, the report
-  ramdisk.rs  memory as a block device (4 MiB by default), its storage shared with the fs server
-  fs.rs       the fs server: abi::fs over the fs protocol, its log on the ramdisk;
-              also the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
-  nvme.rs     the NVMe driver, on ulib::disk: the controller, Identify and its queues
-  names.rs    the name server
-  init.rs     init: starts the services /etc/init lists (from /disk/bin if there,
-              else the ramdisk's /bin), with the handles it gives each
-  rng.rs      the virtio entropy driver, on ulib::virtio
-  vblk.rs     the virtio block driver, on ulib::virtio and ulib::disk
-  In the initial ramdisk, started by init (in /etc/init's order, after the boot tasks):
-  ping.rs     IPC echo server
-  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (and shout)
-  wasm.rs     the WebAssembly runtime server
-  time.rs     the time service
-  glaze.rs    the glaze shell
-  hello.rs    the test program, for run and start
+Cargo.toml   the workspace: the user crates and the host tools (abi, tools/kx, tools/config),
+             one lock file and one target/; the kernel and loader build in their own folders
+user/        user space, a crate per program
+  ulib/          the runtime every program links: system calls, IPC, the entry point and
+                 panic handler (lib.rs); console.rs, print! and the console client;
+                 proto.rs, a typed client for each protocol; heap.rs, the global allocator
+                 (abi::heap on mem_alloc); arch/x86_64.rs, the syscall instruction, rdtsc,
+                 port I/O, the C memory functions
+  ulib-virtio/   virtio devices: finding one, setting it up, its split virtqueues
+  ulib-disk/     what whole-disk drivers share: the GPT, the kiln partition, lent buffers,
+                 the disk protocol
+  build-support/ the build script every program shares: how it is linked (see below)
+  pie.ld         linker script: static position-independent programs, a page per segment
+  drivers/       the boot programs that drive devices
+    console/     framebuffer + serial + PS/2 keyboard; font.rs, the 8x16 font (the kernel's too)
+    edu/         QEMU's edu PCI device: MMIO, MSI and DMA
+    xhci/        xHCI host controllers and USB boot keyboards
+    nvme/        NVMe, on ulib-disk: the controller, Identify and its queues
+    rng/         the virtio entropy device, on ulib-virtio
+    vblk/        the virtio block device, on ulib-virtio and ulib-disk
+  services/      the boot programs that serve the rest
+    ramdisk/     memory as a block device (4 MiB by default), its storage shared with fs
+    fs/          the fs server: abi::fs over the fs protocol, its log on the ramdisk; also
+                 the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
+    names/       the name server
+    init/        starts the services /etc/init lists (from /disk/bin if there, else the
+                 ramdisk's /bin), with the handles it gives each
+    acpi/        the ACPI server: uACPI's kernel API, events, the report; glue.c, its use
+                 of uACPI (start-up, embedded controller, power button, lid, AC,
+                 batteries, power-off)
+    time/        the time service (in the initial ramdisk, started by init)
+  apps/          in the initial ramdisk, started by init (in /etc/init's order) or by glaze
+    glaze/       the shell: main.rs (the commands and help), line.rs (editing),
+                 pipeline.rs (| and >), fs.rs (files and the current directory), and
+                 cmds/, a file per service or kernel area (jobs, trace, wasm, disk, ...)
+    ping/        IPC echo server
+    filter/      a pipeline stage: upper, rev, grep or wc, by task name or argument (and shout)
+    wasm/        the WebAssembly runtime server; samples/, the .wat modules glaze
+                 carries and their assembled .wasm
+    hello/       the test program, for run and start
 initrd/      files for the initial ramdisk besides the programs: etc/init
-user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
-                   power button, lid, AC, batteries, power-off
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
 tools/acpi/        the test SSDT: a battery, an AC adapter and a lid
-user/wasm/   sample modules: .wat source and the assembled .wasm glaze carries
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 tools/boot_test.py boots altered ESPs (missing or corrupt files)
@@ -698,16 +708,19 @@ tools/kx/          host tools: elf2kx (ELF to KX), kxinfo, mkvol (the initial ra
 tools/config/      the configuration's core (kiln.kconfig, .config, abi::config) and the terminal menu (kconfig)
 tools/xconfig/     the configuration in a window (egui), with make's targets
 kiln.kconfig       the build options (see Configuration)
-user/pie.ld        linker script: static position-independent programs, a page per segment
 ```
 
 The build has three independent parts:
 - the user programs, which are static position-independent executables that
   `elf2kx` converts to KX images in `build/kx`. They are built for
-  `x86_64-unknown-linux-gnu` without `std` (`user/.cargo/config.toml`), the
+  the host's own target, `x86_64-unknown-linux-gnu`, without `std`: the
   stable target whose prebuilt `core` uses SSE (`x86_64-unknown-none` is
-  soft-float), and linked with lld against `user/pie.ld`; nothing of Linux
-  is used, and ulib has the entry point and `memcpy` and its kin;
+  soft-float). Each program's build script (`user/build-support`) links it
+  with lld against `user/pie.ld`, without the C start files or libraries,
+  so nothing of Linux is used and ulib has the entry point and `memcpy`
+  and its kin. As those flags are per program rather than in a
+  `.cargo/config.toml`, the host tools share the workspace and link as
+  usual;
 - the kernel;
 - the loader.
 
@@ -1206,7 +1219,7 @@ glaze's output without `POWER` or `WIRE`, which the server closes after the
 (protocol state is per handle) that joins the stream glaze opened, so a
 module can be a pipeline's source: `wasm run primes 1000 | wc`.
 
-The samples are written in WebAssembly text in `user/wasm/`. No wasm
+The samples are written in WebAssembly text in `user/apps/wasm/samples/`. No wasm
 toolchain is needed: `tools/wat2wasm.py` assembles the text format's
 common subset, and the `.wasm` files are committed. `ops.wat` holds 374
 integer expressions with the values V8 computed for them, so `wasm run ops`
@@ -1293,7 +1306,7 @@ checks its registers through the mapped BAR, has it compute 10! and waits
 for the MSI, and has it copy a page from memory into the device and back out
 by DMA.
 
-**virtio.** `ulib::virtio` is the part every virtio driver shares, on
+**virtio.** `ulib-virtio` is the part every virtio driver shares, on
 `abi::virtio`'s layouts. It drives modern virtio 1.x PCI devices (and
 transitional ones, through their modern side): it finds the device's
 vendor-specific capabilities (the common configuration, where to notify,
@@ -1386,7 +1399,7 @@ kernel API, through system calls only it may use:
 
 uACPI's locks never wait (the server is single-threaded), and its deferred
 work (GPE methods, notifications) runs from the main loop after each SCI.
-The server's C glue (`user/acpi/glue.c`) finds the embedded controller (from
+The server's C glue (`user/services/acpi/glue.c`) finds the embedded controller (from
 the ECDT, or the PNP0C09 device's `_CRS`) and drives it: the
 EmbeddedControl address space the AML reads the battery and lid through,
 and its GPE, whose events (`_Qxx` methods) are how most laptops report the
@@ -1476,7 +1489,7 @@ ramdisk's endpoint epoch change and hands the objects to the new ramdisk
 **Disks.** Two drivers serve disks: `nvme` for an NVMe
 controller and `vblk` for a virtio disk. Everything that
 doesn't depend on the device is one library both are built on,
-`ulib::disk`: the partition table, finding the kiln partition, the buffers
+`ulib-disk`: the partition table, finding the kiln partition, the buffers
 clients lend, the report and the disk protocol's server loop. A driver
 supplies a `Device`: its size, "move these blocks between the disk and
 this DMA page", what its interrupt looks like, and the first lines of its
@@ -1508,7 +1521,7 @@ a block at a time (blocks of 512 bytes to 4 KiB, no metadata). If the
 driver dies, the kernel turns the controller's bus mastering off and
 releases it, and the new driver resets it and starts again.
 
-The virtio driver sets up the first virtio block device on `ulib::virtio`
+The virtio driver sets up the first virtio block device on `ulib-virtio`
 (one queue of up to 16 entries, MSI-X), asks it for its serial number,
 and sends each request as a chain of three buffers: the header, the data,
 and the status byte the device writes. Sectors are 512 bytes. A request

@@ -1,7 +1,7 @@
 //! virtio 1.x over PCI ("modern" devices only): the layouts a driver and a
 //! device share, and the parts of setting one up that are only arithmetic,
 //! so the host tests can check them (tools/kx/tests/virtio.rs). The
-//! runtime side, which touches the device, is `ulib::virtio`.
+//! runtime side, which touches the device, is `ulib_virtio`.
 //!
 //! A virtio PCI device describes its registers with vendor-specific PCI
 //! capabilities (`VirtioCap`): the common configuration (`COMMON_*`
@@ -155,7 +155,7 @@ pub const F_RING_PACKED: u64 = 1 << 34;
 
 /// What the driver accepts from what the device offers: the bits it
 /// `wants` that are offered, and always VERSION_1, but never the ring
-/// features `ulib::virtio` doesn't implement (packed rings, event indexes,
+/// features `ulib_virtio` doesn't implement (packed rings, event indexes,
 /// indirect descriptors), whatever `wants` says. None if the device
 /// isn't a modern one (no VERSION_1), or needs a feature this driver can't
 /// do without breaking (ACCESS_PLATFORM: the device would go through an

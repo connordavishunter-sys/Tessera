@@ -1,0 +1,12 @@
+[package]
+name = "ulib"
+version = "0.1.0"
+edition = "2024"
+description = "kiln's user-space runtime: system calls, IPC, the heap, the console, protocol clients"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+abi.workspace = true

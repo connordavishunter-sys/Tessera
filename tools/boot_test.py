@@ -212,7 +212,7 @@ def bad_init(esp):
         f.write(BAD_INIT)
     kx = os.path.join(ROOT, "build", "kx")
     files = [f"{kx}/{p}.kx=/bin/{p}.kx" for p in ("glaze", "ping", "hello")] + [f"{d}/etc/init=/etc/init"]
-    mkvol = os.path.join(ROOT, "tools", "kx", "target", "release", "mkvol")
+    mkvol = os.path.join(ROOT, "target", "release", "mkvol")
     subprocess.run([mkvol, "-o", os.path.join(esp, KILN, "initrd.img"), "--size", str(4 << 20)] + files, check=True,
                    capture_output=True)
 

@@ -1,0 +1,18 @@
+[package]
+name = "nvme"
+version = "0.1.0"
+edition = "2024"
+description = "The NVMe disk driver"
+
+[[bin]]
+name = "nvme"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+ulib-disk.workspace = true
+[build-dependencies]
+build-support.workspace = true

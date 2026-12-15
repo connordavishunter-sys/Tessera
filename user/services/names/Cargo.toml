@@ -1,0 +1,18 @@
+[package]
+name = "names"
+version = "0.1.0"
+edition = "2024"
+description = "The name service: services registered and looked up by name"
+
+[[bin]]
+name = "names"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

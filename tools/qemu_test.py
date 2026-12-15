@@ -2525,7 +2525,15 @@ def test_fs_cleaning(m, st):
     check(out == ">: docs/big2: E_FULL\n", "cat into a full volume", out)
     f = re.match(r"docs/big2: file, (\d+) bytes", m.run("stat docs/big2"))
     check(f and 0 < int(f[1]) < 1536000, "the copy was made, then filled the volume")
-    out = m.run("ls docs >> docs/big2")
+    # A small append rewrites one block, and the cleaner can often make
+    # room for that even after cat's large writes were refused; refill
+    # whatever room it found with cat until ls's write is refused too.
+    for _ in range(10):
+        out = m.run("cat docs/big >> docs/big2", 60)
+        check(out == ">: docs/big2: E_FULL\n", "cat refilling a full volume", out)
+        out = m.run("ls docs >> docs/big2")
+        if out:
+            break
     check(out == ">: docs/big2: E_FULL\n", "ls into a full volume", out)
     m.run("rm docs/big2")
     m.run("rm docs/big")
@@ -2618,20 +2626,20 @@ def test_poweroff(m, st):
 # The framebuffer: a model of the console's terminal, and screenshots
 # ---------------------------------------------------------------------------
 
-FONT_RS = os.path.join(os.path.dirname(__file__), "..", "user", "src", "font.rs")
+FONT_RS = os.path.join(os.path.dirname(__file__), "..", "user", "drivers", "console", "src", "font.rs")
 CW, CH = 8, 16
 SCREEN_BG = (0x10, 0x18, 0x20)
 
 
 def load_font():
-    """The console's glyphs, parsed from user/src/font.rs: {char code: 16 rows}."""
+    """The console's glyphs, parsed from user/drivers/console/src/font.rs: {char code: 16 rows}."""
     rows = re.findall(r"\[((?:0x[0-9a-f]{2}, ){15}0x[0-9a-f]{2})\]", open(FONT_RS).read())
     return {0x20 + i: [int(b, 16) for b in r.split(", ")] for i, r in enumerate(rows)}
 
 
 def model_terminal(stream, cols, rows):
     """What the console's terminal shows after `stream`: (cells, cursor).
-    Mirrors Term::put in user/src/bin/console.rs, minus colours."""
+    Mirrors Term::put in user/drivers/console/src/main.rs, minus colours."""
     cells = [[" "] * cols for _ in range(rows)]
     cx = cy = 0
     esc = None

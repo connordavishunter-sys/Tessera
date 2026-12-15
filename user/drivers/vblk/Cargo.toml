@@ -1,0 +1,19 @@
+[package]
+name = "vblk"
+version = "0.1.0"
+edition = "2024"
+description = "The virtio block disk driver"
+
+[[bin]]
+name = "vblk"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+ulib-disk.workspace = true
+ulib-virtio.workspace = true
+[build-dependencies]
+build-support.workspace = true

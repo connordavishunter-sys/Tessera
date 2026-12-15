@@ -1,0 +1,13 @@
+[package]
+name = "ulib-virtio"
+version = "0.1.0"
+edition = "2024"
+description = "virtio devices: finding one, its queues and interrupts"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true

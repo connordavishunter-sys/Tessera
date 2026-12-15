@@ -1,0 +1,18 @@
+[package]
+name = "init"
+version = "0.1.0"
+edition = "2024"
+description = "init: starts the services the initial ramdisk's /etc/init lists"
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

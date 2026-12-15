@@ -5,8 +5,8 @@ Usage:
   wat2wasm.py prog.wat -o prog.wasm   write the module
   wat2wasm.py prog.wat --base64       print it as base64, to paste into
                                       glaze's `wasm load`
-  wat2wasm.py --samples               rebuild user/wasm/*.wasm from the .wat
-  wat2wasm.py --check                 exit 1 if any user/wasm/*.wasm is stale
+  wat2wasm.py --samples               rebuild user/apps/wasm/samples/*.wasm from the .wat
+  wat2wasm.py --check                 exit 1 if any user/apps/wasm/samples/*.wasm is stale
 
 Python 3, stdlib only. It covers what kiln's wasm runtime runs: integer
 code (i32, i64), functions, imports, one memory, globals, data segments
@@ -521,14 +521,17 @@ def assemble(text):
     return Module(top[0][1:]).encode()
 
 
-SAMPLES = pathlib.Path(__file__).resolve().parent.parent / "user" / "wasm"
+SAMPLES = pathlib.Path(__file__).resolve().parent.parent / "user" / "apps" / "wasm" / "samples"
 
 
 def main():
     args = sys.argv[1:]
     if args in (["--samples"], ["--check"]):
         stale = []
-        for wat in sorted(SAMPLES.glob("*.wat")):
+        wats = sorted(SAMPLES.glob("*.wat"))
+        if not wats:
+            sys.exit(f"no samples in {SAMPLES}")
+        for wat in wats:
             wasm = wat.with_suffix(".wasm")
             data = assemble(wat.read_text())
             if args == ["--check"]:

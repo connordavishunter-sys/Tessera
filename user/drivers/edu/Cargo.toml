@@ -1,0 +1,18 @@
+[package]
+name = "edu"
+version = "0.1.0"
+edition = "2024"
+description = "The driver for QEMU's edu test device"
+
+[[bin]]
+name = "edu"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

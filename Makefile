@@ -5,7 +5,7 @@
 #   make run-serial headless: serial console only (quit with Ctrl-A then X)
 #   make test       boot headless and drive glaze through tools/qemu_test.py
 #   make boot-test  boot from broken ESPs (missing/corrupt files): tools/boot_test.py
-#   make kx-test    host tests of the KX format, validator and converter
+#   make kx-test    the host tests: cargo test --workspace (KX, the file system, drivers' logic, the config)
 #   make um         kiln as a Linux program (arch/um): kernel/target/.../kiln
 #   make run-um     run it in this terminal (Ctrl-A then X quits)
 #   make um-test    drive it through glaze: tools/um_test.py
@@ -26,7 +26,7 @@
 # for another): made on first use with one kiln data partition, and kept,
 # so /disk and the programs in /disk/bin are there next time.
 
-KCONFIG := tools/config/target/release/kconfig
+KCONFIG := target/release/kconfig
 XCONFIG := tools/xconfig/target/release/xconfig
 CONFIG_GOALS := config xconfig defconfig kconfig-tool clean
 
@@ -75,8 +75,10 @@ OVMF_PAIR := $(firstword $(foreach p,$(OVMF_PAIRS),$(if $(wildcard $(firstword $
 OVMF_CODE ?= $(word 1,$(subst :, ,$(OVMF_PAIR)))
 OVMF_VARS ?= $(word 2,$(subst :, ,$(OVMF_PAIR)))
 
-USER_DIR   := user/target/x86_64-unknown-linux-gnu/release
-KX_TOOLS   := tools/kx/target/release
+# One Cargo workspace (Cargo.toml) builds the user programs and the host
+# tools, into target/; the kernel and the loader build in their own folders.
+USER_DIR   := target/release
+KX_TOOLS   := target/release
 # Every program is built; the ESP holds the boot programs .config keeps (the
 # kernel starts those, and doesn't look for the others).
 PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng time vblk
@@ -123,7 +125,7 @@ all: $(EFI)
 
 # The configuration tools: tools/config (std only) and tools/xconfig (egui).
 kconfig-tool:
-	@cd tools/config && cargo build --release --quiet
+	@cargo build --release --quiet -p kconfig
 
 config: kconfig-tool
 	@$(KCONFIG)
@@ -140,10 +142,10 @@ FORCE:
 # The user programs are static position-independent executables, which
 # elf2kx (tools/kx) converts to the KX images the loader hands the kernel.
 kx-tools:
-	cd tools/kx && cargo build --release
+	cargo build --release -p kx
 
 user: kx-tools
-	cd user && cargo build --release
+	cargo build --release --workspace
 	mkdir -p build/kx
 	for p in $(PROGRAMS) $(SPAWNED); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
 	$(KX_TOOLS)/mkvol -o $(INITRD) --size $(RAMDISK_BYTES) $(foreach p,$(INITRD_BIN),build/kx/$(p).kx=/bin/$(p).kx) \
@@ -204,8 +206,7 @@ $(DISK):
 	mv $@.tmp $@
 
 kx-test: user
-	cd tools/kx && cargo test --release
-	cd tools/config && cargo test --release
+	cargo test --release --workspace
 
 # The tests check the default configuration: say so if this isn't it.
 config-note: kconfig-tool
@@ -227,9 +228,7 @@ test: config-note all kx-test boot-test | check-ovmf
 	  --ovmf-code $(OVMF_CODE) --ovmf-vars build/test-OVMF_VARS.fd --esp $(ESP) $(TEST_ARGS)
 
 clean:
-	cd user && cargo clean
+	cargo clean
 	cd kernel && cargo clean
 	cd boot && cargo clean
-	cd tools/kx && cargo clean
-	cd tools/config && cargo clean
 	rm -rf build

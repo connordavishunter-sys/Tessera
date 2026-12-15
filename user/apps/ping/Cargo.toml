@@ -1,0 +1,18 @@
+[package]
+name = "ping"
+version = "0.1.0"
+edition = "2024"
+description = "The IPC benchmark and test server"
+
+[[bin]]
+name = "ping"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

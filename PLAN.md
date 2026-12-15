@@ -51,13 +51,24 @@ optional.
   split into `ulib` (system calls, IPC, heap), `ulib-virtio` and
   `ulib-disk`. A top-level workspace gives one lock file, one `target/`
   and `cargo test --workspace` for the host tests; the kernel and boot
-  crates, with their own targets, may stay outside it.
+  crates, with their own targets, may stay outside it. *Done:* a crate
+  per program under `user/drivers/`, `user/services/` and `user/apps/`,
+  and the root `Cargo.toml` holds them with abi, tools/kx and
+  tools/config (the kernel, the loader and xconfig stay out). The
+  programs' link flags moved from `user/.cargo/config.toml` into a shared
+  build script (`user/build-support`), so the host tools can share the
+  workspace and link as usual. `Fail` moved into ulib, and the console
+  font into the console driver (the kernel includes it from there).
 - **R4. glaze in pieces.** 2,570 lines and 89 functions in one file: the
   shell plus a debug front-end for every service. Split it into
   `main`, `line`, `pipeline` and `fs` modules and a `cmds/` folder with a
   file per service, most of them thin once R2's clients exist. Some
   commands (`pci`, `trace`, `ps`) can become programs of their own now that
-  programs live on disk.
+  programs live on disk. *Done:* `main` (the commands and help), `line`,
+  `pipeline` (with `>` redirects), `fs`, and `cmds/` with a file per
+  service or kernel area; none is over 430 lines. `pci`, `trace` and `ps`
+  are still glaze's: moving them out is left for when programs on disk
+  need it.
 - **R5. `abi` only the contract.** Keep syscalls, `SysInfo`, messages,
   rights and protocols in `abi`. Move the host-tested libraries out to
   `lib/`: the file-system format (`fs.rs`), `kx`, the calendar (`time`),
@@ -79,9 +90,28 @@ optional.
 - **R9. Names (optional).** "kiln" names the kernel; the OS around it could
   be laid out as `kernel/`, `system/` (drivers and services) and `apps/`.
 
+## Bochs, after the refactor
+
+A second emulator for deterministic debugging. Recent Bochs runs UEFI
+firmware, so the existing loader and ESP should boot as they are (to
+confirm first: which Bochs release, and which firmware build it needs;
+both are downloads, so ask before fetching).
+
+- **`make bochs`** with a bochsrc that repeats exactly: `clock: sync=none`
+  and a fixed `time0`, so the same input gives the same instruction stream
+  and interrupt timing. CPU features kiln needs (x2APIC, TSC-deadline,
+  SMEP/SMAP) are enabled there; one assumed without a CPUID check shows up.
+- **A smoke suite**: boot to glaze and run the tests that need no device.
+  Bochs has no virtio, so the virtio drivers find nothing and their tests
+  skip; it is an interpreter, too slow for the full suite.
+- **Replaying a failure**: how to rerun a failing case under the Bochs
+  debugger (stop at an instruction count or physical address; dump page
+  tables, GDT/IDT/TSS and the LAPIC). This also gives a reference run for
+  kiln's own record and replay.
+
 ## Before the GUI
 
-1. **virtio library** (`user/`). *Done.* Modern virtio-pci only (`disable-legacy=on`):
+1. **virtio library** (`user/ulib-virtio`). *Done.* Modern virtio-pci only (`disable-legacy=on`):
    capability parsing, feature negotiation, split virtqueues in DMA memory,
    and an MSI-X vector per queue. First device: virtio-rng (one queue).
 2. **virtio-blk, and programs on disk.** A block driver speaking the same
@@ -89,7 +119,7 @@ optional.
    default test disk. Then step 2 of the current work: init mounts `/disk`
    and prefers `/disk/bin`, falling back to the initial ramdisk. Fonts and
    icons will need more room than the ramdisk's ~2.5 MB. *Done:* `vblk`
-   and `nvme` share `ulib::disk`; the disk fs takes the virtio disk's kiln
+   and `nvme` share `ulib-disk`; the disk fs takes the virtio disk's kiln
    partition before the NVMe one's; `make run` keeps a virtio disk in
    `build/disk.img`.
 3. **FPU/SSE in user programs.** *Done.* The kernel saves and restores FPU

@@ -1,0 +1,13 @@
+[package]
+name = "ulib-disk"
+version = "0.1.0"
+edition = "2024"
+description = "what every whole-disk driver shares: the partition table, lent buffers, the disk protocol"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true

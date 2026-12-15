@@ -14,7 +14,7 @@
 use crate::KCell;
 use abi::{FB_KERNEL_VIRT, Framebuffer, PixelFormat};
 
-#[path = "../../user/src/font.rs"]
+#[path = "../../user/drivers/console/src/font.rs"]
 mod font;
 use font::{FIRST, GLYPHS, LAST};
 

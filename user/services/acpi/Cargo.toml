@@ -1,0 +1,18 @@
+[package]
+name = "acpi"
+version = "0.1.0"
+edition = "2024"
+description = "The ACPI server, on uACPI: power off, the power button, the lid, AC and batteries"
+
+[[bin]]
+name = "acpi"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true
