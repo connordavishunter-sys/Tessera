@@ -1,4 +1,4 @@
-//! Ping server. Speaks the test protocol `PROTO_PING`:
+//! Ping server. Speaks the test protocol `proto::ping::PROTOCOL`:
 //! - ECHO replies with `args[0] + 1` (glaze's `ping` command uses it to
 //!   measure IPC round-trip cost);
 //! - DROP gets no reply, so the caller can test its timeout;
@@ -34,20 +34,20 @@ fn main() {
         m.handles = [0, 0];
         let mut keep = false;
         match m.label {
-            PING_ECHO => {
+            proto::ping::ECHO => {
                 m.label = 0;
                 m.args[0] = m.args[0].wrapping_add(1);
             }
-            PING_DROP => {
+            proto::ping::DROP => {
                 handle_close(r);
                 r_close(passed);
                 continue;
             }
-            PING_BEGIN | PING_END | PING_RESET => m.label = 0,
-            PING_CRASH => unsafe {
+            proto::ping::BEGIN | proto::ping::END | proto::ping::RESET => m.label = 0,
+            proto::ping::CRASH => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
             },
-            PING_FLAKY => {
+            proto::ping::FLAKY => {
                 let mut hi = HandleInfo::default();
                 handle_info(r, &mut hi);
                 if hi.replays < m.args[0] {
@@ -56,7 +56,7 @@ fn main() {
                 m.label = 0;
                 m.args[0] = hi.replays;
             }
-            PING_PRINT => {
+            proto::ping::PRINT => {
                 m.label = if passed[0] == 0 {
                     E_INVAL
                 } else {
@@ -73,7 +73,7 @@ fn main() {
                 };
                 m.len = 0;
             }
-            PING_KEEP => {
+            proto::ping::KEEP => {
                 for h in passed.iter().filter(|&&h| h != 0) {
                     kept[nkept] = *h as u64;
                     nkept += 1;
@@ -82,7 +82,7 @@ fn main() {
                 m.label = 0;
                 m.args[0] = nkept as u64;
             }
-            PING_FREE => {
+            proto::ping::FREE => {
                 for &h in &kept[..nkept] {
                     handle_close(h);
                 }

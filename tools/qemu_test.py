@@ -1259,7 +1259,8 @@ def test_rng(m, st):
     check(len(seen) == 3, "two reads gave the same bytes")
     check(m.run("rng 32") != m.run("rng 32"), "two reads of 32 bytes were the same")
     for bad in (0, 193):
-        check(m.run(f"rng {bad}") == f"rng {bad}: E_INVAL\n", f"rng {bad} not refused")
+        check(m.run(f"rng {bad}") == f"rng {bad}: E_INVAL: asked for {bad} bytes, not 1 to 192\n",
+              f"rng {bad} not refused, with the reason")
     check(raw(m, "call rng READ =4")[0] == "ok", "READ through call")
 
 
@@ -2514,6 +2515,18 @@ def test_fs_cleaning(m, st):
     check(i["bytes"] > 2_000_000, f"over 2 MB in files: {i}")
     f = fs_crash(m)
     check(m.run("stat docs/big2").startswith("docs/big2: file, 1024000 bytes"), "the copy after a restart")
+    m.run("rm docs/big2")
+    m.run("rm docs/big")
+    # Output into a volume that fills up: the write that doesn't fit is
+    # reported, through cat's own writes and through print!.
+    out = m.run("fs fill docs/big 1500", 60)
+    check(out.startswith("fs fill: 1500 KiB written"), "a 1500 KiB file", out)
+    out = m.run("cat docs/big > docs/big2", 60)
+    check(out == ">: docs/big2: E_FULL\n", "cat into a full volume", out)
+    f = re.match(r"docs/big2: file, (\d+) bytes", m.run("stat docs/big2"))
+    check(f and 0 < int(f[1]) < 1536000, "the copy was made, then filled the volume")
+    out = m.run("ls docs >> docs/big2")
+    check(out == ">: docs/big2: E_FULL\n", "ls into a full volume", out)
     m.run("rm docs/big2")
     m.run("rm docs/big")
     for n in range(48):

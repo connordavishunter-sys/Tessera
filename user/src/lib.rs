@@ -12,6 +12,7 @@ pub mod console;
 pub mod disk;
 pub mod font;
 pub mod heap;
+pub mod proto;
 pub mod virtio;
 
 /// What depends on the CPU: the system call instruction, the time stamp
@@ -156,15 +157,15 @@ pub fn ep_create(protocol: u64) -> u64 {
 pub const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
 pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 10] = [
-    ("console", R_CON_POWER, "POWER"),
-    ("console", R_CON_INPUT, "INPUT"),
-    ("pipe", R_PIPE_WIRE, "WIRE"),
-    ("acpi", R_ACPI_POWER, "POWER"),
-    ("fs", R_FS_WRITE, "WRITE"),
-    ("block", R_BLK_WRITE, "WRITE"),
-    ("disk", R_DISK_WRITE, "WRITE"),
-    ("names", R_NAMES_REGISTER, "REGISTER"),
-    ("time", R_TIME_SET, "SET"),
+    ("console", proto::console::R_POWER, "POWER"),
+    ("console", proto::console::R_INPUT, "INPUT"),
+    ("pipe", proto::pipe::R_WIRE, "WIRE"),
+    ("acpi", proto::acpi::R_POWER, "POWER"),
+    ("fs", proto::fs::R_WRITE, "WRITE"),
+    ("block", proto::block::R_WRITE, "WRITE"),
+    ("disk", proto::disk::R_WRITE, "WRITE"),
+    ("names", proto::names::R_REGISTER, "REGISTER"),
+    ("time", proto::time::R_SET, "SET"),
     ("memory", R_MEM_REVOKE, "REVOKE"),
 ];
 
@@ -372,47 +373,34 @@ extern "C" fn _Unwind_Resume() -> ! {
 
 /// Reading whole files from the fs server, for loading programs.
 pub mod files {
+    use crate::proto::fs;
     use crate::*;
-
-    /// How long one fs call may take.
-    const FS_MS: u64 = 10_000;
-
-    fn fs_call(h: u64, label: u64, arg: u64, data: &[u8]) -> Result<Message, u64> {
-        let mut m = Message::new(label);
-        m.args[0] = arg;
-        m.set_bytes(data);
-        let r = call_timeout(h, &mut m, FS_MS);
-        let r = if is_err(r) { r } else { m.label };
-        if is_err(r) { Err(r) } else { Ok(m) }
-    }
 
     /// Read the file at `path` (relative to directory handle `dir`) into
     /// `buf`; returns its length. `E_NOSPACE` if it doesn't fit, `E_INVAL`
     /// for a directory.
     pub fn read(dir: u64, path: &str, buf: &mut [u8]) -> Result<usize, u64> {
-        let m = fs_call(dir, FS_OPEN, 0, path.as_bytes())?;
-        let h = m.handles[0] as u64;
-        let r = read_open(h, &m, buf);
+        let (h, st) = fs::open(dir, path).map_err(|e| e.code)?;
+        let r = read_open(h, &st, buf);
         handle_close(h);
         r
     }
 
-    fn read_open(h: u64, st: &Message, buf: &mut [u8]) -> Result<usize, u64> {
-        if st.args[0] != abi::fs::KIND_FILE as u64 {
+    fn read_open(h: u64, st: &fs::Stat, buf: &mut [u8]) -> Result<usize, u64> {
+        if st.kind != abi::fs::KIND_FILE {
             return Err(E_INVAL);
         }
-        let size = st.args[1] as usize;
+        let size = st.size as usize;
         if size > buf.len() {
             return Err(E_NOSPACE);
         }
         let mut off = 0;
         while off < size {
-            let m = fs_call(h, FS_READ, off as u64, b"")?;
-            if m.len == 0 {
+            let end = (off + MSG_DATA).min(size);
+            let n = fs::read(h, off as u64, &mut buf[off..end]).map_err(|e| e.code)?;
+            if n == 0 {
                 break;
             }
-            let n = (m.len as usize).min(size - off);
-            buf[off..off + n].copy_from_slice(&m.data[..n]);
             off += n;
         }
         Ok(off)

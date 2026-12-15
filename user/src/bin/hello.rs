@@ -63,7 +63,7 @@ fn main() {
     // a session of my own, which joins the stream my spawner opened.
     let mut hi = HandleInfo::default();
     if handle_info(console::handle(), &mut hi) == 0 && hi.protocol.starts_with(b"pipe\0") {
-        simple(console::handle(), PIPE_OPEN, &[]);
+        let _ = proto::pipe::open(console::handle());
     }
     let mut buf = [0u8; ARGS_MAX];
     let args = task_args(&mut buf);
@@ -101,7 +101,7 @@ fn main() {
             // Say what handle A reaches, close my copy of it, and crash
             // after `ms`: started with -r, the restarts probe A again.
             let (a, ms) = (num(words.next()), num(words.next()));
-            let r = call(a, &mut Message::new(PIPE_OPEN));
+            let r = call(a, &mut Message::new(proto::pipe::OPEN));
             println!("hello: probe {}: {}", a, err_name(r));
             handle_close(a);
             sleep(ms);
@@ -140,9 +140,8 @@ fn main() {
             println!("hello: hoard: made {}, then {}", n, err_name(why));
         }
         Some("power") => {
-            let mut m = Message::new(CON_REBOOT);
-            let r = call(console::handle(), &mut m);
-            println!("hello: reboot through my console handle: {}", err_name(r));
+            let e = proto::console::reboot(console::handle());
+            println!("hello: reboot through my console handle: {}", e.name());
         }
         Some("spawn") => {
             let a = spawn_args(b"KX", "child", b"");
@@ -236,14 +235,15 @@ fn rng(h: u64, n: usize, at: u64, ms: u64) {
     sleep((at * 1_000_000).saturating_sub(now_ns()) / 1_000_000);
     let mut got = [0u32; RNG_MAX_READS];
     for g in got[..n].iter_mut() {
-        let mut m = Message::new(RNG_READ);
-        m.args[0] = 16;
-        let r = call(h, &mut m);
-        if is_err(r) || m.label != 0 || m.len != 16 {
-            println!("hello: rng: {} (label {}, {} bytes)", err_name(r), err_name(m.label), m.len);
-            exit_with(1);
+        let mut b = [0u8; MSG_DATA];
+        match proto::rng::read(h, 16, &mut b) {
+            Ok(16) => {}
+            r => {
+                println!("hello: rng: {} ({} bytes)", proto::outcome(&r), r.unwrap_or(0));
+                exit_with(1);
+            }
         }
-        *g = u32::from_le_bytes([m.data[0], m.data[1], m.data[2], m.data[3]]);
+        *g = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     }
     sleep(ms);
     print!("hello: rng:");
@@ -269,51 +269,30 @@ fn handles() {
 }
 
 fn lookup(name: &str, text: &str) {
-    let mut m = Message::new(NAMES_LOOKUP);
-    m.set_bytes(name.as_bytes());
-    let r = call(handle("names"), &mut m);
-    let r = if is_err(r) { r } else { m.label };
-    if is_err(r) {
-        println!("hello: lookup '{}': {}", name, err_name(r));
-        return;
-    }
-    let h = m.handles[0] as u64;
-    let pipe = PROTOCOLS.get(m.args[0] as usize).is_some_and(|p| p.name == "pipe");
+    let (h, p) = match proto::names::lookup(handle("names"), name) {
+        Ok(x) => x,
+        Err(e) => return println!("hello: lookup '{}': {}", name, e.name()),
+    };
+    let pipe = PROTOCOLS.get(p as usize).is_some_and(|p| p.name == "pipe");
     let mut line = [0u8; MSG_DATA];
     let n = text.len().min(MSG_DATA - 1);
     line[..n].copy_from_slice(&text.as_bytes()[..n]);
     line[n] = b'\n';
     let r = if pipe {
         // Wire it to my console, then stream the line through it.
-        let mut m = Message::new(PIPE_CONNECT);
-        m.handles[0] = console::handle() as u32;
-        let r = call(h, &mut m);
-        let mut r = if is_err(r) { r } else { m.label };
-        if !is_err(r) {
-            r = simple(h, PIPE_OPEN, &[]);
-        }
-        if !is_err(r) {
-            r = simple(h, PIPE_DATA, &line[..n + 1]);
-            let e = simple(h, PIPE_END, &[]);
-            if !is_err(r) {
-                r = e;
-            }
-        }
-        r
+        use proto::pipe;
+        pipe::connect(h, console::handle(), b"").and_then(|()| pipe::open(h)).and_then(|()| {
+            let r = pipe::data(h, &line[..n + 1]);
+            let e = pipe::end(h);
+            r.and(e)
+        })
     } else {
-        simple(h, CON_WRITE, &line[..n + 1])
+        proto::console::write(h, &line[..n + 1])
     };
-    if is_err(r) {
-        println!("hello: '{}': {}", name, err_name(r));
+    if let Err(e) = r {
+        println!("hello: '{}': {}", name, e.name());
     }
     handle_close(h);
-}
-
-fn simple(h: u64, label: u64, data: &[u8]) -> u64 {
-    let mut m = Message::new(label);
-    m.set_bytes(data);
-    let r = call(h, &mut m);
-    if is_err(r) { r } else { m.label }
 }
 
 fn shm<'a>(mut words: impl Iterator<Item = &'a str>) {

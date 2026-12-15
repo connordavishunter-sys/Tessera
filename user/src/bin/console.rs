@@ -3,7 +3,7 @@
 //!   * the COM1 serial port (input + output),
 //!   * the PS/2 keyboard.
 //! Interrupts arrive as IPC messages from the kernel. Clients talk to it with
-//! `call`: CON_WRITE, CON_READ (deferred reply until input arrives), ...
+//! `call`: proto::console::WRITE, proto::console::READ (deferred reply until input arrives), ...
 #![no_std]
 #![no_main]
 
@@ -447,7 +447,7 @@ fn drain_com1(input: &mut Input) {
     }
 }
 
-/// Clients blocked in CON_READ, as (reply handle, max bytes), served first
+/// Clients blocked in proto::console::READ, as (reply handle, max bytes), served first
 /// come, first served.
 struct Readers {
     q: [(u64, usize); 8],
@@ -528,7 +528,7 @@ fn main() {
             // A one-way send: the console only answers calls.
         } else {
             match m.label {
-                CON_WRITE => {
+                proto::console::WRITE => {
                     serial_write(m.bytes());
                     if let Some(t) = term.as_mut() {
                         t.write(m.bytes());
@@ -536,7 +536,7 @@ fn main() {
                     m.len = 0;
                     reply(r, &m);
                 }
-                CON_READ => {
+                proto::console::READ => {
                     // Deferred reply: the client stays blocked until input arrives.
                     let max = (m.args[0] as usize).clamp(1, MSG_DATA);
                     if !readers.push(r, max) {
@@ -545,7 +545,7 @@ fn main() {
                         reply(r, &m);
                     }
                 }
-                CON_CLEAR => {
+                proto::console::CLEAR => {
                     serial_write(b"\x1b[2J\x1b[H");
                     if let Some(t) = term.as_mut() {
                         t.hide_cursor();
@@ -554,7 +554,7 @@ fn main() {
                     }
                     reply(r, &m);
                 }
-                CON_INPUT => {
+                proto::console::INPUT => {
                     // Key presses from the USB keyboard driver, as typed.
                     for &c in m.bytes() {
                         input.push(c);
@@ -563,14 +563,14 @@ fn main() {
                     m.len = 0;
                     reply(r, &m);
                 }
-                CON_REBOOT => {
+                proto::console::REBOOT => {
                     // The kernel tries every reset method it knows; it
                     // returns only if none worked.
                     m.label = power(POWER_RESET);
                     m.len = 0;
                     reply(r, &m);
                 }
-                CON_POWEROFF => {
+                proto::console::POWEROFF => {
                     let e = power(POWER_OFF);
                     if e == 0 {
                         sleep(POWER_GRACE_MS);
@@ -595,7 +595,7 @@ fn main() {
             if input.is_empty() {
                 break;
             }
-            let mut out = Message::new(CON_READ);
+            let mut out = Message::new(proto::console::READ);
             input.peek_into(&mut out, max);
             if reply(rh, &out) == 0 {
                 input.consume(out.len as usize);

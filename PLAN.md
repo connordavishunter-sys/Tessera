@@ -35,7 +35,16 @@ optional.
   every client (glaze's fs calls, its `time` command). Instead,
   `proto::fs`, `proto::time` and so on each hold the labels, the rules
   table and client functions (`time::now(h) -> Result<(i64, u64, Source)>`),
-  so a server and its clients share one encoding.
+  so a server and its clients share one encoding. *Done:* `abi::proto`
+  has a module per protocol (labels, rights, states, rules, and the
+  replies that carry several values, such as `time::Now` and
+  `fs::Compacted`, which servers write and clients read with the same
+  code); `ulib::proto` adds a client function per request, returning a
+  `proto::Error` (the kernel's error or the server's, with its reason).
+  Every program's requests go through them, glaze's `call` and the tests
+  of raw IPC aside. Fault injection turned up two gaps, both fixed:
+  `cat` redirected into a full volume stopped without saying so, and
+  nothing checked an error's reason (rng now gives one for a bad count).
 - **R3. `user/` by role, in a Cargo workspace.** Drivers (xhci, nvme, vblk,
   rng, edu, console), services (init, names, fs, acpi, time, ramdisk) and
   apps (glaze, filter, ping, hello, wasm) in their own folders, and ulib

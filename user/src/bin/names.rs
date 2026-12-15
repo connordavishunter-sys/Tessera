@@ -1,7 +1,7 @@
-//! The name server: a directory of services, spoken over `PROTO_NAMES`.
+//! The name server: a directory of services, spoken over `proto::names::PROTOCOL`.
 //!
 //! A service registers a client handle to itself under a name (REGISTER,
-//! which needs `R_NAMES_REGISTER`); anyone with a handle to this server can
+//! which needs `proto::names::R_REGISTER`); anyone with a handle to this server can
 //! look a name up (LOOKUP) and gets a copy of that handle, with the rights
 //! and badge the service gave it. Nothing else connects the two: the name
 //! server never talks to the services, it only keeps their handles.
@@ -23,14 +23,14 @@ const MAX_NAMES: usize = 24;
 
 #[derive(Clone, Copy)]
 struct Entry {
-    name: [u8; NAME_LEN],
+    name: [u8; proto::names::NAME_LEN],
     len: usize,
     handle: u64,
     protocol: u64,
 }
 
 impl Entry {
-    const EMPTY: Entry = Entry { name: [0; NAME_LEN], len: 0, handle: 0, protocol: 0 };
+    const EMPTY: Entry = Entry { name: [0; proto::names::NAME_LEN], len: 0, handle: 0, protocol: 0 };
     fn name(&self) -> &[u8] {
         &self.name[..self.len]
     }
@@ -71,8 +71,8 @@ impl Names {
         let name = m.bytes();
         let mut give = 0;
         let r = match m.label {
-            NAMES_REGISTER => self.register(name, passed),
-            NAMES_LOOKUP => match self.find(name) {
+            proto::names::REGISTER => self.register(name, passed),
+            proto::names::LOOKUP => match self.find(name) {
                 Some(i) => {
                     give = self.entries[i].handle;
                     m.args[0] = self.entries[i].protocol;
@@ -80,7 +80,7 @@ impl Names {
                 }
                 None => E_NOENT,
             },
-            NAMES_LIST => match self.entries[..self.count].get(m.args[0] as usize) {
+            proto::names::LIST => match self.entries[..self.count].get(m.args[0] as usize) {
                 Some(e) => {
                     let e = *e;
                     m.set_bytes(e.name());
@@ -90,14 +90,14 @@ impl Names {
                 }
                 None => E_NOENT,
             },
-            NAMES_CRASH => unsafe {
+            proto::names::CRASH => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
                 0
             },
             _ => E_INVAL,
         };
         // A handle we didn't keep goes back.
-        if passed != 0 && (r != 0 || m.label != NAMES_REGISTER) {
+        if passed != 0 && (r != 0 || m.label != proto::names::REGISTER) {
             handle_close(passed);
         }
         m.label = r;
@@ -106,7 +106,7 @@ impl Names {
     }
 
     fn register(&mut self, name: &[u8], h: u64) -> u64 {
-        if !valid_service_name(name) || h == 0 {
+        if !proto::names::valid_service_name(name) || h == 0 {
             return E_INVAL;
         }
         let mut hi = HandleInfo::default();

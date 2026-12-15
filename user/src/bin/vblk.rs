@@ -1,6 +1,6 @@
 //! Driver for a virtio block device (`-device virtio-blk-pci`), on
 //! `ulib::virtio` and `ulib::disk`: it serves the disk as the NVMe driver
-//! does (`PROTO_DISK`), so the disk fs runs on either.
+//! does (`proto::disk::PROTOCOL`), so the disk fs runs on either.
 //!
 //! One queue; each request is a chain of three buffers (header, data,
 //! status) and is waited for by watching the used ring, one at a time. The

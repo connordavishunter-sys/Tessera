@@ -1,6 +1,6 @@
 //! The NVMe driver. It resets the first NVMe controller, reads what the
 //! controller and its first namespace say about themselves, and serves the
-//! disk through `ulib::disk` (`PROTO_DISK`): reads of the whole disk, and
+//! disk through `ulib::disk` (`proto::disk::PROTOCOL`): reads of the whole disk, and
 //! reads and writes of the kiln data partition, if the disk has one.
 //!
 //! It writes nowhere else, three times over: `ulib::disk` writes only the

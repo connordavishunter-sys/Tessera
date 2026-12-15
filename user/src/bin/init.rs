@@ -224,7 +224,7 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
             handle_close(*h);
         }
     };
-    if !valid_service_name(name.as_bytes()) {
+    if !proto::names::valid_service_name(name.as_bytes()) {
         println!("init: '{}': not a valid name", name);
         return close_made(&e);
     }
@@ -421,13 +421,12 @@ fn register(name: &str, client: u64) -> &'static str {
     if is_err(client) {
         return err_name(client);
     }
-    let mut m = Message::new(NAMES_REGISTER);
-    m.set_bytes(name.as_bytes());
-    m.handles[0] = client as u32;
-    let r = call(handle("names"), &mut m);
-    let r = if is_err(r) { r } else { m.label };
+    let r = proto::names::register(handle("names"), name, client);
     handle_close(client);
-    if is_err(r) { err_name(r) } else { "registered" }
+    match r {
+        Ok(()) => "registered",
+        Err(e) => e.name(),
+    }
 }
 
 /// A short path, built without an allocator.

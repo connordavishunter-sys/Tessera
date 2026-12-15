@@ -1,0 +1,40 @@
+//! Console protocol.
+
+use super::*;
+
+/// Console protocol right: reboot and power off.
+pub const R_POWER: u64 = 1 << 8;
+/// May type into the console (`INPUT`): the USB keyboard driver's right.
+pub const R_INPUT: u64 = 1 << 9;
+
+// Console server protocol (message labels).
+pub const WRITE: u64 = 1;
+pub const READ: u64 = 2;
+pub const CLEAR: u64 = 3;
+pub const REBOOT: u64 = 4;
+pub const POWEROFF: u64 = 5;
+/// Key presses from a keyboard driver (the USB one): the bytes in `data`
+/// are taken as typed. Needs `R_INPUT`.
+pub const INPUT: u64 = 6;
+
+/// One state: the protocol enforces the label set and the POWER right.
+pub const PROTOCOL: Protocol = Protocol {
+    name: "console",
+    states: &["ready"],
+    labels: &[
+        ("WRITE", WRITE),
+        ("READ", READ),
+        ("CLEAR", CLEAR),
+        ("REBOOT", REBOOT),
+        ("POWEROFF", POWEROFF),
+        ("INPUT", INPUT),
+    ],
+    rules: &[
+        rule(0, WRITE, OP_CALL, 0, 0),
+        rule(0, READ, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, CLEAR, OP_CALL | OP_REPLAY, 0, 0),
+        rule(0, REBOOT, OP_CALL, R_POWER, 0),
+        rule(0, POWEROFF, OP_CALL, R_POWER, 0),
+        rule(0, INPUT, OP_CALL, R_INPUT, 0),
+    ],
+};

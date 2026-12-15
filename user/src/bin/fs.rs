@@ -1,7 +1,7 @@
-//! The fs server: the kiln file system (`abi::fs`), served over `PROTO_FS`,
-//! with its log on the ramdisk (`PROTO_BLOCK`). The same program runs a
+//! The fs server: the kiln file system (`abi::fs`), served over `proto::fs::PROTOCOL`,
+//! with its log on the ramdisk (`proto::block::PROTOCOL`). The same program runs a
 //! second time as `diskfs`, with its log on a disk's kiln data partition
-//! (a disk driver's `PROTO_DISK` PART labels), where it survives a
+//! (a disk driver's `proto::disk::PROTOCOL` PART labels), where it survives a
 //! reboot. The disk fs has two drivers to ask, the virtio block driver and
 //! the NVMe driver, and mounts the kiln partition of the first one whose
 //! disk has one.
@@ -15,12 +15,12 @@
 //! so handles survive this server's restarts: the new instance mounts the
 //! volume again and every badge means what it meant.
 //!
-//! The ramdisk's storage is memory objects this server maps (`BLK_STORAGE`)
+//! The ramdisk's storage is memory objects this server maps (`proto::block::STORAGE`)
 //! and uses directly. If the ramdisk restarts (its endpoint's epoch
 //! changes), this server still holds the storage, and gives it to the new
-//! ramdisk (`BLK_ADOPT`): nothing is lost. On a disk, blocks move through a
+//! ramdisk (`proto::block::ADOPT`): nothing is lost. On a disk, blocks move through a
 //! buffer lent to the driver; a disk keeps its contents when its driver
-//! restarts (it says so, `BLK_PERSISTENT`), and a write the driver died
+//! restarts (it says so, `proto::block::PERSISTENT`), and a write the driver died
 //! doing is replayed to the new one by the kernel.
 #![no_std]
 #![no_main]
@@ -65,12 +65,16 @@ fn me() -> &'static str {
 /// The device's INFO: size in bytes, flags, and the partition number on a
 /// disk.
 fn dev_info() -> Result<(u64, u64, u64), u64> {
-    let mut m = Message::new(if on_disk() { DISK_PART_INFO } else { BLK_INFO });
-    blk(&mut m)?;
-    if m.args[1] != PIECE as u64 {
+    let (info, part) = if on_disk() {
+        let p = proto::disk::part_info(dev_handle()).map_err(|e| e.code)?;
+        (p.info, p.partition)
+    } else {
+        (proto::block::info(dev_handle()).map_err(|e| e.code)?, 0)
+    };
+    if info.piece_size != PIECE as u64 {
         return Err(E_INVAL);
     }
-    Ok((m.args[0] * PIECE as u64, m.args[2], m.args[3]))
+    Ok((info.pieces * PIECE as u64, info.flags, part))
 }
 
 /// Blocks in the window.
@@ -78,13 +82,13 @@ const WINDOW: u64 = 16;
 /// The ramdisk's storage objects, at most (kiln.kconfig's RAMDISK_MIB is 2 to 6:
 /// with a mapping for a lent buffer, that stays within MEM_MAPS).
 const RAM_OBJECTS: usize = 6;
-const RAM_OBJECT: u64 = BLK_OBJECT_PAGES * 4096;
+const RAM_OBJECT: u64 = proto::block::OBJECT_PAGES * 4096;
 
 /// The device, through `dev_handle()`.
 ///
 /// The ramdisk: its storage objects, mapped.
 ///
-/// A disk: a buffer lent to its driver (`DISK_PART_BUF`), a window
+/// A disk: a buffer lent to its driver (`proto::disk::PART_BUF`), a window
 /// onto `valid` consecutive blocks of the partition from `start`, as they
 /// are on the disk. Reads fill it `WINDOW` blocks at a time (mounting reads
 /// the log in order); a write of up to `WINDOW` blocks goes through it in
@@ -131,12 +135,9 @@ fn ram_storage() -> Result<(), u64> {
     }
     let mut i = 0;
     loop {
-        let mut m = Message::new(BLK_STORAGE);
-        m.args[0] = i as u64;
-        blk(&mut m)?;
-        let total = (m.args[0] as usize).min(RAM_OBJECTS);
-        for k in 0..2 {
-            let h = m.handles[k] as u64;
+        let (objects, n) = proto::block::storage(dev_handle(), i as u64).map_err(|e| e.code)?;
+        let total = (n as usize).min(RAM_OBJECTS);
+        for (k, &h) in objects.iter().enumerate() {
             if h == 0 {
                 continue;
             }
@@ -160,10 +161,8 @@ fn ram_storage() -> Result<(), u64> {
 fn ram_adopt() -> Result<(), u64> {
     let d = dev();
     for i in 0..d.ram_n.div_ceil(2) {
-        let mut m = Message::new(BLK_ADOPT);
-        m.args[0] = i as u64;
-        m.handles = [d.ram_h[i * 2] as u32, if i * 2 + 1 < d.ram_n { d.ram_h[i * 2 + 1] as u32 } else { 0 }];
-        blk(&mut m)?;
+        let objects = [d.ram_h[i * 2], if i * 2 + 1 < d.ram_n { d.ram_h[i * 2 + 1] } else { 0 }];
+        proto::block::adopt(dev_handle(), i as u64, objects).map_err(|e| e.code)?;
     }
     Ok(())
 }
@@ -183,10 +182,7 @@ fn lend() -> Result<(), u64> {
         }
         (w.h, w.va) = (h, va);
     }
-    let mut m = Message::new(DISK_PART_BUF);
-    m.handles[0] = w.h as u32;
-    blk(&mut m)?;
-    if m.args[0] < WINDOW {
+    if proto::disk::part_buf(dev_handle(), w.h).map_err(|e| e.code)? < WINDOW {
         return Err(E_INVAL);
     }
     w.lends += 1;
@@ -195,15 +191,18 @@ fn lend() -> Result<(), u64> {
 
 /// A block call for `n` blocks from `first`, at block `at` of the window.
 /// A driver that has restarted has no buffer: lend it again and retry.
-fn block_call(label: u64, first: u64, n: u64, at: u64) -> Result<(), u64> {
+fn block_call(write: bool, first: u64, n: u64, at: u64) -> Result<(), u64> {
     if dev().h == 0 {
         lend()?;
     }
     for _ in 0..2 {
-        let mut m = Message::new(label);
-        m.args = [first, n, at, 0];
         dev().calls += 1;
-        match blk(&mut m) {
+        let r = if write {
+            proto::disk::part_write_blocks(dev_handle(), first, n, at)
+        } else {
+            proto::disk::part_read_blocks(dev_handle(), first, n, at)
+        };
+        match r.map_err(|e| e.code) {
             Err(E_BADHANDLE) => lend()?,
             r => return r,
         }
@@ -234,7 +233,7 @@ impl Disk for Blk {
             return 0;
         }
         let bytes = dev_info().map_or(0, |i| i.0); // mount refuses a device this small
-        d.blocks = if on_disk() { bytes / BLOCK as u64 } else { (bytes / BLOCK as u64).min(d.ram_n as u64 * BLK_OBJECT_PAGES) };
+        d.blocks = if on_disk() { bytes / BLOCK as u64 } else { (bytes / BLOCK as u64).min(d.ram_n as u64 * proto::block::OBJECT_PAGES) };
         d.blocks
     }
 
@@ -250,7 +249,7 @@ impl Disk for Blk {
         if !(d.start <= b && b < d.start + d.valid) {
             d.valid = 0;
             let n = WINDOW.min(d.blocks - b);
-            block_call(DISK_PART_READ_BLOCKS, b, n, 0)?;
+            block_call(false, b, n, 0)?;
             (d.start, d.valid) = (b, n);
         }
         unsafe { core::ptr::copy_nonoverlapping(d.window(b - d.start), out.as_mut_ptr(), BLOCK) };
@@ -275,17 +274,11 @@ impl Disk for Blk {
             for i in 0..k {
                 unsafe { core::ptr::copy_nonoverlapping(data[(at + i) as usize].as_ptr(), d.window(i), BLOCK) };
             }
-            block_call(DISK_PART_WRITE_BLOCKS, first + at, k, 0)?;
+            block_call(true, first + at, k, 0)?;
             (d.start, d.valid) = (first + at, k);
         }
         Ok(())
     }
-}
-
-fn blk(m: &mut Message) -> Result<(), u64> {
-    let r = call(dev_handle(), m);
-    let r = if is_err(r) { r } else { m.label };
-    if is_err(r) { Err(r) } else { Ok(()) }
 }
 
 /// The ramdisk's epoch: how many times it has restarted.
@@ -365,7 +358,7 @@ impl Fs {
     fn mount(&mut self) {
         let t0 = now_ns();
         let r = self.pick().and_then(|(_, flags, part)| {
-            self.persistent = flags & BLK_PERSISTENT != 0;
+            self.persistent = flags & proto::block::PERSISTENT != 0;
             self.part = part;
             self.vol.mount(&mut Blk)
         });
@@ -474,7 +467,7 @@ impl Fs {
         } else {
             self.op(label, m.badge as u32, m, mem, &mut minted)
         };
-        if label != FS_READ && label != FS_LIST && label != FS_INFO {
+        if label != proto::fs::READ && label != proto::fs::LIST && label != proto::fs::INFO {
             m.len = 0;
         }
         m.label = match r {
@@ -491,10 +484,10 @@ impl Fs {
         let vol = &mut *self.vol;
         let mut d = Blk;
         match label {
-            FS_APPEND => vol.append(&mut d, ino, m.bytes()),
-            FS_WRITE => vol.write(&mut d, ino, m.args[0], m.bytes()),
-            FS_TRUNCATE => vol.truncate(&mut d, ino, m.args[0]),
-            FS_READ => {
+            proto::fs::APPEND => vol.append(&mut d, ino, m.bytes()),
+            proto::fs::WRITE => vol.write(&mut d, ino, m.args[0], m.bytes()),
+            proto::fs::TRUNCATE => vol.truncate(&mut d, ino, m.args[0]),
+            proto::fs::READ => {
                 let want = match m.args[1] {
                     0 => MSG_DATA,
                     n => (n as usize).min(MSG_DATA),
@@ -503,46 +496,46 @@ impl Fs {
                 m.len = n as u64;
                 Ok(())
             }
-            FS_STAT => {
+            proto::fs::STAT => {
                 let st = vol.stat(ino)?;
-                put_stat(m, &st);
+                proto::fs::put_stat(m, &st);
                 Ok(())
             }
-            FS_LIST => {
+            proto::fs::LIST => {
                 let (name, st) = vol.entry(ino, m.args[0])?;
                 let mut buf = [0u8; fs::NAME_MAX];
                 buf[..name.len()].copy_from_slice(name);
                 let n = name.len();
-                put_stat(m, &st);
+                proto::fs::put_stat(m, &st);
                 m.set_bytes(&buf[..n]);
                 Ok(())
             }
-            FS_OPEN | FS_OPEN_RW => {
-                let rw = label == FS_OPEN_RW;
+            proto::fs::OPEN | proto::fs::OPEN_RW => {
+                let rw = label == proto::fs::OPEN_RW;
                 let flags = if rw { m.args[0] } else { 0 };
                 let target = open(vol, &mut d, ino, m.bytes(), flags)?;
                 let st = vol.stat(target)?;
-                if rw && flags & FS_TRUNC != 0 && st.kind == KIND_FILE && st.size != 0 {
+                if rw && flags & proto::fs::TRUNC != 0 && st.kind == KIND_FILE && st.size != 0 {
                     vol.truncate(&mut d, target, 0)?;
                 }
-                let rights = R_CALL | R_GRANT | if rw { R_FS_WRITE } else { 0 };
+                let rights = R_CALL | R_GRANT | if rw { proto::fs::R_WRITE } else { 0 };
                 let h = handle_mint(service(), rights, target as u64);
                 if is_err(h) {
                     return Err(h);
                 }
                 *minted = h;
                 let st = vol.stat(target)?;
-                put_stat(m, &st);
+                proto::fs::put_stat(m, &st);
                 Ok(())
             }
-            FS_UNLINK => {
+            proto::fs::UNLINK => {
                 if m.len == 0 {
                     return Err(E_INVAL); // not the node the handle names
                 }
                 let target = vol.walk(ino, m.bytes())?;
                 vol.unlink(&mut d, target)
             }
-            FS_INFO => {
+            proto::fs::INFO => {
                 vol.stat(ino)?; // any live handle may ask
                 let mut w = Line::new();
                 let i = vol.info();
@@ -552,15 +545,14 @@ impl Fs {
                 m.set_bytes(w.bytes());
                 Ok(())
             }
-            FS_COMPACT => {
-                m.args[0] = vol.compact(&mut d)?;
+            proto::fs::COMPACT => {
+                let cleaned = vol.compact(&mut d)?;
                 let i = vol.info();
-                m.args[1] = i.free_segs;
-                m.args[2] = i.segs;
+                proto::fs::Compacted { cleaned, free: i.free_segs, total: i.segs }.put(m);
                 Ok(())
             }
-            FS_READ_MEM | FS_WRITE_MEM => {
-                let write = label == FS_WRITE_MEM;
+            proto::fs::READ_MEM | proto::fs::WRITE_MEM => {
+                let write = label == proto::fs::WRITE_MEM;
                 let [off, len, at, _] = m.args;
                 let mut hi = HandleInfo::default();
                 if mem == 0 || handle_info(mem, &mut hi) != 0 || hi.kind != HANDLE_MEMORY {
@@ -583,7 +575,7 @@ impl Fs {
                 m.args[0] = r?;
                 Ok(())
             }
-            FS_CRASH => {
+            proto::fs::CRASH => {
                 unsafe { core::ptr::read_volatile(0x10 as *const u8) }; // page 0 is never mapped
                 Ok(())
             }
@@ -592,14 +584,14 @@ impl Fs {
     }
 }
 
-/// The node `path` names below `dir`, made first if `flags` has FS_CREATE
-/// (a directory with FS_DIR). Something already there must be of the kind
+/// The node `path` names below `dir`, made first if `flags` has proto::fs::CREATE
+/// (a directory with proto::fs::DIR). Something already there must be of the kind
 /// asked for.
 fn open(vol: &mut Volume, d: &mut Blk, dir: u32, path: &[u8], flags: u64) -> Result<u32, u64> {
-    if flags & FS_CREATE == 0 || path.is_empty() {
+    if flags & proto::fs::CREATE == 0 || path.is_empty() {
         return vol.walk(dir, path);
     }
-    let kind = if flags & FS_DIR != 0 { KIND_DIR } else { KIND_FILE };
+    let kind = if flags & proto::fs::DIR != 0 { KIND_DIR } else { KIND_FILE };
     let (parent, name) = match path.iter().rposition(|&c| c == b'/') {
         Some(i) => (vol.walk(dir, &path[..i])?, &path[i + 1..]),
         None => (dir, path),
@@ -617,12 +609,6 @@ fn open(vol: &mut Volume, d: &mut Blk, dir: u32, path: &[u8], flags: u64) -> Res
 
 fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
     if n == 1 { one } else { many }
-}
-
-fn put_stat(m: &mut Message, st: &fs::Stat) {
-    m.args[0] = st.kind as u64;
-    m.args[1] = st.size;
-    m.args[2] = st.ino as u64;
 }
 
 fn stop_text(i: &Info) -> &'static str {

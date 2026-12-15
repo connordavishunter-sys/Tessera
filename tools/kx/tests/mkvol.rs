@@ -127,10 +127,10 @@ fn refuses_what_does_not_fit() {
 #[test]
 fn service_names_and_protocols() {
     for ok in ["shout", "a", "s59", "my-svc_2", "fifteen-chars-x"] {
-        assert!(abi::valid_service_name(ok.as_bytes()), "{ok}");
+        assert!(abi::proto::names::valid_service_name(ok.as_bytes()), "{ok}");
     }
     for bad in ["", "sixteen-chars-xx", "a b", "a/b", "dot.", "caf\u{e9}"] {
-        assert!(!abi::valid_service_name(bad.as_bytes()), "{bad}");
+        assert!(!abi::proto::names::valid_service_name(bad.as_bytes()), "{bad}");
     }
     // ep_create takes an index into PROTOCOLS: every protocol has one, and
     // names are unique.

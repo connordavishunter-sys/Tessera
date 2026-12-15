@@ -1,12 +1,12 @@
-//! The ramdisk: memory served as a block device (`PROTO_BLOCK`), 4 MiB
+//! The ramdisk: memory served as a block device (`proto::block::PROTOCOL`), 4 MiB
 //! unless kiln.kconfig's `RAMDISK_MIB` says otherwise.
 //! It holds the file system's log.
 //!
 //! The storage is `OBJECTS` memory objects of 1 MiB. The fs server asks
-//! for handles to them (`BLK_STORAGE`) and maps them, and from then on
+//! for handles to them (`proto::block::STORAGE`) and maps them, and from then on
 //! reads and writes the device as memory, with no message per block. Its
 //! references keep the storage alive when the ramdisk dies, and it gives
-//! them to the new ramdisk (`BLK_ADOPT`), which serves the same bytes: a
+//! them to the new ramdisk (`proto::block::ADOPT`), which serves the same bytes: a
 //! ramdisk restart loses nothing. Only the fs server dying as well (or
 //! the machine) loses them.
 //!
@@ -14,7 +14,7 @@
 //! (`\kiln\initrd.img`, a volume the build made with the programs and
 //! `/etc/init`), or nothing. Glaze reads it a piece at a time.
 //!
-//! Only the fs server may write or take the storage (`R_BLK_WRITE`,
+//! Only the fs server may write or take the storage (`proto::block::R_WRITE`,
 //! checked by the kernel); glaze may read and crash it.
 #![no_std]
 #![no_main]
@@ -25,7 +25,7 @@ use ulib::*;
 ulib::entry!(main);
 
 const OBJECTS: usize = abi::config::RAMDISK_MIB as usize;
-const OBJECT: usize = BLK_OBJECT_PAGES as usize * 4096;
+const OBJECT: usize = proto::block::OBJECT_PAGES as usize * 4096;
 const SIZE: usize = OBJECTS * OBJECT;
 const PIECES: u64 = (SIZE / PIECE) as u64;
 
@@ -46,7 +46,7 @@ impl Storage {
 fn make() -> Result<Storage, u64> {
     let mut s = Storage { h: [0; OBJECTS], va: [0; OBJECTS] };
     for i in 0..OBJECTS {
-        let h = mem_create(BLK_OBJECT_PAGES);
+        let h = mem_create(proto::block::OBJECT_PAGES);
         if is_err(h) {
             return Err(h);
         }
@@ -79,7 +79,7 @@ fn main() {
 /// Take `h` as object `o`, if it is a writable storage object.
 fn adopt(s: &mut Storage, o: usize, h: u64) -> Result<(), u64> {
     let mut hi = HandleInfo::default();
-    if handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY || hi.badge != BLK_OBJECT_PAGES || hi.rights & R_MEM_WRITE == 0 {
+    if handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY || hi.badge != proto::block::OBJECT_PAGES || hi.rights & R_MEM_WRITE == 0 {
         return Err(E_INVAL);
     }
     let va = mem_map(h);
@@ -104,7 +104,7 @@ fn serve(mut store: Option<&mut Storage>, why: u64) -> ! {
         let mut kept = [false; 2];
         let arg = m.args[0];
         m.label = match (m.label, store.as_deref_mut()) {
-            (BLK_CRASH, _) => unsafe {
+            (proto::block::CRASH, _) => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
                 0
             },
@@ -112,23 +112,23 @@ fn serve(mut store: Option<&mut Storage>, why: u64) -> ! {
                 m.len = 0;
                 why
             }
-            (BLK_INFO, Some(_)) => {
-                m.args = [PIECES, PIECE as u64, 0, 0];
+            (proto::block::INFO, Some(_)) => {
+                proto::block::Info { pieces: PIECES, piece_size: PIECE as u64, flags: 0 }.put(&mut m);
                 m.len = 0;
                 0
             }
-            (BLK_READ, Some(s)) if arg < PIECES => {
+            (proto::block::READ, Some(s)) if arg < PIECES => {
                 let mut buf = [0u8; PIECE];
                 buf.copy_from_slice(s.bytes(arg as usize * PIECE, PIECE));
                 m.set_bytes(&buf);
                 0
             }
-            (BLK_WRITE, Some(s)) if arg < PIECES && m.len == PIECE as u64 => {
+            (proto::block::WRITE, Some(s)) if arg < PIECES && m.len == PIECE as u64 => {
                 s.bytes(arg as usize * PIECE, PIECE).copy_from_slice(&m.data[..PIECE]);
                 m.len = 0;
                 0
             }
-            (BLK_STORAGE, Some(s)) if (arg as usize) * 2 < OBJECTS => {
+            (proto::block::STORAGE, Some(s)) if (arg as usize) * 2 < OBJECTS => {
                 m.len = 0;
                 m.args[0] = OBJECTS as u64;
                 let mut r = 0;
@@ -145,7 +145,7 @@ fn serve(mut store: Option<&mut Storage>, why: u64) -> ! {
                 }
                 r
             }
-            (BLK_ADOPT, Some(s)) if (arg as usize) * 2 < OBJECTS => {
+            (proto::block::ADOPT, Some(s)) if (arg as usize) * 2 < OBJECTS => {
                 m.len = 0;
                 let mut r = 0;
                 for k in 0..2 {

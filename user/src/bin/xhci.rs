@@ -9,11 +9,11 @@
 //! boot protocol gets its interrupt endpoint configured; every report it
 //! sends (modifier keys and up to six keys held) is turned into characters
 //! (US layout), with key repeat, and typed into the console with
-//! `CON_INPUT`. Hubs, mice and everything else are only listed.
+//! `proto::console::INPUT`. Hubs, mice and everything else are only listed.
 //!
 //! Interrupts come as MSI messages on its endpoint; a controller without MSI
 //! is polled every few milliseconds. It prints what it found when it
-//! starts, and glaze's `usb` command asks for the same report (`USB_LIST`).
+//! starts, and glaze's `usb` command asks for the same report (`proto::usb::LIST`).
 #![no_std]
 #![no_main]
 
@@ -748,9 +748,7 @@ fn type_keys(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    let mut m = Message::new(CON_INPUT);
-    m.set_bytes(bytes);
-    call(console::handle(), &mut m);
+    let _ = proto::console::input(console::handle(), bytes);
 }
 
 fn keyboard_report(k: &mut Kbd, r: &[u8]) {
@@ -921,7 +919,7 @@ fn start(index: u64, info: PciInfo) -> Res<Ctrl> {
     let irq = pci_msi(index, service());
     let irq = (!is_err(irq)).then_some(irq);
     // Without MSI the kernel used MSI-X: find its table (in BAR 0 here, as
-    // in QEMU's controller) to show the kernel's entry and for USB_POKE.
+    // in QEMU's controller) to show the kernel's entry and for proto::usb::POKE.
     let mut msix_entry = 0;
     if irq.is_some() && info.msi == 0 && info.msix != 0 {
         let table = pci_config_read(index, info.msix as u64 + 4, 4);
@@ -1057,7 +1055,7 @@ fn main() {
         // A call from glaze.
         m.handles = [0, 0];
         m.label = match m.label {
-            USB_POKE => match ctrls.iter().flatten().find(|c| c.msix_entry != 0) {
+            proto::usb::POKE => match ctrls.iter().flatten().find(|c| c.msix_entry != 0) {
                 // Aim entry 0 elsewhere: the page is read-only, so this faults.
                 Some(c) => unsafe {
                     core::ptr::write_volatile((c.msix_entry + 8) as *mut u32, 0x20);
@@ -1065,7 +1063,7 @@ fn main() {
                 },
                 None => E_UNSUPPORTED,
             },
-            USB_LIST => {
+            proto::usb::LIST => {
                 let mut line = Line::new();
                 if report_line(&ctrls, &failed, m.args[0] as usize, &mut line) {
                     m.data = line.buf;

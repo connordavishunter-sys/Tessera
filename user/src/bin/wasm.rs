@@ -1,7 +1,7 @@
 //! The wasm runtime server: runs WebAssembly modules sent to it at run time.
 //!
 //! A client sends a module in pieces (BEGIN, CHUNK...) and then RUNs one of
-//! its exported functions (`PROTO_WASM`). The server checks the module, sets
+//! its exported functions (`proto::wasm::PROTOCOL`). The server checks the module, sets
 //! up its linear memory, globals and data, and interprets the function. What
 //! the module prints goes through the handle passed with RUN, so its output
 //! can go to the console or into a pipeline.
@@ -543,7 +543,7 @@ fn scan_body(
 impl Machine {
     fn push(&mut self, v: u64) -> R<()> {
         if self.sp == STACK {
-            return Err(Trap(TRAP_STACK));
+            return Err(Trap(proto::wasm::TRAP_STACK));
         }
         self.stack[self.sp] = v;
         self.sp += 1;
@@ -566,7 +566,7 @@ impl Machine {
     fn addr(&self, base: u32, offset: usize, n: usize) -> R<usize> {
         let a = base as usize + offset;
         if a + n > self.pages * PAGE {
-            return Err(Trap(TRAP_MEMORY));
+            return Err(Trap(proto::wasm::TRAP_MEMORY));
         }
         Ok(a)
     }
@@ -599,15 +599,15 @@ impl Machine {
 
     fn flush(&mut self) {
         if self.out.len == 0 || self.out_h == 0 {
-            self.out = Message::new(CON_WRITE);
+            self.out.len = 0;
             return;
         }
-        let r = call(self.out_h, &mut self.out);
-        let r = if is_err(r) { r } else { self.out.label };
-        if is_err(r) && self.out_err == 0 {
-            self.out_err = r;
+        if let Err(e) = proto::console::write(self.out_h, self.out.bytes()) {
+            if self.out_err == 0 {
+                self.out_err = e.code;
+            }
         }
-        self.out = Message::new(CON_WRITE);
+        self.out.len = 0;
     }
 
     fn host(&mut self, which: u8) -> R<()> {
@@ -647,7 +647,7 @@ impl Machine {
         let ty = m.types[func.ty as usize];
         let (np, nl) = (ty.params as usize, func.nlocals as usize);
         if self.nf == FRAMES || self.nl == LABELS || self.lp + np + nl > LOCALS {
-            return Err(Trap(TRAP_STACK));
+            return Err(Trap(proto::wasm::TRAP_STACK));
         }
         if self.sp < np {
             return Err(Bad("value stack underflow", NOWHERE));
@@ -729,7 +729,7 @@ impl Machine {
         let mut pc = m.funcs[f].code as usize;
         loop {
             if self.fuel == 0 {
-                return Err(Trap(TRAP_FUEL));
+                return Err(Trap(proto::wasm::TRAP_FUEL));
             }
             self.fuel -= 1;
             let end = m.funcs[self.frames[self.nf - 1].func as usize].end as usize;
@@ -770,13 +770,13 @@ impl Machine {
                 }};
             }
             match op {
-                0x00 => return Err(Trap(TRAP_UNREACHABLE)),
+                0x00 => return Err(Trap(proto::wasm::TRAP_UNREACHABLE)),
                 0x01 => {}
                 0x02 | 0x03 => {
                     let bt = r.byte()?;
                     let blk = Self::block_at(m, at)?;
                     if self.nl == LABELS {
-                        return Err(Trap(TRAP_STACK));
+                        return Err(Trap(proto::wasm::TRAP_STACK));
                     }
                     self.labels[self.nl] = if op == 0x02 {
                         Label { cont: blk.end + 1, height: self.sp as u32, arity: (bt != 0x40) as u8, is_loop: false }
@@ -791,7 +791,7 @@ impl Machine {
                     let cond = self.pop32()?;
                     if cond != 0 || blk.else_ != 0 {
                         if self.nl == LABELS {
-                            return Err(Trap(TRAP_STACK));
+                            return Err(Trap(proto::wasm::TRAP_STACK));
                         }
                         let arity = (bt != 0x40) as u8;
                         self.labels[self.nl] = Label { cont: blk.end + 1, height: self.sp as u32, arity, is_loop: false };
@@ -1019,12 +1019,12 @@ impl Machine {
                     let y = self.pop32()?;
                     let x = self.pop32()?;
                     if y == 0 {
-                        return Err(Trap(TRAP_DIV_ZERO));
+                        return Err(Trap(proto::wasm::TRAP_DIV_ZERO));
                     }
                     let v = match op {
                         0x6D => {
                             if x as i32 == i32::MIN && y as i32 == -1 {
-                                return Err(Trap(TRAP_OVERFLOW));
+                                return Err(Trap(proto::wasm::TRAP_OVERFLOW));
                             }
                             ((x as i32) / (y as i32)) as u32
                         }
@@ -1061,12 +1061,12 @@ impl Machine {
                     let y = self.pop()?;
                     let x = self.pop()?;
                     if y == 0 {
-                        return Err(Trap(TRAP_DIV_ZERO));
+                        return Err(Trap(proto::wasm::TRAP_DIV_ZERO));
                     }
                     let v = match op {
                         0x7F => {
                             if x as i64 == i64::MIN && y as i64 == -1 {
-                                return Err(Trap(TRAP_OVERFLOW));
+                                return Err(Trap(proto::wasm::TRAP_OVERFLOW));
                             }
                             ((x as i64) / (y as i64)) as u64
                         }
@@ -1193,17 +1193,17 @@ impl Write for Buf {
 
 fn trap_name(t: u64) -> &'static str {
     match t {
-        TRAP_UNREACHABLE => "unreachable executed",
-        TRAP_MEMORY => "out-of-bounds memory access",
-        TRAP_DIV_ZERO => "integer divide by zero",
-        TRAP_OVERFLOW => "integer overflow",
-        TRAP_FUEL => "out of fuel (it ran too long)",
-        TRAP_STACK => "call stack exhausted",
+        proto::wasm::TRAP_UNREACHABLE => "unreachable executed",
+        proto::wasm::TRAP_MEMORY => "out-of-bounds memory access",
+        proto::wasm::TRAP_DIV_ZERO => "integer divide by zero",
+        proto::wasm::TRAP_OVERFLOW => "integer overflow",
+        proto::wasm::TRAP_FUEL => "out of fuel (it ran too long)",
+        proto::wasm::TRAP_STACK => "call stack exhausted",
         _ => "trap",
     }
 }
 
-static mut BYTES: [u8; WASM_MAX_MODULE] = [0; WASM_MAX_MODULE];
+static mut BYTES: [u8; proto::wasm::MAX_MODULE] = [0; proto::wasm::MAX_MODULE];
 static mut MODULE: Module = Module {
     checked: false,
     types: [FuncType { params: 0, results: 0, result_ty: 0 }; MAX_TYPES],
@@ -1253,16 +1253,16 @@ fn main() {
         let out = m.handles[0] as u64;
         let mut reply_msg = Message::new(0);
         match m.label {
-            WASM_BEGIN => {
+            proto::wasm::BEGIN => {
                 len = 0;
                 module.checked = false;
             }
-            WASM_CHUNK => {
+            proto::wasm::CHUNK => {
                 let data = m.bytes();
-                if len + data.len() > WASM_MAX_MODULE {
+                if len + data.len() > proto::wasm::MAX_MODULE {
                     reply_msg.label = E_NOSPACE;
                     let mut b = Buf::new();
-                    let _ = write!(b, "a module can be at most {} bytes", WASM_MAX_MODULE);
+                    let _ = write!(b, "a module can be at most {} bytes", proto::wasm::MAX_MODULE);
                     reply_msg.set_bytes(&b.b[..b.n]);
                 } else {
                     bytes[len..len + data.len()].copy_from_slice(data);
@@ -1270,7 +1270,7 @@ fn main() {
                     module.checked = false;
                 }
             }
-            WASM_RUN => {
+            proto::wasm::RUN => {
                 let name = if m.bytes().is_empty() { b"main".as_slice() } else { m.bytes() };
                 let mut nm = [0u8; MSG_DATA];
                 let nlen = name.len();
@@ -1279,8 +1279,9 @@ fn main() {
                 let mut b = Buf::new();
                 match result {
                     Ok((v, ty)) => {
-                        let fuel = if m.args[0] == 0 { WASM_FUEL } else { m.args[0] };
-                        reply_msg.args = [v.unwrap_or(0), fuel - mach.fuel, v.is_some() as u64, ty as u64];
+                        let fuel = if m.args[0] == 0 { proto::wasm::FUEL } else { m.args[0] };
+                        let result = v.map(|v| (v, ty as u8));
+                        proto::wasm::Ran { result, fuel: fuel - mach.fuel }.put(&mut reply_msg);
                         if mach.out_err != 0 {
                             reply_msg.label = mach.out_err;
                             let _ = write!(b, "writing its output failed: {}", err_name(mach.out_err));
@@ -1321,22 +1322,19 @@ fn run(bytes: &[u8], len: usize, module: &mut Module, mach: &mut Machine, name: 
     let Some(f) = export(module, b, name) else {
         return Err(Bad("no exported function by that name", NOWHERE));
     };
-    mach.out = Message::new(CON_WRITE);
+    mach.out.len = 0;
     mach.out_h = out;
     mach.out_err = 0;
     // A pipe takes text only in a session of our own: open it (which joins
     // the stream the client opened).
     let mut hi = HandleInfo::default();
     if out != 0 && handle_info(out, &mut hi) == 0 && hi.protocol.starts_with(b"pipe\0") {
-        let mut m = Message::new(PIPE_OPEN);
-        let r = call(out, &mut m);
-        let r = if is_err(r) { r } else { m.label };
-        if is_err(r) {
-            mach.out_err = r;
+        if let Err(e) = proto::pipe::open(out) {
+            mach.out_err = e.code;
             mach.out_h = 0;
         }
     }
-    mach.fuel = if req.args[0] == 0 { WASM_FUEL } else { req.args[0] };
+    mach.fuel = if req.args[0] == 0 { proto::wasm::FUEL } else { req.args[0] };
     mach.instantiate(module, b)?;
     let result = (|| {
         if let Some(s) = module.start {

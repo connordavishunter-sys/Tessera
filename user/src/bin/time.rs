@@ -1,9 +1,9 @@
-//! The time service, spoken over `PROTO_TIME`: keeps the time of day and
+//! The time service, spoken over `proto::time::PROTOCOL`: keeps the time of day and
 //! shows dates.
 //!
 //! The kernel reads the CMOS clock once at boot (`SysInfo::rtc_secs`) and
 //! this service counts on from there with the kernel's uptime, to the
-//! nanosecond. SET (which needs `R_TIME_SET`) makes it any i64 of seconds
+//! nanosecond. SET (which needs `proto::time::R_SET`) makes it any i64 of seconds
 //! since 1970, 292 billion BC to 292 billion AD; the clock runs on from
 //! there and wraps from the last second to the first. FORMAT shows any
 //! such second as a date (`abi::time::Date`), PARSE reads one.
@@ -16,6 +16,7 @@
 use abi::time::{Date, parse};
 use core::fmt::Write;
 use ulib::*;
+use ulib::proto::time::{Now, Source};
 
 ulib::entry!(main);
 
@@ -27,7 +28,7 @@ struct Clock {
     secs: i64,
     ns: u64,
     at: u64,
-    from: u64,
+    from: Source,
 }
 
 impl Clock {
@@ -36,9 +37,9 @@ impl Clock {
         sysinfo(&mut si);
         if si.rtc_ns == 0 {
             // No clock: it was 1970 when we booted.
-            Clock { secs: 0, ns: 0, at: 0, from: TIME_FROM_NONE }
+            Clock { secs: 0, ns: 0, at: 0, from: Source::None }
         } else {
-            Clock { secs: si.rtc_secs, ns: 0, at: si.rtc_ns, from: TIME_FROM_RTC }
+            Clock { secs: si.rtc_secs, ns: 0, at: si.rtc_ns, from: Source::Rtc }
         }
     }
 
@@ -48,7 +49,7 @@ impl Clock {
     }
 
     fn set(&mut self, secs: i64) {
-        *self = Clock { secs, ns: 0, at: now_ns(), from: TIME_FROM_SET };
+        *self = Clock { secs, ns: 0, at: now_ns(), from: Source::Set };
     }
 }
 
@@ -72,9 +73,9 @@ fn show(m: &mut Message, secs: i64) {
 }
 
 fn now(clock: &Clock, m: &mut Message) {
-    let (secs, ns) = clock.now();
+    let (secs, nanos) = clock.now();
     m.label = 0;
-    m.args = [secs as u64, ns, clock.from, 0];
+    Now { secs, nanos, source: clock.from }.put(m);
     show(m, secs);
 }
 
@@ -91,17 +92,17 @@ fn main() {
         }
         m.handles = [0, 0];
         match m.label {
-            TIME_NOW => now(&clock, &mut m),
-            TIME_SET => {
+            proto::time::NOW => now(&clock, &mut m),
+            proto::time::SET => {
                 clock.set(m.args[0] as i64);
                 now(&clock, &mut m);
             }
-            TIME_FORMAT => {
+            proto::time::FORMAT => {
                 let secs = m.args[0] as i64;
                 m.label = 0;
                 show(&mut m, secs);
             }
-            TIME_PARSE => {
+            proto::time::PARSE => {
                 let text = core::str::from_utf8(m.bytes()).unwrap_or("\u{0}");
                 match parse(text) {
                     Ok(secs) => {
@@ -115,7 +116,7 @@ fn main() {
                     }
                 }
             }
-            TIME_CRASH => unsafe {
+            proto::time::CRASH => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
             },
             _ => {

@@ -571,7 +571,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `ls [path]`, `cat <path>`, `stat <path>` | list a directory, print a file, show a node's kind, size and inode number. Paths starting with `/disk` are on the disk's volume, other paths starting with `/` from the root, others from the current directory; there is no `..` |
 | `cp <file> <new file>` | copy a file, 256 KiB a call through a memory object, on one volume or between them: `cp /bin/hello.kx /disk/hello.kx`, then `run /disk/hello.kx` after a reboot |
 | `mkdir <path>`, `rm <path>` | make a directory, remove a file or an empty directory |
-| `<command> > <file>`, `<command> >> <file>` | write (or append) any command's output to a file, pipelines included: `ps \| grep recv > procs`, `cat procs \| wc`, `wasm run primes 50 >> out` |
+| `<command> > <file>`, `<command> >> <file>` | write (or append) any command's output to a file, pipelines included: `ps \| grep recv > procs`, `cat procs \| wc`, `wasm run primes 50 >> out`; a write that fails (a full volume: `E_FULL`) is reported |
 | `cd [path]`, `cd +<h>`, `pwd` | change the current directory: a handle to it (writable only if the one it was opened through was); `cd /` goes back to the root; `cd +h` uses a directory handle glaze holds, such as a read-only copy of the root made with `dup fs call grant` |
 | `fs [disk] [compact\|crash\|churn <file> <n>\|fill <file> <KiB>]` | the volume's report (with `disk`, the disk volume's): its size and free segments, the head of the log, the checkpoint and the chunks since, the blocks live, the contents, how the last mount went, and the chunks, checkpoints and cleaning since; `compact` checkpoints and cleans the segments at most half live now; `crash` kills the fs server, which mounts the volume again when it restarts; `churn` overwrites a file `n` times; `fill` writes a file of that size, 256 KiB a call, and reads it back to check it |
 | `wasm [list]` | the WebAssembly modules glaze carries: `hello`, `fib`, `primes`, `traps` (ways to fail) and `ops` (374 integer operations checked against V8's answers) |
@@ -612,7 +612,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 ## Layout
 
 ```
-abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers, protocols
+abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers
+  src/proto/      the protocols, one module each: labels, rights, rules, reply encodings
   src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
   src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings, and
                   the block device's requests with their whitelist (tested on the host)
@@ -656,7 +657,8 @@ kernel/  the microkernel
   src/trace.rs    the IPC trace ring
   src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
-user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and their
+user/    user space: ulib (lib.rs, console.rs, proto.rs: a typed client for each
+         protocol, virtio.rs: virtio devices and their
          split virtqueues; disk.rs: what disk drivers share (the GPT, the kiln partition,
          lent buffers, the disk protocol); heap.rs: the global allocator, abi::heap on
          mem_alloc; arch/x86_64.rs: the syscall instruction, rdtsc, port I/O, the C
@@ -949,9 +951,18 @@ the reply handle, the message fails with `E_NOSPACE` and nothing is copied. A
 minted, copied or passed handle starts its own protocol session in state 0.
 Creating new endpoints at run time comes later.
 
-**Protocols.** Each endpoint has a protocol (constants in `abi`): rules
-saying which label a client may send in which state, whether as a `call` or
-a one-way `send`, which protocol right it needs, and the state it leads to.
+**Protocols.** Each endpoint has a protocol: rules saying which label a
+client may send in which state, whether as a `call` or a one-way `send`,
+which protocol right it needs, and the state it leads to. Each protocol is
+a module of `abi::proto` (`proto::time`, `proto::fs`...) holding its
+labels, rights, states and rule table, and the encoding of its replies
+that carry several values (`time::Now`, `fs::get_stat`), which the server
+and its clients share. `ulib::proto` adds a client function per request,
+so no program builds a request by hand: `proto::time::now(h)` gives the
+time and its date, `proto::fs::open(dir, path)` a handle and what it is.
+Each returns a `proto::Error` when it fails: the kernel's error (`E_DEAD`
+from a dead server) or the server's, with its reason where the protocol
+gives one (a wasm trap, a date that won't parse).
 The kernel checks every message before delivery. A label with no matching
 rule, or sent with the wrong operation, fails with `E_PROTOCOL`, and a
 missing protocol right fails with `E_PERM`; either way the server never
@@ -1225,7 +1236,7 @@ states appear by name, and pauses tracing while it prints so that the
 printing doesn't trace itself.
 
 A server does `recv(service())` followed by `reply`, and a client uses
-`call`. The console uses a *deferred reply* for `CON_READ`: it keeps the
+`call`. The console uses a *deferred reply* for `console::READ`: it keeps the
 reader's reply handle and replies only when a key arrives. Its input
 buffer holds 256 bytes; when it is full, the console leaves serial input in
 the UART instead of dropping it, so QEMU waits, and text pasted faster
@@ -1304,7 +1315,8 @@ The first driver on it is `rng`, for a virtio entropy device (`make test`
 and `make run` add `-device virtio-rng-pci,disable-legacy=on`). Each READ
 gets a queue entry of its own and is answered when the device has filled
 it, so several clients' reads can be in flight at once; one more than the
-queue holds gets `E_FULL`. Its self-test fills the whole queue with one
+queue holds gets `E_FULL`, and a count outside 1 to 192 gets `E_INVAL`
+with the reason. Its self-test fills the whole queue with one
 notify, three rounds over.
 
 **Time.** The kernel reads the CMOS clock once at boot (twice over, until
@@ -1334,7 +1346,7 @@ set, the boot protocol selected and its interrupt endpoint configured, with
 eight report buffers queued. Each report (modifiers and up to six keys) is
 compared with the last: new keys become characters (US layout: shift, caps
 lock, Ctrl-letter as control codes, the keypad), a key held repeats after
-500 ms every 33 ms, and the bytes go to the console as `CON_INPUT`, so
+500 ms every 33 ms, and the bytes go to the console as `console::INPUT`, so
 glaze reads them like PS/2 or serial input. Only a handle with the INPUT
 right may send that, and only the driver has one. Interrupts arrive as MSI
 or MSI-X messages; a controller with neither is polled every 8 ms. Devices plugged in
@@ -1394,7 +1406,7 @@ how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 initial ramdisk's volume (see Spawning tasks), and serves it over the
 block protocol: glaze may read it a 128-byte piece at a time. The `fs`
 server serves the fs protocol. It asks the ramdisk for handles
-to its storage (`BLK_STORAGE`, which only it may, `R_BLK_WRITE`) and maps
+to its storage (`block::STORAGE`, which only it may, `block::R_WRITE`) and maps
 them, so it reads and writes the device as memory, with no message per
 block. The same program runs again as the disk fs (below), with a
 second volume on the disk.
@@ -1459,7 +1471,7 @@ and opens are replayed to it if it died answering them (`UNLINK` and
 `WRITE_MEM`, which carry a handle: the client sends those again). If the
 ramdisk restarts, the fs server still holds its storage: it notices the
 ramdisk's endpoint epoch change and hands the objects to the new ramdisk
-(`BLK_ADOPT`), which serves the same bytes again, so nothing is lost.
+(`block::ADOPT`), which serves the same bytes again, so nothing is lost.
 
 **Disks.** Two drivers serve disks: `nvme` for an NVMe
 controller and `vblk` for a virtio disk. Everything that
@@ -1471,7 +1483,7 @@ this DMA page", what its interrupt looks like, and the first lines of its
 report. Each driver reads the whole disk and writes
 one partition, the first of kiln's own type (`gpt::KILN_DATA`, a GUID made
 for kiln), and nothing else, three times over: the only labels that write
-(`DISK_PART_WRITE`) address that partition in 128-byte pieces and refuse
+(`disk::PART_WRITE`) address that partition in 128-byte pieces and refuse
 a piece past its end; every command the driver sends goes through one
 function that refuses anything `abi::nvme::allowed` doesn't let through
 (Identify, the number of queues, creating and deleting its I/O queue,
@@ -1491,7 +1503,7 @@ theirs. It waits for a command by watching its completion queue; the
 controller also interrupts, by MSI or by MSI-X through the kernel's
 read-only table, and the report counts how many interrupts came. At start
 it prints one line (model, size, partitions, the largest free space);
-`nvme` shows the rest. A client reads any byte range through `DISK_READ`,
+`nvme` shows the rest. A client reads any byte range through `disk::READ`,
 a block at a time (blocks of 512 bytes to 4 KiB, no metadata). If the
 driver dies, the kernel turns the controller's bus mastering off and
 releases it, and the new driver resets it and starts again.
@@ -1509,10 +1521,10 @@ The kiln partition is the disk fs's device. The disk fs holds a handle to
 each driver and mounts the first kiln partition it finds, the virtio
 disk's before the NVMe disk's: a driver that isn't running, or has no
 disk, answers at once, so on the laptop it is the NVMe disk, and under
-QEMU (`make run`, and the tests) the virtio one. `DISK_PART_INFO`, `READ` and
+QEMU (`make run`, and the tests) the virtio one. `disk::PART_INFO`, `READ` and
 `WRITE` take the block protocol's messages, a piece at a time (glaze reads
 the partition with them); the fs program, as the disk fs, which
-alone has the write right (`R_DISK_WRITE`), moves whole blocks (below).
+alone has the write right (`disk::R_WRITE`), moves whole blocks (below).
 Every block is written with Force Unit Access (NVMe) or followed by a flush (virtio): the reply comes when the
 data is on the medium, which is the promise the volume's log needs, and a
 block is written whole or not at all. The volume uses up to the first
@@ -1522,12 +1534,12 @@ glaze shows the volume as `/disk`: its own root handle to the disk fs
 (`diskfs`), next to the ramdisk's (`fs`); init gets one too, read-only (below). Files there survive a reboot, and a
 crash at any moment loses at most the chunk being written. If the driver
 restarts, the disk fs has nothing to do (the disk still holds the volume;
-it says so, `BLK_PERSISTENT`) but lend its buffer again, and a write the
+it says so, `block::PERSISTENT`) but lend its buffer again, and a write the
 driver died doing is replayed to the new one by the kernel.
 
 Pieces of 128 bytes in 192-byte messages would be slow, so the disk fs
 moves whole 4 KiB blocks, through shared memory. It lends the driver a memory object of 16 pages
-(`DISK_PART_BUF`); `DISK_PART_READ_BLOCKS` and `DISK_PART_WRITE_BLOCKS`
+(`disk::PART_BUF`); `disk::PART_READ_BLOCKS` and `disk::PART_WRITE_BLOCKS`
 then name blocks of the partition and of that buffer, and the driver
 copies between the buffer and its DMA page, one command per block (a
 block is written whole or not at all). The buffer is a window onto 16

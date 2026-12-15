@@ -5,6 +5,7 @@
 #![no_main]
 
 use ulib::*;
+use ulib::proto::fs::{self, Stat};
 
 ulib::entry!(main);
 
@@ -157,15 +158,11 @@ fn run(cmdline: &str) {
             Some("get") => match parts.next() {
                 Some(name) => match lookup(name) {
                     Ok((h, p)) => println!("names: '{}' ({}) is in slot {}", name, PROTOCOLS[p as usize].name, h),
-                    Err(e) => println!("names: '{}': {}", name, err_name(e)),
+                    Err(e) => println!("names: '{}': {}", name, e.name()),
                 },
                 None => println!("usage: names get <name>"),
             },
-            Some("crash") => {
-                let mut m = Message::new(NAMES_CRASH);
-                let r = call(handle("names"), &mut m);
-                println!("names crash: {}", err_name(r));
-            }
+            Some("crash") => println!("names crash: {}", proto::outcome(&proto::names::crash(handle("names")))),
             _ => names(),
         },
         "stats" | "uptime" | "mem" => stats(),
@@ -293,14 +290,10 @@ fn pipeline(line: &str) {
     let mut down = output_copy();
     for i in (0..n).rev() {
         let (h, name, args) = stages[i];
-        let mut m = Message::new(PIPE_CONNECT);
-        m.handles[0] = down as u32;
-        m.set_bytes(args.as_bytes());
-        let r = call(h, &mut m);
+        let r = proto::pipe::connect(h, down, args.as_bytes());
         handle_close(down); // the filter has its own copy now
-        let r = if is_err(r) { r } else { m.label };
-        if is_err(r) {
-            println!("pipeline: connecting {}: {}", name, err_name(r));
+        if let Err(e) = r {
+            println!("pipeline: connecting {}: {}", name, e.name());
             return;
         }
         down = if i > 0 { handle_dup(h, R_CALL | R_GRANT) } else { 0 };
@@ -311,11 +304,8 @@ fn pipeline(line: &str) {
     }
 
     let first = stages[0];
-    let mut m = Message::new(PIPE_OPEN);
-    let r = call(first.0, &mut m);
-    let r = if is_err(r) { r } else { m.label };
-    if is_err(r) {
-        println!("pipeline: opening {}: {}", first.1, err_name(r));
+    if let Err(e) = proto::pipe::open(first.0) {
+        println!("pipeline: opening {}: {}", first.1, e.name());
         end_stream(first.0);
         return;
     }
@@ -355,15 +345,15 @@ fn output_copy() -> u64 {
     let mut hi = HandleInfo::default();
     handle_info(out, &mut hi);
     let file = hi.protocol.starts_with(b"fs\0");
-    handle_dup(out, R_CALL | R_GRANT | if file { R_FS_WRITE } else { 0 })
+    handle_dup(out, R_CALL | R_GRANT | if file { proto::fs::R_WRITE } else { 0 })
 }
 
 /// END the stream through `h`; returns the first error.
 fn end_stream(h: u64) -> u64 {
-    let mut m = Message::new(PIPE_END);
-    let r = call(h, &mut m);
-    let r = if is_err(r) { r } else { m.label };
-    if is_err(r) { r } else { 0 }
+    match proto::pipe::end(h) {
+        Ok(()) => 0,
+        Err(e) => e.code,
+    }
 }
 
 fn help() {
@@ -515,7 +505,7 @@ fn ping(n: u64) {
     let mut m = Message::new(0);
     let h = handle("ping");
     for i in 0..n {
-        m.label = PING_ECHO;
+        m.label = proto::ping::ECHO;
         m.args[0] = i;
         let r = call(h, &mut m);
         if is_err(r) || m.label != 0 || m.args[0] != i + 1 {
@@ -577,7 +567,7 @@ fn timeouts() {
     show("recv on my endpoint, 50 ms timeout:", r, t0);
 
     // The ping server takes DROP messages and never replies.
-    m.label = PING_DROP;
+    m.label = proto::ping::DROP;
     let t0 = now_ns();
     let r = call_timeout(handle("ping"), &mut m, 100);
     show("call with no reply, 100 ms timeout:", r, t0);
@@ -587,7 +577,7 @@ fn timeouts() {
     show("recv poll (0 ms):", r, t0);
 
     // The server is fine afterwards; its dropped call doesn't linger.
-    m.label = PING_ECHO;
+    m.label = proto::ping::ECHO;
     m.args[0] = 41;
     let r = call_timeout(handle("ping"), &mut m, 1000);
     println!("ping server still answers: {}", if r == 0 && m.args[0] == 42 { "yes" } else { "no" });
@@ -595,7 +585,7 @@ fn timeouts() {
     // The dropped call was delivered but never answered, so the kernel no
     // longer knows the handle's protocol state. RESET puts it back to idle.
     println!("ping handle after the dropped call: {}", handle_state(handle("ping")));
-    m.label = PING_RESET;
+    m.label = proto::ping::RESET;
     call(handle("ping"), &mut m);
     println!("ping handle after RESET: {}", handle_state(handle("ping")));
 }
@@ -1053,10 +1043,8 @@ fn pci<'a>(mut parts: impl Iterator<Item = &'a str>) {
 /// Power off through the ACPI server (the firmware's \_S5); if it can't,
 /// through the console and the kernel, which know only QEMU's sleep type.
 fn poweroff() {
-    let mut m = Message::new(ACPI_POWEROFF);
-    let r = call_timeout(handle("acpi"), &mut m, 5000);
-    let why = if is_err(r) { r } else { m.label };
-    println!("poweroff: the ACPI server couldn't ({}), asking the kernel", err_name(why));
+    let e = proto::acpi::poweroff(handle("acpi"));
+    println!("poweroff: the ACPI server couldn't ({}), asking the kernel", e.name());
     let r = console::poweroff();
     if r == E_UNSUPPORTED {
         println!("poweroff failed: the kernel knows only QEMU's sleep type");
@@ -1065,99 +1053,66 @@ fn poweroff() {
     }
 }
 
+/// Print a server's report, line by line, with `list` (`usb::list`...).
+/// Whether there was a line; an error from the kernel is printed.
+fn report(name: &str, list: impl Fn(u64) -> proto::Result<proto::Text>) -> bool {
+    for n in 0.. {
+        match list(n) {
+            Ok(line) => println!("{}", line),
+            // The kernel's error, not the server's "past the last line".
+            Err(e) if !e.server => {
+                println!("{}: {}", name, e.name());
+                return true;
+            }
+            Err(_) => return n > 0,
+        }
+    }
+    true
+}
+
 fn acpi(what: Option<&str>) {
+    let h = handle("acpi");
     if what == Some("check") {
-        let mut m = Message::new(ACPI_CHECK);
-        let r = call_timeout(handle("acpi"), &mut m, 5000);
-        if is_err(r) {
-            println!("acpi check: {}", err_name(r));
-        } else {
-            println!("{}{}", core::str::from_utf8(m.bytes()).unwrap_or("?"), if m.label == 0 { "" } else { " (FAILED)" });
+        match proto::acpi::check(h) {
+            Ok(text) => println!("{}", text),
+            Err(e) if !e.why.is_empty() => println!("{} (FAILED)", e.why),
+            Err(e) => println!("acpi check: {}", e.name()),
         }
         return;
     }
-    for n in 0.. {
-        let mut m = Message::new(ACPI_LIST);
-        m.args[0] = n;
-        let r = call_timeout(handle("acpi"), &mut m, 5000);
-        if is_err(r) {
-            println!("acpi: {}", err_name(r));
-            return;
-        }
-        if m.label != 0 {
-            return;
-        }
-        println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?"));
-    }
+    report("acpi", |n| proto::acpi::list(h, n));
 }
 
 fn usb(what: Option<&str>) {
+    let h = handle("usb");
     if what == Some("poke") {
-        let mut m = Message::new(USB_POKE);
-        println!("usb poke: {}", err_name(call_timeout(handle("usb"), &mut m, 10_000)));
+        println!("usb poke: {}", proto::outcome(&proto::usb::poke(h)));
         return;
     }
-    for n in 0.. {
-        let mut m = Message::new(USB_LIST);
-        m.args[0] = n;
-        let r = call_timeout(handle("usb"), &mut m, 5000);
-        if is_err(r) {
-            println!("usb: {}", err_name(r));
-            return;
-        }
-        if m.label != 0 {
-            if n == 0 {
-                println!("usb: no xHCI controllers");
-            }
-            return;
-        }
-        println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?"));
+    if !report("usb", |n| proto::usb::list(h, n)) {
+        println!("usb: no xHCI controllers");
     }
 }
 
-/// `nvme` and `vblk`: a disk driver (`PROTO_DISK`), called `name`, through
+/// `nvme` and `vblk`: a disk driver (`proto::disk::PROTOCOL`), called `name`, through
 /// handle `h`.
 fn disk<'a>(name: &str, h: u64, mut parts: impl Iterator<Item = &'a str>) {
+    use proto::disk;
     match parts.next() {
         None => {
-            for n in 0.. {
-                let mut m = Message::new(DISK_LIST);
-                m.args[0] = n;
-                let r = call_timeout(h, &mut m, 5000);
-                if is_err(r) {
-                    println!("{}: {}", name, err_name(r));
-                    return;
-                }
-                if m.label != 0 {
-                    return;
-                }
-                println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?"));
-            }
+            report(name, |n| disk::list(h, n));
         }
-        Some("crash") => {
-            let mut m = Message::new(DISK_CRASH);
-            println!("{} crash: {}", name, err_name(call_timeout(h, &mut m, 10_000)));
-        }
+        Some("crash") => println!("{} crash: {}", name, proto::outcome(&disk::crash(h))),
         Some("read") => {
             let Some(lba) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
                 println!("usage: {} read <lba>", name);
                 return;
             };
             // Ask for nothing first: the reply says the block size.
-            let read = |at: u64, len: usize, m: &mut Message| {
-                *m = Message::new(DISK_READ);
-                m.args[0] = at;
-                m.args[1] = len as u64;
-                let r = call_timeout(h, m, 5000);
-                if is_err(r) { r } else { m.label }
+            let bs = match disk::read(h, 0, &mut []) {
+                Ok((_, bs)) => bs,
+                Err(e) => return println!("{} read {}: {}", name, lba, e.name()),
             };
-            let mut m = Message::new(0);
-            let r = read(0, 0, &mut m);
-            if is_err(r) {
-                println!("{} read {}: {}", name, lba, err_name(r));
-                return;
-            }
-            let bs = m.args[0];
             // The block in message-sized pieces; at most 512 bytes shown.
             let size = bs.min(512) as usize;
             if bs > 512 {
@@ -1166,14 +1121,11 @@ fn disk<'a>(name: &str, h: u64, mut parts: impl Iterator<Item = &'a str>) {
             let mut block = [0u8; 512];
             let mut got = 0;
             while got < size {
-                let r = read(lba.saturating_mul(bs) + got as u64, size - got, &mut m);
-                if is_err(r) || m.len == 0 {
-                    println!("{} read {}: {}", name, lba, err_name(r));
-                    return;
+                let at = lba.saturating_mul(bs) + got as u64;
+                match disk::read(h, at, &mut block[got..size]) {
+                    Ok((n, _)) if n > 0 => got += n,
+                    r => return println!("{} read {}: {}", name, lba, proto::outcome(&r)),
                 }
-                let b = m.bytes();
-                block[got..got + b.len()].copy_from_slice(b);
-                got += b.len();
             }
             for row in 0..got.div_ceil(16) {
                 let line = &block[row * 16..(row * 16 + 16).min(got)];
@@ -1199,31 +1151,24 @@ fn disk<'a>(name: &str, h: u64, mut parts: impl Iterator<Item = &'a str>) {
                 return;
             };
             // FNV-1a over the blocks' bytes, read in message-sized pieces.
-            let mut m = Message::new(DISK_READ);
-            let r = call_timeout(h, &mut m, 5000);
-            let r = if is_err(r) { r } else { m.label };
-            if is_err(r) {
-                println!("{} sum: {}", name, err_name(r));
-                return;
-            }
-            let bs = m.args[0];
+            let bs = match disk::read(h, 0, &mut []) {
+                Ok((_, bs)) => bs,
+                Err(e) => return println!("{} sum: {}", name, e.name()),
+            };
             let (mut at, end) = (lba.saturating_mul(bs), lba.saturating_add(n).saturating_mul(bs));
             let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
             let t0 = now_ns();
+            let mut buf = [0u8; MSG_DATA];
             while at < end {
-                let mut m = Message::new(DISK_READ);
-                m.args[0] = at;
-                m.args[1] = (end - at) as u64;
-                let r = call_timeout(h, &mut m, 5000);
-                let r = if is_err(r) { r } else { m.label };
-                if is_err(r) || m.len == 0 {
-                    println!("{} sum: block {}: {}", name, at / bs, err_name(r));
-                    return;
-                }
-                for &b in m.bytes() {
+                let want = ((end - at) as usize).min(MSG_DATA);
+                let n = match disk::read(h, at, &mut buf[..want]) {
+                    Ok((n, _)) if n > 0 => n,
+                    r => return println!("{} sum: block {}: {}", name, at / bs, proto::outcome(&r)),
+                };
+                for &b in &buf[..n] {
                     sum = (sum ^ b as u64).wrapping_mul(0x100_0000_01b3);
                 }
-                at += m.len;
+                at += n as u64;
             }
             println!("{} sum: {} blocks from {}: fnv1a {:016x} in {} ms", name, n, lba, sum, ms_since(t0));
         }
@@ -1232,53 +1177,43 @@ fn disk<'a>(name: &str, h: u64, mut parts: impl Iterator<Item = &'a str>) {
 }
 
 fn edu(what: Option<&str>) {
-    let mut m = Message::new(if what == Some("crash") { EDU_CRASH } else { EDU_TEST });
-    let r = call_timeout(handle("edu"), &mut m, 10_000);
+    let h = handle("edu");
     if what == Some("crash") {
-        println!("edu crash: {}", err_name(r));
-        return;
+        return println!("edu crash: {}", proto::outcome(&proto::edu::crash(h)));
     }
-    if is_err(r) {
-        println!("edu: {}", err_name(r));
-        return;
-    }
-    let text = core::str::from_utf8(m.bytes()).unwrap_or("?");
-    if m.label == 0 {
-        println!("edu: ok: {}", text);
-    } else {
-        println!("edu: {}: {}", err_name(m.label), text);
+    match proto::edu::test(h) {
+        Ok(text) => println!("edu: ok: {}", text),
+        Err(e) => println!("edu: {}", e.detail()),
     }
 }
 
 fn rng(what: Option<&str>) {
-    let (label, n) = match what {
-        Some("test") => (RNG_TEST, 0),
-        Some("crash") => (RNG_CRASH, 0),
-        None => (RNG_READ, 32),
+    let h = handle("rng");
+    let n = match what {
+        Some("test") => {
+            return match proto::rng::test(h) {
+                Ok(text) => println!("rng: ok: {}", text),
+                Err(e) => println!("rng test: {}", e.detail()),
+            };
+        }
+        Some("crash") => return println!("rng crash: {}", proto::outcome(&proto::rng::crash(h))),
+        None => 32,
         Some(w) => match w.parse::<u64>() {
-            Ok(n) => (RNG_READ, n),
+            Ok(n) => n,
             Err(_) => return println!("usage: rng [n|test|crash]"),
         },
     };
-    let mut m = Message::new(label);
-    m.args[0] = n;
-    let r = call_timeout(handle("rng"), &mut m, 10_000);
-    let what = what.unwrap_or("32");
-    if is_err(r) {
-        return println!("rng {}: {}", what, err_name(r));
+    let mut buf = [0u8; MSG_DATA];
+    match proto::rng::read(h, n, &mut buf) {
+        Ok(got) => {
+            print!("rng: {} bytes:", got);
+            for b in &buf[..got] {
+                print!(" {:02x}", b);
+            }
+            println!();
+        }
+        Err(e) => println!("rng {}: {}", what.unwrap_or("32"), e.detail()),
     }
-    if m.label != 0 {
-        let text = core::str::from_utf8(m.bytes()).unwrap_or("?");
-        return println!("rng {}: {}{}{}", what, err_name(m.label), if text.is_empty() { "" } else { ": " }, text);
-    }
-    if label == RNG_TEST {
-        return println!("rng: ok: {}", core::str::from_utf8(m.bytes()).unwrap_or("?"));
-    }
-    print!("rng: {} bytes:", m.bytes().len());
-    for b in m.bytes() {
-        print!(" {:02x}", b);
-    }
-    println!();
 }
 
 /// The time service: NOW, FORMAT, PARSE, SET (glaze's handle has the SET
@@ -1297,23 +1232,11 @@ fn time<'a>(parts: impl Iterator<Item = &'a str>) {
         }
     }
     let text = core::str::from_utf8(&text[..len]).unwrap_or("");
-    let ask = |label: u64, args: u64, data: &str, m: &mut Message| -> bool {
-        *m = Message::new(label);
-        m.args[0] = args;
-        m.set_bytes(data.as_bytes());
-        let r = call_timeout(handle("time"), m, 5_000);
-        let r = if is_err(r) { r } else { m.label };
-        if is_err(r) {
-            let why = core::str::from_utf8(m.bytes()).unwrap_or("");
-            let why = if r == m.label && !why.is_empty() { why } else { err_name(r) };
-            println!("time: {}", why);
-        }
-        !is_err(r)
-    };
-    let mut m = Message::new(0);
+    let h = handle("time");
     if text == "crash" {
-        if ask(TIME_CRASH, 0, "", &mut m) {
-            println!("time: it didn't crash");
+        match proto::time::crash(h) {
+            Ok(()) => println!("time: it didn't crash"),
+            Err(e) => println!("time: {}", e),
         }
         return;
     }
@@ -1325,33 +1248,29 @@ fn time<'a>(parts: impl Iterator<Item = &'a str>) {
         None
     } else if let Ok(n) = when.parse::<i64>() {
         Some(n)
-    } else if ask(TIME_PARSE, 0, when, &mut m) {
-        Some(m.args[0] as i64)
     } else {
-        return;
+        match proto::time::parse(h, when) {
+            Ok(t) => Some(t),
+            Err(e) => return println!("time: {}", e),
+        }
     };
-    match (set, secs) {
-        (true, None) => println!("usage: time set <seconds since 1970 | YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD]>"),
-        (true, Some(t)) => {
-            if ask(TIME_SET, t as u64, "", &mut m) {
-                println!("time: set to {} ({})", core::str::from_utf8(m.bytes()).unwrap_or("?"), m.args[0] as i64);
-            }
+    let r = match (set, secs) {
+        (true, None) => {
+            return println!("usage: time set <seconds since 1970 | YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD]>");
         }
-        (false, Some(t)) => {
-            if ask(TIME_FORMAT, t as u64, "", &mut m) {
-                println!("{}: {}", t, core::str::from_utf8(m.bytes()).unwrap_or("?"));
-            }
-        }
-        (false, None) => {
-            if ask(TIME_NOW, 0, "", &mut m) {
-                let from = match m.args[2] {
-                    TIME_FROM_RTC => "from the CMOS clock",
-                    TIME_FROM_SET => "as set",
-                    _ => "no clock: counted from 1970 at boot",
-                };
-                println!("{} ({}, {})", core::str::from_utf8(m.bytes()).unwrap_or("?"), m.args[0] as i64, from);
-            }
-        }
+        (true, Some(t)) => proto::time::set(h, t).map(|(now, date)| println!("time: set to {} ({})", date, now.secs)),
+        (false, Some(t)) => proto::time::format(h, t).map(|date| println!("{}: {}", t, date)),
+        (false, None) => proto::time::now(h).map(|(now, date)| {
+            let from = match now.source {
+                proto::time::Source::Rtc => "from the CMOS clock",
+                proto::time::Source::Set => "as set",
+                proto::time::Source::None => "no clock: counted from 1970 at boot",
+            };
+            println!("{} ({}, {})", date, now.secs, from)
+        }),
+    };
+    if let Err(e) = r {
+        println!("time: {}", e);
     }
 }
 
@@ -1531,24 +1450,16 @@ fn wasm(mut args: core::str::SplitWhitespace) {
     }
 }
 
-fn wasm_simple(label: u64, data: &[u8]) -> (u64, Message) {
-    let mut m = Message::new(label);
-    m.set_bytes(data);
-    let r = call(handle("wasm"), &mut m);
-    (if is_err(r) { r } else { m.label }, m)
-}
-
 /// Send a module to the wasm server: BEGIN, then CHUNKs.
 fn wasm_send(bytes: &[u8]) -> bool {
-    let (r, _) = wasm_simple(WASM_BEGIN, &[]);
-    if is_err(r) {
-        println!("wasm: BEGIN: {}", err_name(r));
+    let h = handle("wasm");
+    if let Err(e) = proto::wasm::begin(h) {
+        println!("wasm: BEGIN: {}", e.name());
         return false;
     }
     for chunk in bytes.chunks(MSG_DATA) {
-        let (r, m) = wasm_simple(WASM_CHUNK, chunk);
-        if is_err(r) {
-            println!("wasm: {}: {}", err_name(r), core::str::from_utf8(m.bytes()).unwrap_or("?"));
+        if let Err(e) = proto::wasm::chunk(h, chunk) {
+            println!("wasm: {}: {}", e.name(), e.why);
             return false;
         }
     }
@@ -1559,45 +1470,43 @@ fn wasm_send(bytes: &[u8]) -> bool {
 /// arguments and `fuel=n`. What the module prints goes to my output (so a
 /// module can feed a pipeline); the result goes to the console.
 fn wasm_call(func: &str, args: core::str::SplitWhitespace) {
-    let mut m = Message::new(WASM_RUN);
-    let mut n = 0;
+    let (mut fuel, mut values, mut n) = (0, [0u64; 3], 0);
     for a in args {
         if let Some(f) = a.strip_prefix("fuel=").and_then(|f| f.parse().ok()) {
-            m.args[0] = f;
+            fuel = f;
         } else if let Ok(v) = a.parse::<i64>() {
             if n == 3 {
                 println!("wasm: at most three arguments");
                 return;
             }
-            m.args[1 + n] = v as u64;
+            values[n] = v as u64;
             n += 1;
         } else {
             println!("wasm: '{}' is not a number", a);
             return;
         }
     }
-    m.set_bytes(func.as_bytes());
     // The server gets a copy of my output handle without POWER or WIRE: it
     // may only write.
     let out = output_copy();
-    if !is_err(out) {
-        m.handles[0] = out as u32;
-    }
-    let r = call(handle("wasm"), &mut m);
+    let r = proto::wasm::run(handle("wasm"), func, &values[..n], fuel, if is_err(out) { 0 } else { out });
     if !is_err(out) {
         handle_close(out);
     }
-    let r = if is_err(r) { r } else { m.label };
     let name = if func.is_empty() { "main" } else { func };
     let mut w = console::Writer::console();
     use core::fmt::Write;
-    if is_err(r) {
-        let _ = writeln!(w, "wasm: {}: {} ({})", name, core::str::from_utf8(m.bytes()).unwrap_or("?"), err_name(r));
-    } else if m.args[2] != 0 {
-        let v = if m.args[3] == 0x7F { m.args[0] as u32 as i32 as i64 } else { m.args[0] as i64 };
-        let _ = writeln!(w, "wasm: {} returned {} ({} instructions)", name, v, m.args[1]);
-    } else {
-        let _ = writeln!(w, "wasm: {} done ({} instructions)", name, m.args[1]);
+    match r {
+        Err(e) => {
+            let _ = writeln!(w, "wasm: {}: {} ({})", name, e.why, e.name());
+        }
+        Ok(proto::wasm::Ran { result: Some((v, ty)), fuel }) => {
+            let v = if ty == 0x7F { v as u32 as i32 as i64 } else { v as i64 };
+            let _ = writeln!(w, "wasm: {} returned {} ({} instructions)", name, v, fuel);
+        }
+        Ok(ran) => {
+            let _ = writeln!(w, "wasm: {} done ({} instructions)", name, ran.fuel);
+        }
     }
     w.flush();
 }
@@ -1606,12 +1515,11 @@ fn wasm_call(func: &str, args: core::str::SplitWhitespace) {
 /// line, and send it to the wasm server as it comes.
 fn wasm_load() {
     console::write(b"(paste the module as base64, then an empty line; ^C cancels)\n");
-    let (r, _) = wasm_simple(WASM_BEGIN, &[]);
-    if is_err(r) {
-        println!("wasm: BEGIN: {}", err_name(r));
+    if let Err(e) = proto::wasm::begin(handle("wasm")) {
+        println!("wasm: BEGIN: {}", e.name());
         return;
     }
-    let mut chunk = Message::new(WASM_CHUNK);
+    let mut chunk = Chunk { data: [0; MSG_DATA], len: 0 };
     let (mut acc, mut nbits, mut total) = (0u32, 0, 0usize);
     let mut last_newline = true;
     let mut buf = [0u8; 32];
@@ -1645,9 +1553,9 @@ fn wasm_load() {
                 if failed {
                     continue; // read the rest of the paste, but send nothing
                 }
-                chunk.data[chunk.len as usize] = (acc >> nbits) as u8;
+                chunk.data[chunk.len] = (acc >> nbits) as u8;
                 chunk.len += 1;
-                if chunk.len as usize == MSG_DATA {
+                if chunk.len == MSG_DATA {
                     failed = !wasm_chunk(&mut chunk);
                 }
             }
@@ -1661,14 +1569,19 @@ fn wasm_load() {
     }
 }
 
-fn wasm_chunk(chunk: &mut Message) -> bool {
-    let r = call(handle("wasm"), chunk);
-    let r = if is_err(r) { r } else { chunk.label };
-    if is_err(r) {
-        println!("wasm: {}: {}", err_name(r), core::str::from_utf8(chunk.bytes()).unwrap_or("?"));
+/// Bytes of a module on their way to the wasm server.
+struct Chunk {
+    data: [u8; MSG_DATA],
+    len: usize,
+}
+
+fn wasm_chunk(chunk: &mut Chunk) -> bool {
+    let r = proto::wasm::chunk(handle("wasm"), &chunk.data[..chunk.len]);
+    chunk.len = 0;
+    if let Err(e) = &r {
+        println!("wasm: {}: {}", e.name(), e.why);
     }
-    *chunk = Message::new(WASM_CHUNK);
-    !is_err(r)
+    r.is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1684,8 +1597,6 @@ static CWD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0
 static CWD_OPENED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Its path, for `pwd` (the fs server keeps none: a handle is all there is).
 static mut CWD_PATH: ([u8; 128], usize) = ([0; 128], 0);
-
-const FS_MS: u64 = 10_000;
 
 fn cwd() -> u64 {
     match CWD.load(core::sync::atomic::Ordering::Relaxed) {
@@ -1710,26 +1621,15 @@ fn resolve(path: &str) -> (u64, &str) {
     }
 }
 
-/// Call the fs through `h`; the reply, or the error.
-fn fs_call(h: u64, label: u64, arg: u64, data: &[u8]) -> Result<Message, u64> {
-    let mut m = Message::new(label);
-    m.args[0] = arg;
-    m.set_bytes(data);
-    let r = call_timeout(h, &mut m, FS_MS);
-    let r = if is_err(r) { r } else { m.label };
-    if is_err(r) { Err(r) } else { Ok(m) }
-}
-
-/// Open `path`: a new handle in my table (close it when done), and STAT's
-/// answer.
-fn open(path: &str, rw: bool, flags: u64) -> Result<(u64, Message), u64> {
+/// Open `path`: a new handle in my table (close it when done), and what
+/// it is.
+fn open(path: &str, rw: bool, flags: u64) -> proto::Result<(u64, Stat)> {
     let (h, rest) = resolve(path);
-    let m = fs_call(h, if rw { FS_OPEN_RW } else { FS_OPEN }, flags, rest.as_bytes())?;
-    Ok((m.handles[0] as u64, m))
+    if rw { fs::open_rw(h, rest, flags) } else { fs::open(h, rest) }
 }
 
-fn fs_err(cmd: &str, path: &str, e: u64) {
-    println!("{}: {}: {}", cmd, path, err_name(e));
+fn fs_err(cmd: &str, path: &str, e: proto::Error) {
+    println!("{}: {}: {}", cmd, path, e.name());
 }
 
 /// `cmd > file`, `cmd >> file`: the command's output goes to the file.
@@ -1742,7 +1642,7 @@ fn redirect(line: &str) {
         println!("usage: <command> > <file>  or  <command> >> <file>");
         return;
     }
-    let flags = FS_CREATE | if append { 0 } else { FS_TRUNC };
+    let flags = fs::CREATE | if append { 0 } else { fs::TRUNC };
     let (h, _) = match open(path, true, flags) {
         Ok(x) => x,
         Err(e) => return fs_err(">", path, e),
@@ -1753,7 +1653,7 @@ fn redirect(line: &str) {
     console::set_output(prev);
     handle_close(h);
     if err != 0 {
-        fs_err(">", path, err);
+        fs_err(">", path, proto::Error::new(err));
     }
 }
 
@@ -1762,23 +1662,24 @@ fn cat_file(path: &str) {
         Ok(x) => x,
         Err(e) => return fs_err("cat", path, e),
     };
-    if st.args[0] != abi::fs::KIND_FILE as u64 {
+    if st.kind != abi::fs::KIND_FILE {
         handle_close(h);
-        return fs_err("cat", path, E_INVAL);
+        return fs_err("cat", path, proto::Error::new(E_INVAL));
     }
     let mut off = 0;
     let mut last = b'\n';
+    let mut buf = [0u8; MSG_DATA];
     loop {
-        match fs_call(h, FS_READ, off, b"") {
-            Ok(m) if m.len == 0 => break,
-            Ok(m) => {
-                last = m.bytes()[m.bytes().len() - 1];
+        match fs::read(h, off, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                last = buf[n - 1];
                 // Through my output, so `cat f | upper` and `cat a > b` work.
-                let r = console::write_to(console::output(), m.bytes());
+                let r = console::write_to(console::output(), &buf[..n]);
                 if is_err(r) {
                     break; // the pipeline or file reports it
                 }
-                off += m.len;
+                off += n as u64;
             }
             Err(e) => {
                 fs_err("cat", path, e);
@@ -1797,9 +1698,9 @@ fn ls(path: &str) {
         (cwd(), false)
     } else {
         match open(path, false, 0) {
-            Ok((h, st)) if st.args[0] == abi::fs::KIND_DIR as u64 => (h, true),
+            Ok((h, st)) if st.kind == abi::fs::KIND_DIR => (h, true),
             Ok((h, st)) => {
-                println!("{:>8}  {}", st.args[1], path);
+                println!("{:>8}  {}", st.size, path);
                 handle_close(h);
                 return;
             }
@@ -1807,16 +1708,15 @@ fn ls(path: &str) {
         }
     };
     for i in 0.. {
-        match fs_call(h, FS_LIST, i, b"") {
-            Ok(m) => {
-                let name = core::str::from_utf8(m.bytes()).unwrap_or("?");
-                if m.args[0] == abi::fs::KIND_DIR as u64 {
+        match fs::list(h, i) {
+            Ok((st, name)) => {
+                if st.kind == abi::fs::KIND_DIR {
                     println!("{:>8}  {}/", "dir", name);
                 } else {
-                    println!("{:>8}  {}", m.args[1], name);
+                    println!("{:>8}  {}", st.size, name);
                 }
             }
-            Err(E_NOENT) => break,
+            Err(e) if e.code == E_NOENT => break,
             Err(e) => {
                 fs_err("ls", path, e);
                 break;
@@ -1830,12 +1730,12 @@ fn ls(path: &str) {
 
 fn stat(path: &str) {
     let (h, rest) = resolve(path);
-    match fs_call(h, FS_OPEN, 0, rest.as_bytes()) {
-        Ok(m) => {
-            handle_close(m.handles[0] as u64);
-            let kind = if m.args[0] == abi::fs::KIND_DIR as u64 { "directory" } else { "file" };
-            let unit = if m.args[0] == abi::fs::KIND_DIR as u64 { "entries" } else { "bytes" };
-            println!("{}: {}, {} {}, inode {}", if path.is_empty() { "." } else { path }, kind, m.args[1], unit, m.args[2]);
+    match fs::open(h, rest) {
+        Ok((f, st)) => {
+            handle_close(f);
+            let dir = st.kind == abi::fs::KIND_DIR;
+            let (kind, unit) = if dir { ("directory", "entries") } else { ("file", "bytes") };
+            println!("{}: {}, {} {}, inode {}", if path.is_empty() { "." } else { path }, kind, st.size, unit, st.ino);
         }
         Err(e) => fs_err("stat", path, e),
     }
@@ -1853,11 +1753,11 @@ fn cp(from: &str, to: &str) {
         Ok(x) => x,
         Err(e) => return fs_err("cp", from, e),
     };
-    if st.args[0] != abi::fs::KIND_FILE as u64 {
+    if st.kind != abi::fs::KIND_FILE {
         handle_close(src);
-        return fs_err("cp", from, E_INVAL);
+        return fs_err("cp", from, proto::Error::new(E_INVAL));
     }
-    let (dst, _) = match open(to, true, FS_CREATE | FS_TRUNC) {
+    let (dst, _) = match open(to, true, fs::CREATE | fs::TRUNC) {
         Ok(x) => x,
         Err(e) => {
             handle_close(src);
@@ -1866,12 +1766,12 @@ fn cp(from: &str, to: &str) {
     };
     let mut off = 0;
     let r = loop {
-        let n = match bulk.call(src, FS_READ_MEM, off, BULK) {
+        let n = match fs::read_mem(src, off, BULK, bulk.h, 0) {
             Ok(0) => break Ok(()),
             Ok(n) => n,
             Err(e) => break Err((from, e)),
         };
-        if let Err(e) = bulk.call(dst, FS_WRITE_MEM, off, n) {
+        if let Err(e) = fs::write_mem(dst, off, n, bulk.h, 0) {
             break Err((to, e));
         }
         off += n;
@@ -1885,7 +1785,7 @@ fn cp(from: &str, to: &str) {
 }
 
 fn mkdir(path: &str) {
-    match open(path, true, FS_CREATE | FS_DIR) {
+    match open(path, true, fs::CREATE | fs::DIR) {
         Ok((h, _)) => {
             handle_close(h);
         }
@@ -1895,7 +1795,7 @@ fn mkdir(path: &str) {
 
 fn rm(path: &str) {
     let (h, rest) = resolve(path);
-    if let Err(e) = fs_call(h, FS_UNLINK, 0, rest.as_bytes()) {
+    if let Err(e) = fs::unlink(h, rest) {
         fs_err("rm", path, e);
     }
 }
@@ -1926,24 +1826,24 @@ fn cd(path: &str) {
         return set_cwd(handle("fs"), false, b"");
     }
     if let Some(slot) = path.strip_prefix('+').and_then(slot_arg) {
-        return match fs_call(slot, FS_STAT, 0, b"") {
-            Ok(m) if m.args[0] == abi::fs::KIND_DIR as u64 => {
+        return match fs::stat(slot) {
+            Ok(st) if st.kind == abi::fs::KIND_DIR => {
                 let mut label = [0u8; 16];
                 let mut w = Buf { b: &mut label, n: 0 };
                 let _ = core::fmt::Write::write_fmt(&mut w, format_args!("<slot {}>", slot));
                 let n = w.n;
                 set_cwd(slot, false, &label[..n]);
             }
-            Ok(_) => fs_err("cd", path, E_INVAL),
+            Ok(_) => fs_err("cd", path, proto::Error::new(E_INVAL)),
             Err(e) => fs_err("cd", path, e),
         };
     }
     let mut hi = HandleInfo::default();
     let (from, _) = resolve(path);
     handle_info(from, &mut hi);
-    let rw = hi.rights & R_FS_WRITE != 0;
+    let rw = hi.rights & fs::R_WRITE != 0;
     match open(path, rw, 0) {
-        Ok((h, st)) if st.args[0] == abi::fs::KIND_DIR as u64 => {
+        Ok((h, st)) if st.kind == abi::fs::KIND_DIR => {
             // The new path: absolute, or the current one plus this.
             let mut buf = [0u8; 128];
             let mut w = Buf { b: &mut buf, n: 0 };
@@ -1958,7 +1858,7 @@ fn cd(path: &str) {
         }
         Ok((h, _)) => {
             handle_close(h);
-            fs_err("cd", path, E_INVAL);
+            fs_err("cd", path, proto::Error::new(E_INVAL));
         }
         Err(e) => fs_err("cd", path, e),
     }
@@ -1995,30 +1895,27 @@ fn fs_cmd(mut parts: core::str::SplitWhitespace) {
     match sub {
         None => {
             for i in 0.. {
-                match fs_call(root, FS_INFO, i, b"") {
-                    Ok(m) => println!("{}", core::str::from_utf8(m.bytes()).unwrap_or("?")),
-                    Err(E_NOENT) => break,
+                match fs::info(root, i) {
+                    Ok(line) => println!("{}", line),
+                    Err(e) if e.code == E_NOENT => break,
                     Err(e) => {
-                        println!("{}: {}", name, err_name(e));
+                        println!("{}: {}", name, e.name());
                         break;
                     }
                 }
             }
         }
-        Some("compact") => match fs_call(root, FS_COMPACT, 0, b"") {
-            Ok(m) => println!("{} compact: cleaned {} segments; {} of {} free", name, m.args[0], m.args[1], m.args[2]),
-            Err(e) => println!("{} compact: {}", name, err_name(e)),
+        Some("compact") => match fs::compact(root) {
+            Ok(c) => println!("{} compact: cleaned {} segments; {} of {} free", name, c.cleaned, c.free, c.total),
+            Err(e) => println!("{} compact: {}", name, e.name()),
         },
-        Some("crash") => {
-            let r = fs_call(root, FS_CRASH, 0, b"");
-            println!("{} crash: {}", name, err_name(r.err().unwrap_or(0)));
-        }
+        Some("crash") => println!("{} crash: {}", name, proto::outcome(&fs::crash(root))),
         Some("churn") => {
             let (Some(path), Some(n)) = (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) else {
                 println!("usage: {} churn <file> <times>", name);
                 return;
             };
-            let (h, _) = match open(path, true, FS_CREATE) {
+            let (h, _) = match open(path, true, fs::CREATE) {
                 Ok(x) => x,
                 Err(e) => return fs_err("fs churn", path, e),
             };
@@ -2030,8 +1927,8 @@ fn fs_cmd(mut parts: core::str::SplitWhitespace) {
             for i in 0..n {
                 let mut w = Buf { b: &mut line, n: 0 };
                 let _ = core::fmt::Write::write_fmt(&mut w, format_args!("pass {:>8} of {:>8}", i + 1, n));
-                if let Err(e) = fs_call(h, FS_WRITE, 0, &line) {
-                    println!("fs churn: pass {}: {}", i + 1, err_name(e));
+                if let Err(e) = fs::write(h, 0, &line) {
+                    println!("fs churn: pass {}: {}", i + 1, e.name());
                     break;
                 }
             }
@@ -2082,17 +1979,6 @@ impl Bulk {
     fn buf(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, BULK as usize) }
     }
-
-    /// READ_MEM or WRITE_MEM through `h`: `len` bytes at file offset
-    /// `off`, at the start of the buffer; returns the bytes moved.
-    fn call(&self, h: u64, label: u64, off: u64, len: u64) -> Result<u64, u64> {
-        let mut m = Message::new(label);
-        m.args = [off, len, 0, 0];
-        m.handles[0] = self.h as u32;
-        let r = call_timeout(h, &mut m, FS_MS);
-        let r = if is_err(r) { r } else { m.label };
-        if is_err(r) { Err(r) } else { Ok(m.args[0]) }
-    }
 }
 
 impl Drop for Bulk {
@@ -2109,7 +1995,7 @@ fn fill(path: &str, size: u64) {
         Ok(b) => b,
         Err(e) => return println!("fs fill: no buffer: {}", err_name(e)),
     };
-    let (h, _) = match open(path, true, FS_CREATE | FS_TRUNC) {
+    let (h, _) = match open(path, true, fs::CREATE | fs::TRUNC) {
         Ok(x) => x,
         Err(e) => return fs_err("fs fill", path, e),
     };
@@ -2121,8 +2007,8 @@ fn fill(path: &str, size: u64) {
         for (i, b) in bulk.buf()[..n as usize].iter_mut().enumerate() {
             *b = fill_byte(at + i as u64);
         }
-        if let Err(e) = bulk.call(h, FS_WRITE_MEM, at, n) {
-            println!("fs fill: {} at byte {}: {}", path, at, err_name(e));
+        if let Err(e) = fs::write_mem(h, at, n, bulk.h, 0) {
+            println!("fs fill: {} at byte {}: {}", path, at, e.name());
             failed = true;
         }
         at += n;
@@ -2130,8 +2016,8 @@ fn fill(path: &str, size: u64) {
     let (wrote, t1) = (ms_since(t0), now_ns());
     let mut at = 0;
     while at < size && !failed {
-        match bulk.call(h, FS_READ_MEM, at, BULK) {
-            Err(e) => println!("fs fill: reading {} at byte {}: {}", path, at, err_name(e)),
+        match fs::read_mem(h, at, BULK, bulk.h, 0) {
+            Err(e) => println!("fs fill: reading {} at byte {}: {}", path, at, e.name()),
             Ok(0) => println!("fs fill: {} ends at byte {}", path, at),
             Ok(n) => match bulk.buf()[..n as usize].iter().enumerate().position(|(i, &b)| b != fill_byte(at + i as u64)) {
                 Some(i) => println!("fs fill: {} KiB written, but reading back differs at byte {}", size / 1024, at + i as u64),
@@ -2277,7 +2163,7 @@ fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
             handle_close(ep);
             return println!("serve: {}", err_name(client));
         }
-        if !valid_service_name(sname.as_bytes()) {
+        if !proto::names::valid_service_name(sname.as_bytes()) {
             handle_close(ep);
             handle_close(client);
             return println!("serve: '{}' is not a valid name", sname);
@@ -2322,14 +2208,10 @@ fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
         return;
     }
     if client != 0 {
-        let mut m = Message::new(NAMES_REGISTER);
-        m.set_bytes(svc.as_bytes());
-        m.handles[0] = client as u32;
-        let r = call(handle("names"), &mut m);
-        let r = if is_err(r) { r } else { m.label };
+        let r = proto::names::register(handle("names"), svc, client);
         handle_close(client); // the name server has its own copy
-        if is_err(r) {
-            println!("serve: registering '{}': {}", svc, err_name(r));
+        if let Err(e) = r {
+            println!("serve: registering '{}': {}", svc, e.name());
         }
     }
     let mut hi = HandleInfo::default();
@@ -2423,33 +2305,21 @@ fn kill_job(j: u64) {
 }
 
 /// Look `name` up in the name server: a handle to it, and its protocol.
-fn lookup(name: &str) -> Result<(u64, u64), u64> {
-    let mut m = Message::new(NAMES_LOOKUP);
-    m.set_bytes(name.as_bytes());
-    let r = call(handle("names"), &mut m);
-    let r = if is_err(r) { r } else { m.label };
-    if is_err(r) {
-        return Err(r);
-    }
-    Ok((m.handles[0] as u64, m.args[0].min(PROTOCOLS.len() as u64 - 1)))
+fn lookup(name: &str) -> proto::Result<(u64, u64)> {
+    let (h, p) = proto::names::lookup(handle("names"), name)?;
+    Ok((h, p.min(PROTOCOLS.len() as u64 - 1)))
 }
 
 fn names() {
     let mut i = 0;
     loop {
-        let mut m = Message::new(NAMES_LIST);
-        m.args[0] = i;
-        let r = call(handle("names"), &mut m);
-        let r = if is_err(r) { r } else { m.label };
-        if r == E_NOENT {
-            break;
-        }
-        if is_err(r) {
-            println!("names: {}", err_name(r));
-            return;
-        }
-        let proto = PROTOCOLS.get(m.args[1] as usize).map_or("?", |p| p.name);
-        println!(" {:<16} {}", core::str::from_utf8(m.bytes()).unwrap_or("?"), proto);
+        let (name, p) = match proto::names::list(handle("names"), i) {
+            Ok(x) => x,
+            Err(e) if e.code == E_NOENT => break,
+            Err(e) => return println!("names: {}", e.name()),
+        };
+        let proto = PROTOCOLS.get(p as usize).map_or("?", |p| p.name);
+        println!(" {:<16} {}", name, proto);
         i += 1;
     }
     if i == 0 {

@@ -1,7 +1,7 @@
 //! Client side of the console server protocol, plus `print!`/`println!`.
 //!
 //! `print!` writes to the task's output: the console, unless `set_output`
-//! points it at another handle that takes WRITE (`PIPE_DATA`), such as the
+//! points it at another handle that takes WRITE (`proto::pipe::DATA`), such as the
 //! first stage of a pipeline.
 
 use crate::*;
@@ -36,14 +36,19 @@ pub fn output() -> u64 {
     OUTPUT.load(Ordering::Relaxed)
 }
 
-/// The first error a `print!` got since `set_output` (0 if none).
+/// The first error a write to `output()` got since `set_output` (0 if
+/// none): `print!`'s, or `write_to(output(), ..)`'s.
 pub fn output_error() -> u64 {
     OUTPUT_ERR.load(Ordering::Relaxed)
 }
 
-fn simple(label: u64) -> u64 {
-    let mut m = Message::new(label);
-    call(handle(), &mut m)
+/// Note the first error of a write through `h` for `output_error`, if
+/// `h` is where output goes now and isn't my console (whose errors
+/// nobody could be told of).
+fn output_failed(h: u64, err: u64) {
+    if h == output() && h != handle() {
+        let _ = OUTPUT_ERR.compare_exchange(0, err, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 pub fn write(bytes: &[u8]) {
@@ -54,11 +59,9 @@ pub fn write(bytes: &[u8]) {
 /// Returns 0, or the first error.
 pub fn write_to(h: u64, bytes: &[u8]) -> u64 {
     for chunk in bytes.chunks(MSG_DATA) {
-        let mut m = Message::new(CON_WRITE);
-        m.set_bytes(chunk);
-        let r = call(h, &mut m);
-        if is_err(r) {
-            return r;
+        if let Err(e) = proto::console::write(h, chunk) {
+            output_failed(h, e.code);
+            return e.code;
         }
     }
     0
@@ -66,33 +69,20 @@ pub fn write_to(h: u64, bytes: &[u8]) -> u64 {
 
 /// Block until at least one byte of input is available; returns the count.
 pub fn read(buf: &mut [u8]) -> usize {
-    let mut m = Message::new(CON_READ);
-    m.args[0] = buf.len() as u64;
-    if is_err(call(handle(), &mut m)) || is_err(m.label) {
-        return 0;
-    }
-    let b = m.bytes();
-    let n = b.len().min(buf.len());
-    buf[..n].copy_from_slice(&b[..n]);
-    n
+    proto::console::read(handle(), buf).unwrap_or(0)
 }
 
 pub fn clear() {
-    simple(CON_CLEAR);
+    let _ = proto::console::clear(handle());
 }
 /// Reset the machine. Returns only if that failed, with the reason.
 pub fn reboot() -> u64 {
-    power_call(CON_REBOOT)
+    proto::console::reboot(handle()).code
 }
 /// Power off. Returns only if that failed, with the reason (E_UNSUPPORTED:
 /// the kernel doesn't know how on this machine yet).
 pub fn poweroff() -> u64 {
-    power_call(CON_POWEROFF)
-}
-fn power_call(label: u64) -> u64 {
-    let mut m = Message::new(label);
-    let r = call(handle(), &mut m);
-    if is_err(r) { r } else { m.label }
+    proto::console::poweroff(handle()).code
 }
 
 /// Buffers formatted output into one message, flushing when full.
@@ -104,20 +94,18 @@ pub struct Writer {
 impl Writer {
     /// Writes to the task's output (see `set_output`).
     pub fn new() -> Self {
-        Writer { h: OUTPUT.load(Ordering::Relaxed), m: Message::new(CON_WRITE) }
+        Writer { h: OUTPUT.load(Ordering::Relaxed), m: Message::new(proto::console::WRITE) }
     }
     /// Writes to the console whatever the output is (for echoing input).
     pub fn console() -> Self {
-        Writer { h: handle(), m: Message::new(CON_WRITE) }
+        Writer { h: handle(), m: Message::new(proto::console::WRITE) }
     }
     pub fn flush(&mut self) {
         if self.m.len > 0 {
-            let r = call(self.h, &mut self.m);
-            let r = if is_err(r) { r } else { self.m.label };
-            if is_err(r) && self.h != handle() {
-                let _ = OUTPUT_ERR.compare_exchange(0, r, Ordering::Relaxed, Ordering::Relaxed);
+            if let Err(e) = proto::console::write(self.h, self.m.bytes()) {
+                output_failed(self.h, e.code);
             }
-            self.m = Message::new(CON_WRITE);
+            self.m.len = 0;
         }
     }
 }

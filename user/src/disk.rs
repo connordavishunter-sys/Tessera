@@ -4,7 +4,7 @@
 //! disk and a page of DMA memory, and say what the device is), and this
 //! does the rest: the GUID partition table, finding the kiln data
 //! partition, the buffers clients lend, the report, and serving
-//! `PROTO_DISK`.
+//! `proto::disk::PROTOCOL`.
 //!
 //! What may be written is decided here once: the kiln data partition's
 //! blocks, as a `Range` the device is handed with every write. The only
@@ -181,24 +181,24 @@ impl<D: Device> Disk<D> {
         }
     }
 
-    /// The kiln partition's size in whole `DISK_BLOCK`s.
+    /// The kiln partition's size in whole `proto::disk::BLOCK`s.
     fn part_blocks(&self) -> u64 {
-        self.kiln.map_or(0, |(w, _)| (w.last - w.first + 1) * self.dev.block_size() / DISK_BLOCK as u64)
+        self.kiln.map_or(0, |(w, _)| (w.last - w.first + 1) * self.dev.block_size() / proto::disk::BLOCK as u64)
     }
 
     /// Move block `block` of the kiln partition between the disk and the
-    /// `DISK_BLOCK` bytes at `mem` (a lent buffer), through `buf`: one
+    /// `proto::disk::BLOCK` bytes at `mem` (a lent buffer), through `buf`: one
     /// command for the whole block, so a write lands whole or not at all.
     fn part_block(&mut self, block: u64, mem: *mut u8, write: bool) -> u64 {
         let Some((w, _)) = self.kiln else { return E_NOENT };
         if block >= self.part_blocks() {
             return E_INVAL;
         }
-        let per = (DISK_BLOCK as u64 / self.dev.block_size()) as u32;
+        let per = (proto::disk::BLOCK as u64 / self.dev.block_size()) as u32;
         let lba = w.first + block * per as u64;
         self.cached = None; // buf will hold several blocks, or a half-written one
         if write {
-            unsafe { core::ptr::copy_nonoverlapping(mem, self.buf.va as *mut u8, DISK_BLOCK) };
+            unsafe { core::ptr::copy_nonoverlapping(mem, self.buf.va as *mut u8, proto::disk::BLOCK) };
         }
         match self.dev.transfer(lba, per, self.buf.pa, write, write.then_some(w)) {
             Ok(()) => {
@@ -206,7 +206,7 @@ impl<D: Device> Disk<D> {
                     self.writes += per as u64;
                 } else {
                     self.reads += per as u64;
-                    unsafe { core::ptr::copy_nonoverlapping(self.buf.va as *const u8, mem, DISK_BLOCK) };
+                    unsafe { core::ptr::copy_nonoverlapping(self.buf.va as *const u8, mem, proto::disk::BLOCK) };
                 }
                 0
             }
@@ -478,7 +478,7 @@ pub fn report<D: Device>(state: &State<D>, mut n: usize, out: &mut Line) -> bool
     found
 }
 
-/// A buffer a client lent (`DISK_PART_BUF`), mapped here, for its badge.
+/// A buffer a client lent (`proto::disk::PART_BUF`), mapped here, for its badge.
 #[derive(Clone, Copy)]
 struct Lent {
     badge: u64,
@@ -499,7 +499,7 @@ fn lend(lent: &mut [Lent; MAX_LENT], badge: u64, h: u64) -> u64 {
     if h == 0 || handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY {
         return E_BADHANDLE;
     }
-    if hi.rights & R_MEM_WRITE == 0 || hi.badge == 0 || hi.badge > DISK_BUF_PAGES {
+    if hi.rights & R_MEM_WRITE == 0 || hi.badge == 0 || hi.badge > proto::disk::BUF_PAGES {
         return E_INVAL; // reads write into it
     }
     let slot = match lent.iter().position(|l| l.va != 0 && l.badge == badge) {
@@ -516,12 +516,12 @@ fn lend(lent: &mut [Lent; MAX_LENT], badge: u64, h: u64) -> u64 {
     if lent[slot].va != 0 {
         mem_unmap(lent[slot].va);
     }
-    let blocks = hi.badge * 4096 / DISK_BLOCK as u64;
+    let blocks = hi.badge * 4096 / proto::disk::BLOCK as u64;
     lent[slot] = Lent { badge, va, blocks };
     blocks
 }
 
-/// Print the one line at boot, then serve `PROTO_DISK` on `service()` for
+/// Print the one line at boot, then serve `proto::disk::PROTOCOL` on `service()` for
 /// good.
 pub fn serve<D: Device>(mut state: State<D>) -> ! {
     let mut line = Line::new();
@@ -542,17 +542,17 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
             continue;
         }
         // Lending maps the handle, so it comes before they are closed.
-        let lent_now = (m.label == DISK_PART_BUF).then(|| lend(&mut lent, m.badge, m.handles[0] as u64));
+        let lent_now = (m.label == proto::disk::PART_BUF).then(|| lend(&mut lent, m.badge, m.handles[0] as u64));
         for &h in m.handles.iter().filter(|&&h| h != 0) {
             handle_close(h as u64); // a lent buffer stays mapped
         }
         m.handles = [0, 0];
         m.label = match m.label {
-            DISK_CRASH => unsafe {
+            proto::disk::CRASH => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
                 0
             },
-            DISK_LIST => {
+            proto::disk::LIST => {
                 let mut line = Line::new();
                 if report(&state, m.args[0] as usize, &mut line) {
                     m.data = line.buf;
@@ -563,17 +563,18 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
                     E_INVAL
                 }
             }
-            DISK_PART_INFO => match state.as_mut() {
+            proto::disk::PART_INFO => match state.as_mut() {
                 Err(_) => E_UNSUPPORTED,
                 Ok(c) => match c.kiln {
                     None => E_NOENT,
                     Some((_, n)) => {
-                        m.args = [c.part_pieces(), PIECE as u64, BLK_PERSISTENT, n as u64];
+                        let info = proto::block::Info { pieces: c.part_pieces(), piece_size: PIECE as u64, flags: proto::block::PERSISTENT };
+                        proto::disk::PartInfo { info, partition: n as u64 }.put(&mut m);
                         0
                     }
                 },
             },
-            DISK_PART_BUF => match lent_now {
+            proto::disk::PART_BUF => match lent_now {
                 Some(r) if !is_err(r) => {
                     m.args[0] = r;
                     0
@@ -581,10 +582,10 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
                 Some(e) => e,
                 None => E_INVAL,
             },
-            DISK_PART_READ_BLOCKS | DISK_PART_WRITE_BLOCKS => match state.as_mut() {
+            proto::disk::PART_READ_BLOCKS | proto::disk::PART_WRITE_BLOCKS => match state.as_mut() {
                 Err(_) => E_UNSUPPORTED,
                 Ok(c) => {
-                    let write = m.label == DISK_PART_WRITE_BLOCKS;
+                    let write = m.label == proto::disk::PART_WRITE_BLOCKS;
                     m.len = 0;
                     match lent.iter().find(|l| l.va != 0 && l.badge == m.badge) {
                         None => E_BADHANDLE,
@@ -596,7 +597,7 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
                             } else {
                                 let mut r = 0;
                                 for i in 0..n {
-                                    let mem = (l.va + (at + i) * DISK_BLOCK as u64) as *mut u8;
+                                    let mem = (l.va + (at + i) * proto::disk::BLOCK as u64) as *mut u8;
                                     r = c.part_block(first + i, mem, write);
                                     if r != 0 {
                                         break;
@@ -608,7 +609,7 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
                     }
                 }
             },
-            DISK_PART_READ => match state.as_mut() {
+            proto::disk::PART_READ => match state.as_mut() {
                 Err(_) => E_UNSUPPORTED,
                 Ok(c) => {
                     let mut piece = [0u8; PIECE];
@@ -620,7 +621,7 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
                     r
                 }
             },
-            DISK_PART_WRITE => match state.as_mut() {
+            proto::disk::PART_WRITE => match state.as_mut() {
                 Err(_) => E_UNSUPPORTED,
                 Ok(c) => {
                     let r = c.part_write(m.args[0], m.bytes());
@@ -628,7 +629,7 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
                     r
                 }
             },
-            DISK_READ => match state.as_mut() {
+            proto::disk::READ => match state.as_mut() {
                 Err(_) => {
                     m.len = 0;
                     E_UNSUPPORTED

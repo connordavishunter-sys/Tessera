@@ -2,7 +2,7 @@
 //! first driver on `ulib::virtio`: one queue, into which the driver puts
 //! buffers for the device to fill with random bytes.
 //!
-//! Speaks `PROTO_RNG`. READ requests go to the device as they come, up to
+//! Speaks `proto::rng::PROTOCOL`. READ requests go to the device as they come, up to
 //! one per queue entry; each is answered when the device's interrupt says
 //! its buffer is full, so several clients' reads can be in flight at once.
 //! TEST fills the whole queue at once, several rounds (more entries than
@@ -237,21 +237,27 @@ fn main() {
             continue; // an interrupt nobody waited for
         }
         match m.label {
-            RNG_CRASH => unsafe {
+            proto::rng::CRASH => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
             },
-            RNG_READ => {
+            proto::rng::READ => {
                 let res = match &mut rng {
                     Ok(rng) => rng.read(r, m.args[0]),
                     Err(_) => Err(E_UNSUPPORTED),
                 };
+                m.len = 0;
                 match res {
                     Ok(()) => continue, // answered when the device is done
                     Err(e) => m.label = e,
                 }
-                m.len = 0;
+                if m.label == E_INVAL {
+                    let mut out = Report { buf: [0; MSG_DATA], len: 0 };
+                    let _ = write!(out, "asked for {} bytes, not 1 to {}", m.args[0], SLOT);
+                    m.data = out.buf;
+                    m.len = out.len as u64;
+                }
             }
-            RNG_TEST => {
+            proto::rng::TEST => {
                 let mut out = Report { buf: [0; MSG_DATA], len: 0 };
                 m.label = match &mut rng {
                     Err(Fail(why, v)) => {

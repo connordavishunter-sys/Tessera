@@ -104,7 +104,7 @@ const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
 
 /// An endpoint slot nobody has used yet.
 const UNUSED: Endpoint =
-    Endpoint { owner: 0, protocol: &PROTO_GLAZE, epoch: 0, irq_pending: 0, traced: false, alive: false, kept: false };
+    Endpoint { owner: 0, protocol: &proto::glaze::PROTOCOL, epoch: 0, irq_pending: 0, traced: false, alive: false, kept: false };
 
 /// Endpoints `0..BOOT_EPS` are the boot tasks' (boot.rs); from there on
 /// they are made at run time (`ep_create`).

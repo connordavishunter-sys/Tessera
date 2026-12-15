@@ -92,7 +92,7 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "console",
         program: "console",
-        protocol: Some(&PROTO_CONSOLE),
+        protocol: Some(&proto::console::PROTOCOL),
         on: true,
         driver: true,
         pci: false,
@@ -105,7 +105,7 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "edu",
         program: "edu",
-        protocol: Some(&PROTO_EDU),
+        protocol: Some(&proto::edu::PROTOCOL),
         on: HW && c::PROG_EDU,
         driver: false,
         pci: true,
@@ -119,21 +119,21 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "xhci",
         program: "xhci",
-        protocol: Some(&PROTO_USB),
+        protocol: Some(&proto::usb::PROTOCOL),
         on: HW && c::PROG_XHCI,
         driver: false,
         pci: true,
         acpi: false,
         spawn: false,
         line: 1,
-        handles: &[me(), to("console", "console", R_CALL | R_CON_INPUT, BADGE_USB)],
+        handles: &[me(), to("console", "console", R_CALL | proto::console::R_INPUT, BADGE_USB)],
     },
     // The ACPI server owns its endpoint (the SCI arrives there) and may
     // write to the console.
     BootTask {
         name: "acpi",
         program: "acpi",
-        protocol: Some(&PROTO_ACPI),
+        protocol: Some(&proto::acpi::PROTOCOL),
         on: HW && c::PROG_ACPI,
         driver: false,
         pci: false,
@@ -148,7 +148,7 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "ramdisk",
         program: "ramdisk",
-        protocol: Some(&PROTO_BLOCK),
+        protocol: Some(&proto::block::PROTOCOL),
         on: true,
         driver: false,
         pci: false,
@@ -160,21 +160,21 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "fs",
         program: "fs",
-        protocol: Some(&PROTO_FS),
+        protocol: Some(&proto::fs::PROTOCOL),
         on: true,
         driver: false,
         pci: false,
         acpi: false,
         spawn: false,
         line: 2,
-        handles: &[me(), to("block", "ramdisk", R_CALL | R_BLK_WRITE, BADGE_FS), console("fs")],
+        handles: &[me(), to("block", "ramdisk", R_CALL | proto::block::R_WRITE, BADGE_FS), console("fs")],
     },
     // The NVMe driver owns its endpoint (its interrupt arrives there) and
     // may write to the console.
     BootTask {
         name: "nvme",
         program: "nvme",
-        protocol: Some(&PROTO_DISK),
+        protocol: Some(&proto::disk::PROTOCOL),
         on: HW && c::PROG_NVME,
         driver: false,
         pci: true,
@@ -187,7 +187,7 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "names",
         program: "names",
-        protocol: Some(&PROTO_NAMES),
+        protocol: Some(&proto::names::PROTOCOL),
         on: true,
         driver: false,
         pci: false,
@@ -218,23 +218,23 @@ pub const BOOT: &[BootTask] = &[
         line: 2,
         handles: &[
             to("console", "console", R_CALL | R_GRANT, BADGE_INIT),
-            to("names", "names", R_CALL | R_GRANT | R_NAMES_REGISTER, BADGE_INIT),
+            to("names", "names", R_CALL | R_GRANT | proto::names::R_REGISTER, BADGE_INIT),
             to("fs", "fs", R_CALL | R_GRANT, ROOT),
-            shell("@console", "console", R_CALL | R_TRACE | R_CON_POWER, GLAZE),
+            shell("@console", "console", R_CALL | R_TRACE | proto::console::R_POWER, GLAZE),
             // glaze may run the edu self-test, ask the USB driver what it
             // found, and ask the ACPI server for its report and to power off.
             shell("@edu", "edu", R_CALL | R_TRACE, GLAZE),
             shell("@usb", "xhci", R_CALL | R_TRACE, GLAZE),
-            shell("@acpi", "acpi", R_CALL | R_TRACE | R_ACPI_POWER, GLAZE),
+            shell("@acpi", "acpi", R_CALL | R_TRACE | proto::acpi::R_POWER, GLAZE),
             // The root directory (its badge is the root's inode number), and
             // the ramdisk, which glaze may read but not write.
-            shell("@fs", "fs", R_CALL | R_TRACE | R_FS_WRITE, ROOT),
+            shell("@fs", "fs", R_CALL | R_TRACE | proto::fs::R_WRITE, ROOT),
             shell("@block", "ramdisk", R_CALL | R_TRACE, GLAZE),
             // glaze may read the disks through their drivers.
             shell("@disk", "nvme", R_CALL | R_TRACE, GLAZE),
-            shell("@names", "names", R_CALL | R_TRACE | R_NAMES_REGISTER, GLAZE),
+            shell("@names", "names", R_CALL | R_TRACE | proto::names::R_REGISTER, GLAZE),
             // The disk volume's root directory, shown as /disk.
-            shell("@diskfs", "diskfs", R_CALL | R_TRACE | R_FS_WRITE, ROOT),
+            shell("@diskfs", "diskfs", R_CALL | R_TRACE | proto::fs::R_WRITE, ROOT),
             shell("@rng", "rng", R_CALL | R_TRACE, GLAZE),
             shell("@vblk", "vblk", R_CALL | R_TRACE, GLAZE),
             to("diskfs", "diskfs", R_CALL, ROOT),
@@ -246,7 +246,7 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "diskfs",
         program: "fs",
-        protocol: Some(&PROTO_FS),
+        protocol: Some(&proto::fs::PROTOCOL),
         on: HW && (c::PROG_NVME || c::PROG_VBLK),
         driver: false,
         pci: false,
@@ -255,9 +255,9 @@ pub const BOOT: &[BootTask] = &[
         line: 2,
         handles: &[
             me(),
-            to("nvme", "nvme", R_CALL | R_DISK_WRITE, BADGE_DISKFS),
+            to("nvme", "nvme", R_CALL | proto::disk::R_WRITE, BADGE_DISKFS),
             console("diskfs"),
-            to("vblk", "vblk", R_CALL | R_DISK_WRITE, BADGE_DISKFS),
+            to("vblk", "vblk", R_CALL | proto::disk::R_WRITE, BADGE_DISKFS),
         ],
     },
     // The virtio entropy driver owns its endpoint (its interrupt arrives
@@ -265,7 +265,7 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "rng",
         program: "rng",
-        protocol: Some(&PROTO_RNG),
+        protocol: Some(&proto::rng::PROTOCOL),
         on: HW && c::PROG_RNG,
         driver: false,
         pci: true,
@@ -278,7 +278,7 @@ pub const BOOT: &[BootTask] = &[
     BootTask {
         name: "vblk",
         program: "vblk",
-        protocol: Some(&PROTO_DISK),
+        protocol: Some(&proto::disk::PROTOCOL),
         on: HW && c::PROG_VBLK,
         driver: false,
         pci: true,

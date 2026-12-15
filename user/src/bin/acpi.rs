@@ -813,7 +813,7 @@ fn main() {
         }
         m.handles = [0, 0];
         m.label = match m.label {
-            ACPI_LIST => {
+            proto::acpi::LIST => {
                 let mut line = Line::new();
                 let ok = report_line(m.args[0] as usize, &mut line);
                 run_work();
@@ -826,14 +826,14 @@ fn main() {
                     E_INVAL
                 }
             }
-            ACPI_CHECK => {
+            proto::acpi::CHECK => {
                 let mut line = Line::new();
                 let ok = check(&mut line);
                 m.data = line.buf;
                 m.len = line.len as u64;
                 if ok { 0 } else { E_PERM }
             }
-            ACPI_POWEROFF => {
+            proto::acpi::POWEROFF => {
                 println!("acpi: powering off");
                 m.len = 0;
                 poweroff()

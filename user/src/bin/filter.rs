@@ -6,7 +6,7 @@
 //! - `grep` passes the lines that contain its pattern (the CONNECT data);
 //! - `wc` counts lines, words and bytes, and sends the counts at the end.
 //!
-//! It speaks `PROTO_PIPE` on its endpoint. CONNECT gives it a downstream
+//! It speaks `proto::pipe::PROTOCOL` on its endpoint. CONNECT gives it a downstream
 //! handle: the next filter, or a console. It sends text on as DATA calls
 //! (the console's WRITE is the same label) and answers each call only after
 //! its downstream has answered, with the first error if there was one, so a
@@ -68,12 +68,12 @@ impl Filter {
         if self.out.len == 0 {
             return;
         }
-        let r = call(self.down, &mut self.out);
-        let r = if is_err(r) { r } else { self.out.label };
-        if is_err(r) && self.err == 0 {
-            self.err = r;
+        if let Err(e) = proto::pipe::data(self.down, self.out.bytes()) {
+            if self.err == 0 {
+                self.err = e.code;
+            }
         }
-        self.out = Message::new(PIPE_DATA);
+        self.out.len = 0;
     }
 
     fn text(&mut self, bytes: &[u8]) {
@@ -155,7 +155,7 @@ impl Filter {
         self.nline = 0;
         self.counts = [0; 3];
         self.in_word = false;
-        self.out = Message::new(PIPE_DATA);
+        self.out.len = 0;
         self.err = 0;
     }
 
@@ -185,12 +185,6 @@ impl Write for Buf {
     }
 }
 
-fn call_label(h: u64, label: u64) -> u64 {
-    let mut m = Message::new(label);
-    let r = call(h, &mut m);
-    if is_err(r) { r } else { m.label }
-}
-
 fn main() {
     // A boot filter is what its task name says; a spawned one, what its
     // argument says (init starts one as `shout`, with `upper`).
@@ -216,7 +210,7 @@ fn main() {
         nline: 0,
         counts: [0; 3],
         in_word: false,
-        out: Message::new(PIPE_DATA),
+        out: Message::new(0),
         err: 0,
     };
     let mut m = Message::new(0);
@@ -227,7 +221,7 @@ fn main() {
         }
         let passed = m.handles;
         let result = match m.label {
-            PIPE_CONNECT if passed[0] != 0 => {
+            proto::pipe::CONNECT if passed[0] != 0 => {
                 f.disconnect();
                 f.down = passed[0] as u64;
                 let mut hi = HandleInfo::default();
@@ -237,31 +231,31 @@ fn main() {
                 f.args[..f.nargs].copy_from_slice(m.bytes());
                 0
             }
-            PIPE_OPEN if f.down == 0 => E_INVAL,
+            proto::pipe::OPEN if f.down == 0 => E_INVAL,
             // Another writer (with its own handle, so its own session) joins
             // the stream that is already open.
-            PIPE_OPEN if f.open => 0,
-            PIPE_OPEN => {
+            proto::pipe::OPEN if f.open => 0,
+            proto::pipe::OPEN => {
                 f.reset();
-                let r = if f.down_pipe { call_label(f.down, PIPE_OPEN) } else { 0 };
+                let r = if f.down_pipe { proto::pipe::open(f.down).err().map_or(0, |e| e.code) } else { 0 };
                 f.open = !is_err(r);
                 r
             }
-            PIPE_DATA if f.down != 0 => {
+            proto::pipe::DATA if f.down != 0 => {
                 f.err = 0;
                 let data = m.data;
                 f.text(&data[..m.bytes().len()]);
                 f.flush();
                 f.err
             }
-            PIPE_END => {
+            proto::pipe::END => {
                 let mut err = 0;
                 if f.down != 0 {
                     f.err = 0;
                     f.finish();
                     err = f.err;
                     if f.down_pipe {
-                        let r = call_label(f.down, PIPE_END);
+                        let r = proto::pipe::end(f.down).err().map_or(0, |e| e.code);
                         if err == 0 && is_err(r) {
                             err = r;
                         }

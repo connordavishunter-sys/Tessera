@@ -5,7 +5,7 @@
 //! without touching anything else.
 //!
 //! On a machine without the device it answers every request with
-//! E_UNSUPPORTED. Speaks `PROTO_EDU`:
+//! E_UNSUPPORTED. Speaks `proto::edu::PROTOCOL`:
 //! - TEST runs a self-test and replies with a report;
 //! - CRASH makes it fault: the kernel shuts the device off and releases
 //!   it, and the restarted driver claims it again.
@@ -196,10 +196,10 @@ fn main() {
             continue; // an interrupt nobody waited for
         }
         match m.label {
-            EDU_CRASH => unsafe {
+            proto::edu::CRASH => unsafe {
                 core::ptr::read_volatile(0x10 as *const u8); // page 0 is never mapped
             },
-            EDU_TEST => {
+            proto::edu::TEST => {
                 let mut out = Report { buf: [0; MSG_DATA], len: 0 };
                 m.label = match &edu {
                     Err(e) => {
