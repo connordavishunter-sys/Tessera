@@ -43,17 +43,20 @@ def main():
 
     tests = runner.up_to(runner.named(SUITE), args.k)
     monitor = os.path.abspath("build/test-monitor.sock")
-    if os.path.exists(monitor):
-        os.remove(monitor)
+    qmp = os.path.abspath("build/test-qmp.sock")
+    for sock in (monitor, qmp):
+        if os.path.exists(sock):
+            os.remove(sock)
     cmd = qemu_command(args.qemu, args.accel, args.cpu, args.memory, args.ovmf_code, args.ovmf_vars, args.esp, monitor,
-                       usb_keyboard=True, acpi_table=devices_aml(), nvme=nvme_image(),
-                       vblk=nvme_image("build/test-vblk.img"))
+                       usb_keyboard=True, usb_pointers=True, acpi_table=devices_aml(), nvme=nvme_image(),
+                       vblk=nvme_image("build/test-vblk.img"), qmp=qmp)
     st = runner.State(args.boot_timeout, args.esp)
     st.nvme = os.path.abspath("build/test-nvme.img")
     st.nvme_hash = file_hash(st.nvme)
     st.vblk = os.path.abspath("build/test-vblk.img")
     st.vblk_hash = outside_kiln_hash(st.vblk)
     st.monitor = monitor
+    st.qmp = qmp
     m = Machine(cmd, args.log)
     t0 = time.monotonic()
     try:

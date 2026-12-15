@@ -238,6 +238,51 @@ pub mod time {
     }
 }
 
+pub mod input {
+    pub use abi::proto::input::*;
+    use super::*;
+
+    /// Feed `events` (a driver's; needs `R_FEED`), `EVENTS_PER_MSG` a call.
+    pub fn feed(h: u64, events: &[Event]) -> Result<()> {
+        for chunk in events.chunks(EVENTS_PER_MSG) {
+            let mut m = request(FEED, &[], b"");
+            for (i, e) in chunk.iter().enumerate() {
+                e.put(&mut m.data[i * EVENT_SIZE..]);
+            }
+            m.len = (chunk.len() * EVENT_SIZE) as u64;
+            call_in(h, &mut m, TIMEOUT_NEVER)?;
+        }
+        Ok(())
+    }
+    /// Be notified (`NOTIFY_BIT`) through client handle `to` (`R_SEND`,
+    /// passed: it needs `R_GRANT`) when events are waiting.
+    pub fn subscribe(h: u64, to: u64) -> Result<()> {
+        let mut m = request(SUBSCRIBE, &[], b"");
+        m.handles[0] = to as u32;
+        call_in(h, &mut m, TIMEOUT_NEVER)
+    }
+    pub fn unsubscribe(h: u64) -> Result<()> {
+        simple(h, UNSUBSCRIBE, TIMEOUT_NEVER)
+    }
+    /// The events waiting, into `out`: (how many, how many were dropped,
+    /// how many are still waiting).
+    pub fn read(h: u64, out: &mut [Event; EVENTS_PER_MSG]) -> Result<(usize, u64, u64)> {
+        let mut m = request(READ, &[], b"");
+        call_in(h, &mut m, TIMEOUT_NEVER)?;
+        let n = (m.args[0] as usize).min(EVENTS_PER_MSG);
+        for (i, e) in out[..n].iter_mut().enumerate() {
+            *e = Event::get(&m.data[i * EVENT_SIZE..]);
+        }
+        Ok((n, m.args[1], m.args[2]))
+    }
+    /// Events fed, subscribers, events dropped, FEED messages.
+    pub fn stats(h: u64) -> Result<[u64; 4]> {
+        let mut m = request(STATS, &[], b"");
+        call_in(h, &mut m, TIMEOUT_NEVER)?;
+        Ok(m.args)
+    }
+}
+
 pub mod usb {
     pub use abi::proto::usb::*;
     use super::*;

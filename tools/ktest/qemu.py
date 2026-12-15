@@ -1,6 +1,8 @@
-"""A QEMU session: the command line for the test machine, and its HMP
-monitor (screendumps, key presses, hot-plugged CPUs)."""
+"""A QEMU session: the command line for the test machine, its HMP monitor
+(screendumps, key presses, hot-plugged CPUs) and QMP (what HMP has no
+command for: absolute pointer positions)."""
 
+import json
 import os
 import re
 import socket
@@ -25,6 +27,30 @@ def hmp(path, cmd):
     return out.decode(errors="replace")
 
 
+def qmp(path, cmd, **args):
+    """One QMP command on the socket at `path`; its "return" value."""
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    s.settimeout(5)
+    f = s.makefile("rw")
+    try:
+        def reply():
+            while True:
+                r = json.loads(f.readline())
+                if "event" not in r:
+                    return r
+        reply()  # the greeting
+        for c, a in (("qmp_capabilities", {}), (cmd, args)):
+            f.write(json.dumps({"execute": c, "arguments": a}) + "\n")
+            f.flush()
+            r = reply()
+            check("return" in r, f"QMP {c}: {r}")
+        return r["return"]
+    finally:
+        f.close()
+        s.close()
+
+
 def screendump(monitor, path):
     """The screen as (width, height, rgb bytes), from QEMU's monitor at the
     socket path `monitor`."""
@@ -44,7 +70,7 @@ XHCI = "qemu-xhci,id=xhci,msi=off,msix=on"
 
 def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,
                  serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False, acpi_table=None, nvme=None,
-                 virtio_rng=True, vblk=None):
+                 virtio_rng=True, vblk=None, usb_pointers=False, qmp=None):
     """`monitor`: a Unix socket path for the HMP monitor (screendump), or None.
     `serial=False` gives the machine no COM1 at all, like most laptops.
     `debug_exit=False` leaves out the exit device, so a kernel panic halts
@@ -58,7 +84,7 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
         "-drive", f"format=raw,file=fat:rw:{esp}",
-        "-display", "none", "-monitor", mon, "-serial", "stdio" if serial else "none",
+        "-display", "none", "-monitor", mon, *(["-qmp", f"unix:{qmp},server,nowait"] if qmp else []), "-serial", "stdio" if serial else "none",
         *(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"] if debug_exit else []),
         # PCI devices for the drivers: edu (MSI and DMA, for the edu driver's
         # self-test) and an xHCI controller (USB, for the laptop's keyboard).
@@ -68,6 +94,9 @@ def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=No
         # A USB keyboard takes QEMU's key events (sendkey) from the PS/2 one.
         # `usb_keyboard` may also be the device's own option string.
         *(["-device", usb_keyboard if isinstance(usb_keyboard, str) else "usb-kbd,bus=xhci.0"] if usb_keyboard else []),
+        # A tablet (absolute, report protocol) and a mouse (boot protocol)
+        # for the input server; QEMU's mouse_move goes to one of them.
+        *(["-device", "usb-tablet,bus=xhci.0", "-device", "usb-mouse,bus=xhci.0"] if usb_pointers else []),
         # An NVMe disk (an image file) for the NVMe driver.
         *(["-drive", f"if=none,id=nvme0,format=raw,file={nvme}", "-device", "nvme,serial=kiln-test,drive=nvme0"] if nvme else []),
         # A virtio disk (an image file) for the virtio block driver.

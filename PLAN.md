@@ -13,10 +13,10 @@ batches.
 The shortest way to a working GUI, ahead of the rest of "Before the
 GUI": R7 to R9, and steps 7 to 11, wait until after it.
 
-- **G1. Waiting on several sources at once** (step 6).
+- **G1. Waiting on several sources at once** (step 6). Done.
 - **G2. A pointer.** USB mouse and tablet (boot protocol, and QEMU's
   `usb-tablet` for absolute positions) in the xHCI driver, and an input
-  server that clients subscribe to for keys and pointer events.
+  server that clients subscribe to for keys and pointer events. Done.
 - **G3. Frame timing.** A ~60 Hz tick from the timer (step 12; no vsync
   without virtio-gpu).
 - **G4. Compositor** (step 13), drawing on the UEFI framebuffer: clients

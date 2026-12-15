@@ -1,0 +1,18 @@
+[package]
+name = "input"
+version = "0.1.0"
+edition = "2024"
+description = "The input server: keyboard and pointer events from the drivers to subscribers"
+
+[[bin]]
+name = "input"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

@@ -84,11 +84,11 @@ USER_DIR   := target/release
 KX_TOOLS   := target/release
 # Every program is built; the ESP holds the boot programs .config keeps (the
 # kernel starts those, and doesn't look for the others).
-PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng time vblk
+PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng time vblk input
 optional    = $(if $(filter y,$(KILN_$(1))),$(2))
 BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI,xhci) \
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
-  $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk)
+  $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input
 # Programs only spawned (by glaze), not started by init.
 SPAWNED    := hello
 # The initial ramdisk: a kiln volume with these programs in /bin and the
@@ -101,7 +101,7 @@ KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 # reads (those without devices to drive) with the initial ramdisk.
 UM_KERNEL  := kernel/target/x86_64-unknown-linux-gnu/release/kiln
 UM_BOOT    := build/um
-UM_PROGRAMS := console ramdisk fs names init
+UM_PROGRAMS := console ramdisk fs names init input
 BOOT_EFI   := boot/target/x86_64-unknown-uefi/release/boot.efi
 ESP        := build/esp
 EFI        := $(ESP)/EFI/BOOT/BOOTX64.EFI

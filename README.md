@@ -4,9 +4,9 @@ kiln boots through UEFI from its own Rust loader. The kernel only does address
 spaces, scheduling, IPC and interrupt delivery. The console driver, the
 glaze shell, the filter servers that glaze chains into pipelines, a
 WebAssembly runtime, a log-structured file system, a name server, init and
-the drivers (USB keyboards, ACPI, NVMe and virtio disks on a shared
+the drivers (USB keyboards and pointers, ACPI, NVMe and virtio disks on a shared
 disk-driver library, a virtio entropy driver, the virtio ones on a shared
-virtio library) and a time service are ordinary user-mode
+virtio library), an input server and a time service are ordinary user-mode
 tasks that talk over message passing. The kernel starts only the drivers,
 the servers and init. init starts the rest from the file system: glaze,
 ping, the filters, the wasm runtime and the time service come from the initial ramdisk the
@@ -363,6 +363,13 @@ reuses the memory. In QEMU, `heap` runs `hello heap` twice in one task
 back) and checks that the kernel gets it all back when the task ends,
 and that running out panics and ends the task with status 101.
 
+The HID report descriptor parser (`hw::hid`) has host tests
+(`lib/hw/tests/hid.rs`): the specification's boot mouse, a tablet laid out
+like QEMU's, a mouse whose pointer is report 2 of two (12-bit motion, a
+push and pop), a 0..255 range written as a one-byte 0xFF, a keyboard (not a
+pointer), and descriptors cut short or with a pop too many, which fail
+without panicking.
+
 The virtio layouts (`hw::virtio`) have host tests (`lib/hw/tests/virtio.rs`):
 device types from modern and transitional PCI IDs, the capability walk on a
 configuration space laid out like QEMU's (the first capability of a type
@@ -409,7 +416,14 @@ fault, the controller is released with MSI-X off, and the restarted driver
 binds MSI-X again and still types. `usb` checks the controller's entry 0 holds an
 MSI vector, and with `usb_keyboard` and `usb_long_line` the device list, typing
 (shift, Ctrl-C, a key held down repeating), and hundreds of reports in a
-row, so the transfer and event rings wrap around. `console_input_right`
+row, so the transfer and event rings wrap around. The suite also plugs in
+QEMU's usb-tablet and usb-mouse: `input` watches the input server while
+Shift is pressed, the mouse moved and clicked (`mouse_move`,
+`mouse_button` on the monitor) and the tablet set to the middle and a
+corner (QMP's `input-send-event`, as HMP has no absolute move), and checks
+each device's events in order. `events` (in user mode too) has a child
+notify glaze's endpoint while its timer ticks, and sleeps through ticks
+to see them counted in one message. `console_input_right`
 checks that glaze can't type into the console itself.
 
 The main suite also adds an SSDT (`tools/acpi/test-devices.asl`, compiled
@@ -655,6 +669,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `run +<h> hello shm part <first> <pages>`, `start +<h> hello shm hold <ms>`, `run hello hoard` | map part of a memory object and read past it; hold a mapping, then report what a `shm revoke` meanwhile did to it; make memory objects until the kernel refuses |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
+| `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
+| `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
 | `handles` | glaze's handle table: slot, name, kind, badge, endpoint, protocol state, epoch and rights |
@@ -667,7 +683,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `run hello fpu <seed> <rounds> <spins>` | (or `start`) fills the SSE or AVX registers, MXCSR and the x87 control word, and checks after each round of spinning and yielding or sleeping that they are still its own |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
-| `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
+| `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard or pointer (absolute or relative) how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
 | `vblk [read <lba>\|sum <lba> <n>\|crash]` | the virtio disk, as `nvme` shows the NVMe one: the device (features, its queue, interrupts, flushes), its serial number and size, blocks read and written, the partitions and free space |
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
@@ -695,7 +711,8 @@ lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the ke
   hw/             device and firmware layouts: pci.rs (BARs, the capability walk, class
                   names), nvme.rs and virtio.rs (registers, commands, split rings, the
                   whitelists), acpi.rs (RSDP, XSDT, MADT, FADT, MCFG, HPET), clock.rs (the
-                  TSC frequency from CPUID leaves 0x15/0x16)
+                  TSC frequency from CPUID leaves 0x15/0x16), hid.rs (HID report
+                  descriptors: where a pointer's fields are, and its reports decoded)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
@@ -745,7 +762,7 @@ user/        user space, a crate per program
   drivers/       the boot programs that drive devices
     console/     framebuffer + serial + PS/2 keyboard; font.rs, the 8x16 font (the kernel's too)
     edu/         QEMU's edu PCI device: MMIO, MSI and DMA
-    xhci/        xHCI host controllers and USB boot keyboards
+    xhci/        xHCI host controllers, USB boot keyboards, mice and HID pointers
     nvme/        NVMe, on ulib-disk: the controller, Identify and its queues
     rng/         the virtio entropy device, on ulib-virtio
     vblk/        the virtio block device, on ulib-virtio and ulib-disk
@@ -754,6 +771,7 @@ user/        user space, a crate per program
     fs/          the fs server: storage::fs over the fs protocol, its log on the ramdisk; also
                  the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
     names/       the name server
+    input/       the input server: events from the drivers, queued per subscriber
     init/        starts the services /etc/init lists (from /disk/bin if there, else the
                  ramdisk's /bin), with the handles it gives each
     acpi/        the ACPI server: uACPI's kernel API, events, the report; glue.c, its use
@@ -804,7 +822,7 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng, vblk
+build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng, vblk, input
                                  (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init and, in /bin,
                                  glaze, ping, filter, time, wasm and hello (wasm and hello unless left out)
@@ -969,6 +987,8 @@ struct definitions. It does the following:
 | 40 | `mem_revoke(h)` | needs `REVOKE`: unmaps the object from every other task and revokes every other handle to it; returns how many mappings it took back |
 | 41 | `handle_find(name)` | the slot of the caller's handle called `name` (up to 8 bytes), or `E_NOENT`: how a task finds the handles it was given |
 | 42 | `klog_serial(h)` | the kernel stops writing its log to COM1 and sends `IRQ_BADGE \| KLOG_IRQ` (32) to the endpoint behind owner handle `h` when the log grows; returns the log's end, to relay from. A panic, or the task's death, gives the port back to the kernel; drivers only (the console) |
+| 43 | `notify(h, bits)` | needs a client handle with `R_SEND`; never blocks: ORs `bits` into the endpoint's pending ones, which its owner receives all at once as `IRQ_BADGE \| NOTIFY_IRQ` (33) with the bits in `args[0]` |
+| 44 | `timer(h, first_us, period_us)` | arms the endpoint behind owner handle `h` to receive `IRQ_BADGE \| TIMER_IRQ` (34) after `first_us`, then every `period_us` (0: once; at least 100 µs), with the ticks since the last such message in `args[0]`; `TIMEOUT_NEVER` disarms it, as does the owner's death |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -977,6 +997,15 @@ forever. 0 fails with `E_TIMEOUT` instead of blocking, which isn't allowed for
 `call`. A `call` timeout covers the whole operation, reply included. If it
 expires after the server took the message, the server's late `reply` gets
 `E_NOT_WAITING`.
+
+**One wait, several sources.** A server that must hear from clients, from
+a timer and from servers it must never block on (a compositor: its
+clients' calls, a frame tick, the input server) waits on one endpoint for
+all three. `notify` posts bits on an endpoint without blocking, and the
+endpoint's own `timer` ticks; both arrive like interrupts (badge
+`IRQ_BADGE | n`), pending until the owner receives, so many notifications
+or ticks become one message carrying them all. Neither needs a thread or
+a timeout loop.
 
 **IPC** is synchronous and rendezvous-based, in the style of L4/QNX, with
 fixed 256-byte messages copied by the kernel. A message carries a badge, a
@@ -1213,7 +1242,8 @@ handles fill its slots in the order listed. `self` is the owner handle of
 its own endpoint. `@name` is one of the handles init holds only to pass
 on, named so in the boot manifest: the shell's (its console with `POWER`,
 edu, usb, acpi, the root directory with `WRITE`, the ramdisk, the disk,
-the name server with `REGISTER`, `/disk`, rng, the virtio disk), each
+the name server with `REGISTER`, `/disk`, rng, the virtio disk, the input
+server), each
 given to init with `GRANT` added. A service listed above means a new
 client handle to its endpoint, badged with this service's name. Each can
 be narrowed (`/call,trace`). `restart` makes the task restartable, and `spawn` lets it
@@ -1459,7 +1489,23 @@ glaze reads them like PS/2 or serial input. Only a handle with the INPUT
 right may send that, and only the driver has one. Interrupts arrive as MSI
 or MSI-X messages; a controller with neither is polled every 8 ms. Devices plugged in
 later are brought up on their port-change event, and unplugged ones are
-dropped. Hubs, mice and storage are only listed.
+dropped. A mouse with the boot protocol gets the same (buttons and X and Y
+motion as signed bytes). Another HID pointer, such as QEMU's usb-tablet, is
+left in the report protocol: the driver fetches its report descriptor, and
+`hw::hid` finds where the buttons, X, Y and the wheel are in its reports
+(report IDs, logical ranges, absolute or relative). Hubs and storage are
+only listed.
+
+**Input server.** Every key down and up (modifiers as their usages,
+0xE0-0xE7) and every pointer report also goes, as events of 16 bytes
+(kind, code, value, x, y), to the `input` server (`proto::input::FEED`,
+which only the USB driver may send), gathered into one message per round
+of the event rings. A tablet's position is scaled to 0..32767. Up to four
+subscribers each hand it a client handle to their own endpoint; each has
+a queue of 256 events (the oldest go when it is full, and are counted),
+and the server `notify`s a subscriber when its queue stops being empty, so
+it never waits on one. The subscriber then `READ`s up to 12 events a call.
+A subscriber that has died is dropped on the next feed.
 
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all
 described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of
@@ -1709,8 +1755,9 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   rings, event indexes or indirect descriptors), and one MSI-X vector for
   a whole device, as the kernel binds entry 0 only. A device that needs
   `ACCESS_PLATFORM` (an IOMMU) is refused, and so are legacy-only devices.
-- USB: only devices on the root ports (no hubs), and only boot-protocol
-  keyboards are driven; no LEDs (caps lock's light stays off), no arrow
+- USB: only devices on the root ports (no hubs); keyboards only with the
+  boot protocol, and one HID interface per device (a keyboard's if it has
+  one, else the first pointer's); no LEDs (caps lock's light stays off), no arrow
   or function keys, and US layout only.
 - ACPI: no sleep states but S5 (no suspend), no thermal zones, fans,
   backlight or processor power states, and the embedded controller ignores

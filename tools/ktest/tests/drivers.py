@@ -4,7 +4,7 @@ import re
 import time
 
 from ktest.check import check
-from ktest.qemu import hmp
+from ktest.qemu import hmp, qmp
 from ktest.session import PROMPT
 from ktest.shell import free_kib, raw, since
 
@@ -26,11 +26,15 @@ def test_usb(m, st):
     """`usb` lists the controller (MSI-X, entry 0 aimed at an MSI vector,
     64-79, at the local APIC) and the keyboard on its port."""
     out = m.run("usb")
-    f = re.search(r"^usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, MSI-X \(vector (\d+)\), 1 device$", out, re.M)
+    f = re.search(r"^usb: 00:0\d\.0 1b36:000d xHCI, 8 ports, MSI-X \(vector (\d+)\), 3 devices$", out, re.M)
     check(f, "no controller line", out)
     check(64 <= int(f[1]) < 80, f"MSI-X entry 0 has vector {f[1]}", out)
     check(re.search(r"^usb: 00:0\d\.0 port \d: 0627:0001 \w+ speed, keyboard, typing into the console \(\d+ reports\)$",
                     out, re.M), "no keyboard line", out)
+    check(re.search(r"^usb: 00:0\d\.0 port \d: 0627:0001 \w+ speed, HID device, a pointer \(absolute\) for the input "
+                    r"server \(\d+ reports\)$", out, re.M), "no tablet line", out)
+    check(re.search(r"^usb: 00:0\d\.0 port \d: 0627:0001 \w+ speed, mouse, a pointer \(relative\) for the input "
+                    r"server \(\d+ reports\)$", out, re.M), "no mouse line", out)
 
 
 def test_usb_poke(m, st):
@@ -235,3 +239,68 @@ def test_rng_restart(m, st):
     since(m, start, r"kiln: restarted task \d+ 'rng'")
     since(m, start, r"kiln: PCI 00:08\.0 claimed by 'rng'")
     test_rng(m, st)
+
+
+def watch(m, st, ms, act):
+    """Run `input watch` for `ms` while `act()` works QEMU's devices; the
+    event lines and the summary's (events, wakeups, dropped)."""
+    m.type(f"input watch {ms}\r")
+    m.expect(rf"input: watching for {ms} ms\n")
+    start = m.pos
+    act()
+    end = m.expect(re.escape(PROMPT), 10)
+    out = m.text()[start:end.start()]
+    f = re.search(r"^input: (\d+) events in (\d+) wakeups, (\d+) dropped$", out, re.M)
+    check(f, "no summary", out)
+    return [l for l in out.splitlines() if l.startswith("input: ") and l != f[0]], tuple(map(int, f.groups())), out
+
+
+def test_input(m, st):
+    """The input server: the USB driver feeds it every key (modifiers too),
+    the mouse's motion and buttons and the tablet's positions (scaled to
+    0..32767) and buttons; a subscriber (glaze's `input watch`) is woken by
+    a notification and reads them in order. (Shift alone: a key that types
+    nothing, and F1, which the driver doesn't type, so the console's line
+    stays empty. QEMU's mouse_move is
+    relative, so it reaches the mouse whichever is active; the tablet's
+    position comes by QMP.)"""
+    out = m.run("input")
+    f = re.fullmatch(r"input: (\d+) events fed in (\d+) messages, 0 subscribers, 0 dropped\n", out)
+    check(f and int(f[1]) > 0, "the keys typed so far reached the input server", out)
+    mice = hmp(st.monitor, "info mice")
+    tablet = re.search(r"Mouse #(\d+): QEMU HID Tablet", mice)
+    mouse = re.search(r"Mouse #(\d+): QEMU HID Mouse", mice)
+    check(tablet and mouse, "QEMU's tablet and mouse", mice)
+
+    def keys_and_mouse():
+        sendkeys(st, "shift f1")
+        hmp(st.monitor, f"mouse_set {mouse[1]}")
+        hmp(st.monitor, "mouse_move 5 -3")
+        time.sleep(0.1)
+        hmp(st.monitor, "mouse_button 1")
+        time.sleep(0.1)
+        hmp(st.monitor, "mouse_button 0")
+    lines, (n, wakeups, dropped), out = watch(m, st, 1000, keys_and_mouse)
+    want = ["input: key 0xe1 down", "input: key 0xe1 up", "input: key 0x3a down", "input: key 0x3a up", "input: motion +5 -3", "input: button 1 down",
+            "input: button 1 up"]
+    rest = iter(lines)
+    check(all(w in rest for w in want), "the keyboard's and mouse's events, in order", out)
+    check(n == len(lines) and 1 <= wakeups <= n and dropped == 0, "the summary", out)
+
+    def tablet_moves():
+        hmp(st.monitor, f"mouse_set {tablet[1]}")
+        for x, y, right in ((16384, 8192, None), (32767, 0, True), (32767, 0, False)):
+            events = [{"type": "abs", "data": {"axis": "x", "value": x}},
+                      {"type": "abs", "data": {"axis": "y", "value": y}}]
+            if right is not None:
+                events.append({"type": "btn", "data": {"button": "right", "down": right}})
+            qmp(st.qmp, "input-send-event", events=events)
+            time.sleep(0.1)
+    lines, (n, wakeups, dropped), out = watch(m, st, 1000, tablet_moves)
+    check("input: absolute 16384 8192" in lines, "the tablet's position, scaled", out)
+    want = ["input: absolute 32767 0", "input: button 2 down", "input: button 2 up"]
+    rest = iter(lines)
+    check(all(w in rest for w in want), "the tablet's corner, then its right button down and up", out)
+    check(not any(l.startswith("input: motion") for l in lines), "a tablet doesn't move relatively", out)
+    out = m.run("input")
+    check(re.fullmatch(r"input: \d+ events fed in \d+ messages, 0 subscribers, 0 dropped\n", out), "unsubscribed", out)

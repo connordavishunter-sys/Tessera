@@ -269,7 +269,9 @@ def test_handles(m, st):
     want["time"] = ("client", "'glaze'", "time", "ready", restarts["time"], ["call", "grant", "trace", "SET"])
     # The virtio disk, as the NVMe one.
     want["vblk"] = ("client", "'glaze'", "disk", "ready", restarts["vblk"], ["call", "trace"])
-    check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
+    # The input server: glaze may subscribe, not feed.
+    want["input"] = ("client", "'glaze'", "input", "ready", restarts["input"], ["call", "trace"])
+    check(msg="glaze's handles", output=out, got=rows, want=want)
 
 
 def test_ping_ipc(m, st):

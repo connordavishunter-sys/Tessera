@@ -68,7 +68,7 @@ def test_boot(m, st):
     check("console: COM1 sends at line rate" not in m.text(), "the console took QEMU's UART for a slow one", m.tail())
     # The USB driver prints what it found when it is ready, before or after
     # glaze's prompt: wait for it, so it doesn't land in a later test's output.
-    wait_for(m, r"usb: ready, 1 controller, 1 keyboard\n", 20)
+    wait_for(m, r"usb: ready, 1 controller, 1 keyboard, 2 pointers\n", 20)
     wait_for(m, r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 4 partitions, largest free space 9\.9 MiB, kiln data on p4\n", 20)
     wait_for(m, r"vblk: ready: virtio disk kiln-vblk, 64\.0 MiB, GPT with 4 partitions, largest free space 9\.9 MiB, kiln data on p4\n", 20)
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
@@ -98,7 +98,7 @@ def test_boot_log_on_screen(m, st):
         check(hits, f"{prefix!r} is not on screen:\n" + "\n".join("    | " + r for r in text if r))
         return hits[0]
     check(text[0].startswith("kiln: "), f"the screen doesn't start in the kernel's log: {text[0]!r}")
-    order = [row("kiln: ACPI MADT:"), row("kiln: PCI: "), row("kiln: starting scheduler"),
+    order = [row("kiln: NX on, "), row("kiln: PCI: "), row("kiln: starting scheduler"),
              row("kiln - a tiny x86_64 microkernel"), row("kiln> ")]
     check(order == sorted(order), f"boot log and banner out of order on screen: rows {order}")
 

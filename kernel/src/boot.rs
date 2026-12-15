@@ -114,8 +114,8 @@ pub const BOOT: &[BootTask] = &[
         line: 1,
         handles: &[me()],
     },
-    // The USB driver owns its endpoint (MSI arrives there) and may write to
-    // the console and type into it.
+    // The USB driver owns its endpoint (MSI arrives there), may write to
+    // the console and type into it, and feeds the input server.
     BootTask {
         name: "xhci",
         program: "xhci",
@@ -126,7 +126,11 @@ pub const BOOT: &[BootTask] = &[
         acpi: false,
         spawn: false,
         line: 1,
-        handles: &[me(), to("console", "console", R_CALL | proto::console::R_INPUT, BADGE_USB)],
+        handles: &[
+            me(),
+            to("console", "console", R_CALL | proto::console::R_INPUT, BADGE_USB),
+            to("input", "input", R_CALL | proto::input::R_FEED, BADGE_USB),
+        ],
     },
     // The ACPI server owns its endpoint (the SCI arrives there) and may
     // write to the console.
@@ -237,6 +241,8 @@ pub const BOOT: &[BootTask] = &[
             shell("@diskfs", "diskfs", R_CALL | R_TRACE | proto::fs::R_WRITE, ROOT),
             shell("@rng", "rng", R_CALL | R_TRACE, GLAZE),
             shell("@vblk", "vblk", R_CALL | R_TRACE, GLAZE),
+            // glaze may subscribe to input (and so see every key typed).
+            shell("@input", "input", R_CALL | R_TRACE, GLAZE),
             to("diskfs", "diskfs", R_CALL, ROOT),
         ],
     },
@@ -286,6 +292,21 @@ pub const BOOT: &[BootTask] = &[
         spawn: false,
         line: 2,
         handles: &[me(), console("vblk")],
+    },
+    // The input server: the input drivers feed it, subscribers (a display
+    // server, glaze) read from it. It owns its endpoint and may write to
+    // the console.
+    BootTask {
+        name: "input",
+        program: "input",
+        protocol: Some(&proto::input::PROTOCOL),
+        on: true,
+        driver: false,
+        pci: false,
+        acpi: false,
+        spawn: false,
+        line: 2,
+        handles: &[me(), console("input")],
     },
 ];
 

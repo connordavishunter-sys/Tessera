@@ -84,6 +84,7 @@ SUITE = [
     disks.test_disks_unchanged,
     drivers.test_usb,
     drivers.test_usb_keyboard,
+    drivers.test_input,
     drivers.test_usb_poke,
     acpi.test_acpi,
     acpi.test_acpi_sci,

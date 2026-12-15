@@ -1,5 +1,5 @@
-//! USB: a driver for xHCI host controllers, and for boot-protocol keyboards
-//! on their root ports.
+//! USB: a driver for xHCI host controllers, and for the keyboards and
+//! pointers on their root ports.
 //!
 //! For each xHCI controller on the PCI bus it takes the controller from the
 //! firmware (the legacy-support handoff), resets it, sets up the command
@@ -9,7 +9,11 @@
 //! boot protocol gets its interrupt endpoint configured; every report it
 //! sends (modifier keys and up to six keys held) is turned into characters
 //! (US layout), with key repeat, and typed into the console with
-//! `proto::console::INPUT`. Hubs, mice and everything else are only listed.
+//! `proto::console::INPUT`. A mouse (boot protocol) or another HID pointer
+//! (report protocol: its report descriptor says where X, Y, the buttons
+//! and the wheel are; QEMU's usb-tablet) gets the same. Every key and
+//! pointer event also goes to the input server (`proto::input::FEED`).
+//! Hubs and everything else are only listed.
 //!
 //! Interrupts come as MSI messages on its endpoint; a controller without MSI
 //! is polled every few milliseconds. It prints what it found when it
@@ -20,6 +24,7 @@
 use hw::pci::*;
 use core::fmt::Write;
 use core::sync::atomic::{Ordering, fence};
+use ulib::proto::input::{ABS_MAX, ABSOLUTE, BUTTON, Event, MOTION, WHEEL};
 use ulib::*;
 
 ulib::entry!(main);
@@ -244,9 +249,14 @@ impl Events {
     }
 }
 
-/// A boot-protocol keyboard's state.
+/// A HID device the driver reads: a boot-protocol keyboard, or a pointer
+/// (a boot mouse, or one whose report descriptor says where X and Y are).
 #[derive(Clone, Copy, Default)]
-struct Kbd {
+struct Hid {
+    /// A pointer's report layout; `None` for a keyboard.
+    pointer: Option<hw::hid::Pointer>,
+    /// The pointer's buttons in its last report.
+    buttons: u32,
     dci: u32,
     ring: Ring,
     bufs: Page,
@@ -270,7 +280,7 @@ struct Dev {
     /// The first interface's class, subclass and protocol.
     iface: (u8, u8, u8),
     ep0: Ring,
-    kbd: Option<Kbd>,
+    hid: Option<Hid>,
     /// Why it isn't working, if it isn't.
     error: Option<Fail>,
 }
@@ -282,7 +292,7 @@ impl Dev {
         }
         match self.iface {
             (3, 1, 1) => "keyboard",
-            (3, 1, 2) => "mouse (not supported yet)",
+            (3, 1, 2) => "mouse",
             (3, _, _) => "HID device",
             (1, _, _) => "audio device",
             (2, _, _) | (0x0A, _, _) => "communications device",
@@ -486,15 +496,19 @@ impl Ctrl {
             (dev.vid, dev.pid, dev.dev_class) = (vid, pid, dev_class);
         }
 
-        // The first configuration: its interfaces, and a boot keyboard's
-        // interrupt endpoint if it has one.
+        // The first configuration: its interfaces, and the interrupt
+        // endpoint of a HID interface: a boot keyboard's if it has one, else
+        // the first other HID one's (a mouse, a tablet).
         let head = self.control(d, 0x80, GET_DESCRIPTOR, 2 << 8, 0, 9)?;
         let total = u16::from_le_bytes([head[2], head[3]]).clamp(9, 4096);
         let config_value = head[5];
         let all = self.control(d, 0x80, GET_DESCRIPTOR, 2 << 8, 0, total)?;
         let mut first_iface = None;
-        let mut kbd_iface = None; // (interface number, endpoint address, max packet, interval)
+        // (interface number, class triple, endpoint address, max packet,
+        // interval, report descriptor length)
+        let mut hid_iface: Option<(u8, (u8, u8, u8), u8, u32, u8, u16)> = None;
         let mut cur: Option<(u8, (u8, u8, u8))> = None;
+        let mut report_len = 0u16;
         let mut i = 0;
         while i + 2 <= all.len() {
             let len = all[i] as usize;
@@ -507,12 +521,19 @@ impl Ctrl {
                     let c = (b[5], b[6], b[7]);
                     first_iface.get_or_insert(c);
                     cur = Some((b[2], c));
+                    report_len = 0;
                 }
+                // The HID descriptor: the report descriptor's length.
+                0x21 if len >= 9 && b[6] == 0x22 => report_len = u16::from_le_bytes([b[7], b[8]]),
                 5 if len >= 7 => {
-                    if let Some((num, (3, 1, 1))) = cur {
-                        if b[2] & 0x80 != 0 && b[3] & 3 == 3 && kbd_iface.is_none() {
+                    if let Some((num, c @ (3, _, _))) = cur {
+                        let better = match hid_iface {
+                            None => true,
+                            Some((_, had, ..)) => had != (3, 1, 1) && c == (3, 1, 1),
+                        };
+                        if b[2] & 0x80 != 0 && b[3] & 3 == 3 && better {
                             let mp = u16::from_le_bytes([b[4], b[5]]) & 0x7FF;
-                            kbd_iface = Some((num, b[2], mp as u32, b[6]));
+                            hid_iface = Some((num, c, b[2], mp as u32, b[6], report_len));
                         }
                     }
                 }
@@ -521,11 +542,24 @@ impl Ctrl {
             i += len;
         }
         self.devs[d].as_mut().unwrap().iface = first_iface.unwrap_or_default();
-        let Some((iface, ep_addr, ep_maxp, interval)) = kbd_iface else {
+        let Some((iface, class, ep_addr, ep_maxp, interval, report_len)) = hid_iface else {
             return Ok(()); // listed, not driven
         };
         self.control(d, 0x00, SET_CONFIGURATION, config_value as u16, 0, 0)?;
-        self.control(d, 0x21, HID_SET_PROTOCOL, 0, iface as u16, 0)?; // boot protocol
+        let pointer = match class {
+            (3, 1, 1) | (3, 1, 2) => {
+                self.control(d, 0x21, HID_SET_PROTOCOL, 0, iface as u16, 0)?; // boot protocol
+                (class == (3, 1, 2)).then_some(hw::hid::Pointer::BOOT_MOUSE)
+            }
+            _ => {
+                // Report protocol: where its report keeps X and Y.
+                let desc = self.control(d, 0x81, GET_DESCRIPTOR, 0x22 << 8, iface as u16, report_len.clamp(1, 4096))?;
+                match hw::hid::parse_pointer(desc) {
+                    Some(p) => Some(p),
+                    None => return Ok(()), // not a pointer: listed, not driven
+                }
+            }
+        };
 
         // Its interrupt IN endpoint.
         let dci = (ep_addr as u32 & 0xF) * 2 + 1;
@@ -549,13 +583,14 @@ impl Ctrl {
         ic.w32(off + 16, ep_maxp | ep_maxp << 16); // average TRB length, max ESIT payload
         self.command([ic.pa as u32, (ic.pa >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24])?;
 
-        let mut kbd = Kbd { dci, ring, bufs: self.dev_page(d, 5), len: ep_maxp.min(REPORT_BUF_SIZE as u32), ..Kbd::default() };
-        kbd.bufs.zero();
+        let mut hid =
+            Hid { pointer, dci, ring, bufs: self.dev_page(d, 5), len: ep_maxp.min(REPORT_BUF_SIZE as u32), ..Hid::default() };
+        hid.bufs.zero();
         for n in 0..REPORT_BUFS {
-            let buf = kbd.bufs.pa + n * REPORT_BUF_SIZE;
-            queue_report(&mut kbd, buf);
+            let buf = hid.bufs.pa + n * REPORT_BUF_SIZE;
+            queue_report(&mut hid, buf);
         }
-        self.devs[d].as_mut().unwrap().kbd = Some(kbd);
+        self.devs[d].as_mut().unwrap().hid = Some(hid);
         wr(self.db + slot as u64 * 4, dci);
         Ok(())
     }
@@ -608,8 +643,15 @@ impl Ctrl {
         } else {
             let _ = write!(out, "{}", speed_name(dev.speed));
         }
-        if let Some(k) = dev.kbd {
-            let _ = write!(out, ", typing into the console ({} reports)", k.reports);
+        match dev.hid {
+            Some(Hid { pointer: Some(p), reports, .. }) => {
+                let what = if p.absolute { "absolute" } else { "relative" };
+                let _ = write!(out, ", a pointer ({}) for the input server ({} reports)", what, reports);
+            }
+            Some(k) => {
+                let _ = write!(out, ", typing into the console ({} reports)", k.reports);
+            }
+            None => {}
         }
         if let Some(e) = dev.error {
             let _ = write!(out, ": FAILED: ");
@@ -637,7 +679,7 @@ impl Ctrl {
             EV_TRANSFER => {
                 let (slot, ep) = (event_slot(ev), event_ep(ev));
                 let Some(d) = self.devs.iter().position(|d| d.is_some_and(|d| d.slot == slot)) else { return };
-                let Some(mut k) = self.devs[d].unwrap().kbd else { return };
+                let Some(mut k) = self.devs[d].unwrap().hid else { return };
                 if ep != k.dci {
                     return;
                 }
@@ -645,24 +687,29 @@ impl Ctrl {
                     if matches!(completion(ev), CC_SUCCESS | CC_SHORT_PACKET) {
                         let got = k.len.saturating_sub(ev[2] & 0xFF_FFFF) as usize;
                         let va = k.bufs.va + (buf - k.bufs.pa);
-                        let report = unsafe { core::slice::from_raw_parts(va as *const u8, got.min(8)) };
-                        if report.len() >= 3 {
+                        let report = unsafe { core::slice::from_raw_parts(va as *const u8, got.min(REPORT_BUF_SIZE as usize)) };
+                        if let Some(p) = k.pointer {
+                            if let Some(st) = p.decode(report) {
+                                k.reports += 1;
+                                pointer_report(&mut k, &p, st);
+                            }
+                        } else if report.len() >= 3 {
                             k.reports += 1;
-                            keyboard_report(&mut k, report);
+                            keyboard_report(&mut k, &report[..report.len().min(8)]);
                         }
                     }
                     // Give the buffer back for the next report.
                     queue_report(&mut k, buf);
                     wr(self.db + slot as u64 * 4, k.dci);
                 }
-                self.devs[d].as_mut().unwrap().kbd = Some(k);
+                self.devs[d].as_mut().unwrap().hid = Some(k);
             }
             _ => {}
         }
     }
 }
 
-fn queue_report(k: &mut Kbd, buf: u64) {
+fn queue_report(k: &mut Hid, buf: u64) {
     k.ring.push([buf as u32, (buf >> 32) as u32, k.len, TRB_NORMAL << 10 | TRB_IOC | 1 << 2]);
 }
 
@@ -751,7 +798,7 @@ fn type_keys(bytes: &[u8]) {
     let _ = proto::console::input(console::handle(), bytes);
 }
 
-fn keyboard_report(k: &mut Kbd, r: &[u8]) {
+fn keyboard_report(k: &mut Hid, r: &[u8]) {
     let mods = r[0];
     let mut keys = [0u8; 6];
     for (i, &key) in r[2..].iter().take(6).enumerate() {
@@ -759,6 +806,18 @@ fn keyboard_report(k: &mut Kbd, r: &[u8]) {
     }
     if keys.iter().all(|&key| key == 0x01) {
         return; // too many keys at once (ErrorRollOver): nothing changed
+    }
+    // Every key down and up, modifiers too, for the input server.
+    for i in 0..8 {
+        if (mods ^ k.mods) & 1 << i != 0 {
+            event(Event::key(0xE0 + i, mods & 1 << i != 0));
+        }
+    }
+    for &key in keys.iter().filter(|&&key| key >= 4 && !k.keys.contains(&key)) {
+        event(Event::key(key as u16, true));
+    }
+    for &key in k.keys.iter().filter(|&&key| key >= 4 && !keys.contains(&key)) {
+        event(Event::key(key as u16, false));
     }
     let mut out = [0u8; 6];
     let mut n = 0;
@@ -784,8 +843,60 @@ fn keyboard_report(k: &mut Kbd, r: &[u8]) {
     type_keys(&out[..n]);
 }
 
+/// A pointer's report: motion or a position, buttons that changed, the
+/// wheel, as events for the input server.
+fn pointer_report(k: &mut Hid, p: &hw::hid::Pointer, st: hw::hid::State) {
+    if p.absolute {
+        let scale = |v: i32, f: &hw::hid::Field| {
+            let span = (f.max as i64 - f.min as i64).max(1);
+            ((v as i64 - f.min as i64).clamp(0, span) * ABS_MAX as i64 / span) as i32
+        };
+        event(Event { kind: ABSOLUTE, code: 0, value: 0, x: scale(st.x, &p.x), y: scale(st.y, &p.y) });
+    } else if st.x != 0 || st.y != 0 {
+        event(Event { kind: MOTION, code: 0, value: 0, x: st.x, y: st.y });
+    }
+    let changed = st.buttons ^ k.buttons;
+    for i in 0..32 {
+        if changed & 1 << i != 0 {
+            event(Event { kind: BUTTON, code: i + 1, value: (st.buttons >> i & 1) as i32, x: 0, y: 0 });
+        }
+    }
+    k.buttons = st.buttons;
+    if st.wheel != 0 {
+        event(Event { kind: WHEEL, code: 0, value: st.wheel, x: 0, y: 0 });
+    }
+}
+
+/// Events for the input server, sent after each round of the event rings.
+struct Pending(core::cell::UnsafeCell<([Event; 64], usize)>);
+unsafe impl Sync for Pending {}
+static PENDING: Pending = Pending(core::cell::UnsafeCell::new(([Event { kind: 0, code: 0, value: 0, x: 0, y: 0 }; 64], 0)));
+
+fn event(e: Event) {
+    let p = unsafe { &mut *PENDING.0.get() };
+    if p.1 == p.0.len() {
+        flush_events();
+    }
+    p.0[p.1] = e;
+    p.1 += 1;
+}
+
+/// Feed what has gathered to the input server (if it is gone, the events
+/// are lost: keys still reach the console).
+fn flush_events() {
+    let p = unsafe { &mut *PENDING.0.get() };
+    if p.1 > 0 {
+        static INPUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if INPUT.load(Ordering::Relaxed) == 0 {
+            INPUT.store(handle("input"), Ordering::Relaxed);
+        }
+        let _ = proto::input::feed(INPUT.load(Ordering::Relaxed), &p.0[..p.1]);
+        p.1 = 0;
+    }
+}
+
 /// Repeat held keys that are due; returns when the next one is (ns).
-fn repeat(k: &mut Kbd, now: u64) -> Option<u64> {
+fn repeat(k: &mut Hid, now: u64) -> Option<u64> {
     let (key, due) = k.held?;
     if now >= due {
         if let Some(c) = key_char(key, k.mods, k.caps) {
@@ -1024,8 +1135,11 @@ fn main() {
         e.show(&mut line);
         println!("{}", line.as_str());
     }
-    let keyboards = ctrls.iter().flatten().flat_map(|c| c.devs.iter().flatten()).filter(|d| d.kbd.is_some()).count();
-    println!("usb: ready, {} controller{}, {} keyboard{}", n, if n == 1 { "" } else { "s" }, keyboards, if keyboards == 1 { "" } else { "s" });
+    let hids = || ctrls.iter().flatten().flat_map(|c| c.devs.iter().flatten()).filter_map(|d| d.hid);
+    let keyboards = hids().filter(|h| h.pointer.is_none()).count();
+    let pointers = hids().filter(|h| h.pointer.is_some()).count();
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    println!("usb: ready, {} controller{}, {} keyboard{}, {} pointer{}", n, s(n), keyboards, s(keyboards), pointers, s(pointers));
 
     let polled = ctrls.iter().flatten().any(|c| c.irq.is_none());
     let mut m = Message::new(0);
@@ -1035,7 +1149,7 @@ fn main() {
         let mut next = if polled { Some(now + POLL_MS * 1_000_000) } else { None };
         for c in ctrls.iter_mut().flatten() {
             for d in c.devs.iter_mut().flatten() {
-                if let Some(k) = d.kbd.as_mut() {
+                if let Some(k) = d.hid.as_mut() {
                     if let Some(t) = repeat(k, now) {
                         next = Some(next.map_or(t, |n: u64| n.min(t)));
                     }
@@ -1049,6 +1163,7 @@ fn main() {
         for c in ctrls.iter_mut().flatten() {
             c.service();
         }
+        flush_events();
         if is_err(r) || r == 0 || m.badge & IRQ_BADGE != 0 {
             continue;
         }

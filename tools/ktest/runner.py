@@ -28,6 +28,7 @@ class State:
         # turn there.
         self.console_states = ("recv-blocked",)
         self.monitor = None  # QEMU's HMP socket, when there is one
+        self.qmp = None  # and its QMP one
 
 
 def named(tests):

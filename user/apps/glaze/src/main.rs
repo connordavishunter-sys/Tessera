@@ -153,6 +153,7 @@ fn run(cmdline: &str) {
         "handles" => handles(),
         "shm" => shm_cmd(parts),
         "events" => events(parts),
+        "input" => input(parts),
         "call" => raw(true, parts),
         "dup" => dup(parts),
         "mint" => mint(parts),
@@ -222,7 +223,8 @@ fn help() {
     println!("  sleep <ms>      sleep, and show how long it took");
     println!("  timeout         try IPC timeouts: recv, a call nobody answers, a poll");
     println!("  spin [ms]       busy-loop, then show timer interrupts and context switches meanwhile");
-    println!("  events new|wait <ms> [period]|free  one endpoint receiving timer ticks, notifications and calls");
+    println!("  events new|wait <ms> [period]|late <ms> <period>|free  one endpoint receiving timer ticks, notifications and calls");
+    println!("  input [watch <ms>]  the input server's counts; or print every key and pointer event for a while");
     println!("  handles         list my handles: name, kind, badge, endpoint, protocol state, rights");
     println!("  call <h> <label> [ms]  call through handle h with any label (name or number)");
     println!("  send <h> <label>       the same as a one-way send");
