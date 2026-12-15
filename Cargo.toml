@@ -14,10 +14,12 @@ members = [
     "lib/*",
     "tools/kx",
     "tools/config",
+    "tools/gfxref",
     "user/build-support",
     "user/ulib",
     "user/ulib-virtio",
     "user/ulib-disk",
+    "user/toolkit",
     "user/drivers/*",
     "user/services/*",
     "user/apps/*",
@@ -31,9 +33,11 @@ storage = { path = "lib/storage" }
 calendar = { path = "lib/calendar" }
 heap = { path = "lib/heap" }
 hw = { path = "lib/hw" }
+gfx = { path = "lib/gfx" }
 ulib = { path = "user/ulib" }
 ulib-virtio = { path = "user/ulib-virtio" }
 ulib-disk = { path = "user/ulib-disk" }
+toolkit = { path = "user/toolkit" }
 build-support = { path = "user/build-support" }
 
 # The programs abort on panic (ulib's handler ends the task); tests still

@@ -1,4 +1,4 @@
-//! The ramdisk: memory served as a block device (`proto::block::PROTOCOL`), 4 MiB
+//! The ramdisk: memory served as a block device (`proto::block::PROTOCOL`), 6 MiB
 //! unless kiln.kconfig's `RAMDISK_MIB` says otherwise.
 //! It holds the file system's log.
 //!

@@ -31,7 +31,16 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
      focused one. Done.
   4. a restartable compositor: clients keep their surfaces and reattach.
      Done.
-- **G5. Toolkit** (step 14).
+- **G5. Toolkit** (step 14), our own widgets on fontdue and tiny-skia. In
+  three parts:
+  1. text: the fonts (Inter, JetBrains Mono) in the ramdisk, `gfx` (a
+     canvas, the theme, text with GPOS kerning) and `toolkit` (an app's
+     window, present, its event loop), shown by `fonts`; checked pixel
+     for pixel against the host. Done.
+  2. windows in the style: transparency in the compositor, so windows
+     have rounded corners, a soft shadow and a border; the Clay desktop.
+  3. widgets: label, button, text field, a text grid for the terminal,
+     layout, and a keymap from key codes to characters.
 - **G6. A terminal running glaze** (step 15).
 
 Then: virtio-gpu and virtio-input (steps 10 and 11), limits (step 7) as
@@ -222,9 +231,8 @@ virtio-net isn't needed for the GUI; it can go before or after.
 13. **Compositor / display server.** Owns virtio-gpu and the input server.
     Clients draw into shared surfaces and send damage; it composes,
     flushes, and routes input to the focused window.
-14. **Toolkit.** Our own, not a port: font rendering (from the DejaVu
-    font already used by the console; a rasteriser crate such as
-    `fontdue` only with the user's OK to download it), basic widgets
+14. **Toolkit.** Our own, not a port: font rendering (fontdue, with the
+    user's OK, and tiny-skia for shapes), basic widgets
     (window, button, text field, a text grid for the terminal), and an
     event loop on top of step 6.
 15. **A terminal running glaze**, the first real app.

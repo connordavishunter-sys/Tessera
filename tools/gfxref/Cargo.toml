@@ -1,0 +1,8 @@
+[package]
+name = "gfxref"
+version = "0.1.0"
+edition = "2024"
+description = "Draws gfx's sample scene on the host, as the tests' reference for kiln's screen"
+
+[dependencies]
+gfx.workspace = true

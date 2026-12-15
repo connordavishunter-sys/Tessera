@@ -1,0 +1,13 @@
+[package]
+name = "gfx"
+version = "0.1.0"
+edition = "2024"
+description = "Drawing for the toolkit: a canvas (tiny-skia), the theme, and text (fontdue)"
+
+[dependencies]
+# Without `std`: its `hashbrown` feature is what makes it `no_std`.
+fontdue = { version = "0.9", default-features = false, features = ["hashbrown", "simd"] }
+# Kerning pairs from GPOS (fontdue reads only the old `kern` table); the
+# version fontdue uses.
+ttf-parser = { version = "0.25", default-features = false, features = ["opentype-layout", "no-std-float"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["no-std-float"] }

@@ -5,7 +5,7 @@ import os
 import re
 
 from ktest.check import check
-from ktest.kiln import INITRD_PROGRAMS
+from ktest.kiln import INITRD_DIRS, INITRD_FONTS, INITRD_PROGRAMS, RAMDISK_MIB, RAMDISK_SEGMENTS
 from ktest.shell import since
 
 
@@ -48,13 +48,13 @@ def test_fs(m, st):
     """Files and directories on the volume the initial ramdisk holds: make,
     write (redirects), append, read, list, stat, remove, and the errors."""
     i = fs_info(m)
-    # The programs init starts and hello in /bin, and /etc/init, as the
-    # build put them.
-    files = [f"build/kx/{p}.kx" for p in INITRD_PROGRAMS] + ["initrd/etc/init"]
+    # The programs init starts and hello in /bin, /etc/init, and the fonts,
+    # as the build put them.
+    files = [f"build/kx/{p}.kx" for p in INITRD_PROGRAMS] + ["initrd/etc/init"] + list(INITRD_FONTS)
     sizes = sum(os.path.getsize(f) for f in files)
     check(i["mount"].startswith("replayed 0 chunks"), f"not the initial ramdisk's volume (which ends with a checkpoint): {i['mount']}",
           got={k: i[k] for k in ("files", "dirs", "bytes", "next_ino")},
-          want={"files": len(files), "dirs": 2, "bytes": sizes, "next_ino": len(files) + 4})
+          want={"files": len(files), "dirs": INITRD_DIRS, "bytes": sizes, "next_ino": len(files) + INITRD_DIRS + 2})
     m.run("mkdir docs")
     m.run("echo hello world > docs/a.txt")
     m.run("echo second line >> docs/a.txt")
@@ -64,11 +64,11 @@ def test_fs(m, st):
     out = m.run("ls docs")
     check(re.search(r"^\s+24  a\.txt\n\s+dir  sub/\n$", out), "ls lists the wrong entries", out)
     out = m.run("ls")
-    check(re.fullmatch(r"\s+dir  bin/\n\s+dir  etc/\n\s+dir  docs/\n", out), "ls / lists the wrong entries", out)
+    check(re.fullmatch(r"\s+dir  bin/\n\s+dir  etc/\n\s+dir  fonts/\n\s+dir  docs/\n", out), "ls / lists the wrong entries", out)
     out = m.run("stat docs/a.txt")
     check(re.fullmatch(r"docs/a\.txt: file, 24 bytes, inode (\d+)\n", out), "stat", out)
     out = m.run("stat docs")
-    check(re.fullmatch(rf"docs: directory, 2 entries, inode {len(files) + 4}\n", out), "stat of a directory", out)
+    check(re.fullmatch(rf"docs: directory, 2 entries, inode {len(files) + INITRD_DIRS + 2}\n", out), "stat of a directory", out)
     # Every open mints a handle in the fs server's table to pass back; it
     # must let go of its copy (it has 32 slots).
     for _ in range(40):
@@ -92,7 +92,7 @@ def test_fs(m, st):
     check(re.fullmatch(r"\s+24  a\.txt\n", out), "rm left entries behind", out)
     i = fs_info(m)
     check(msg="volume contents", got={k: i[k] for k in ("files", "dirs", "bytes")},
-          want={"files": len(files) + 1, "dirs": 3, "bytes": 24 + sizes})
+          want={"files": len(files) + 1, "dirs": INITRD_DIRS + 1, "bytes": 24 + sizes})
     check(i["chunks"] > 0 and i["since"] > 0, f"nothing logged: {i}")
 
 
@@ -174,7 +174,7 @@ def test_fs_restart(m, st):
 
 
 def test_fs_cleaning(m, st):
-    """Overwriting a file thousands of times goes round the 4 MiB ramdisk
+    """Overwriting a file thousands of times goes round the ramdisk
     many times: checkpoints free the segments it leaves dead, the file stays
     right, and a restart rolls forward only what came after the last
     checkpoint. Files far past the old limits (64 KiB a file, 1 MiB in all)
@@ -230,7 +230,7 @@ def test_fs_cleaning(m, st):
     for n in range(0, 48, 2):
         m.run(f"rm docs/s{n}")
     out = m.run("fs compact")
-    f = re.fullmatch(r"fs compact: cleaned (\d+) segments; (\d+) of 31 free\n", out)
+    f = re.fullmatch(rf"fs compact: cleaned (\d+) segments; (\d+) of {RAMDISK_SEGMENTS} free\n", out)
     check(f and int(f[1]) >= 1, "fs compact cleaned nothing", out)
     after = fs_info(m)
     check(after["cleaned"] >= int(f[1]), f"cleaned count {after}")
@@ -279,7 +279,7 @@ def test_fs_ramdisk(m, st):
     m.run("call block CRASH")
     since(m, start, r"kiln: restarted task \d+ 'ramdisk'")
     out = m.run("ls docs")
-    since(m, start, r"fs: the ramdisk restarted; gave it back its storage \(4096 KiB, nothing lost\)")
+    since(m, start, rf"fs: the ramdisk restarted; gave it back its storage \({RAMDISK_MIB << 10} KiB, nothing lost\)")
     check("a.txt" in out and "loud" in out, "ls after the ramdisk restart", out)
     i = fs_info(m)
     check(i["adopted"] == 1, f"ramdisk restarts {i}")

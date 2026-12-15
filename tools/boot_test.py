@@ -24,7 +24,7 @@ import time
 from ktest import runner
 from ktest.check import TestFailure
 from ktest.images import KILN_FIRST, file_hash, nvme_image, outside_kiln_hash
-from ktest.kiln import BOOT_MODULES
+from ktest.kiln import BOOT_MODULES, RAMDISK_MIB, RAMDISK_SEGMENTS
 from ktest.qemu import XHCI, hmp, qemu_command, screendump
 from ktest.screen import read_screen
 from ktest.session import PROMPT, Machine
@@ -187,8 +187,8 @@ def no_initrd(esp):
     def check(m, t):
         m.expect(rf"kiln: kernel image at .*, {BOOT_MODULES - 1} boot modules", t)
         m.expect(r"kiln: starting scheduler", t)
-        # 4 MiB holds the two checkpoint blocks and 31 whole segments.
-        m.expect(r"fs: made a new volume on the ramdisk \(3976 KiB\)\n", t)
+        # The ramdisk holds the two checkpoint blocks and whole segments.
+        m.expect(rf"fs: made a new volume on the ramdisk \({RAMDISK_SEGMENTS * 128 + 8} KiB\)\n", t)
         m.expect(r"init: can't read /etc/init: E_NOENT\n", t)
         time.sleep(1)
         if "spawned task" in m.text() or PROMPT in m.text():
@@ -220,7 +220,7 @@ def bad_init(esp):
     kx = os.path.join(ROOT, "build", "kx")
     files = [f"{kx}/{p}.kx=/bin/{p}.kx" for p in ("glaze", "ping", "hello")] + [f"{d}/etc/init=/etc/init"]
     mkvol = os.path.join(ROOT, "target", "release", "mkvol")
-    subprocess.run([mkvol, "-o", os.path.join(esp, KILN, "initrd.img"), "--size", str(4 << 20)] + files, check=True,
+    subprocess.run([mkvol, "-o", os.path.join(esp, KILN, "initrd.img"), "--size", str(RAMDISK_MIB << 20)] + files, check=True,
                    capture_output=True)
 
     def check(m, t):

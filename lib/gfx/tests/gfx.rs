@@ -1,0 +1,115 @@
+//! gfx on the host: blending, shapes, damage, the copy to a surface, and
+//! text (with the real fonts). The QEMU tests check kiln draws exactly
+//! what the host does; these check what the host draws is right.
+
+use gfx::{Canvas, Font, Rect, theme};
+
+fn font(name: &str) -> Font {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/fonts/").to_string() + name;
+    Font::from_bytes(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn inter() -> Font {
+    font("Inter-Regular.ttf")
+}
+
+#[test]
+fn blend() {
+    let mut cv = Canvas::new(4, 1).unwrap();
+    cv.clear(0x000000);
+    cv.blend(0, 0, 0xFF8040, 0);
+    cv.blend(1, 0, 0xFF8040, 255);
+    cv.blend(2, 0, 0xFF8040, 128);
+    cv.blend(9, 0, 0xFF8040, 255); // off the canvas: nothing
+    assert_eq!(cv.get(0, 0), 0x000000, "no coverage, no change");
+    assert_eq!(cv.get(1, 0), 0xFF8040, "full coverage, the colour");
+    assert_eq!(cv.get(2, 0), 0x804020, "half coverage, half way");
+}
+
+#[test]
+fn copy_to_is_rgb() {
+    let mut cv = Canvas::new(3, 2).unwrap();
+    cv.clear(0x123456);
+    cv.fill_rect(Rect::new(1, 1, 1, 1), 0xABCDEF);
+    let mut dst = vec![0u32; 4 * 2];
+    cv.copy_to(Rect::new(0, 0, 3, 2), &mut dst, 4);
+    assert_eq!(dst, [0x123456, 0x123456, 0x123456, 0, 0x123456, 0xABCDEF, 0x123456, 0], "0xRRGGBB, `stride` a row");
+}
+
+#[test]
+fn damage() {
+    let mut cv = Canvas::new(100, 50).unwrap();
+    assert_eq!(cv.take_damage(), Some(Rect::new(0, 0, 100, 50)), "a new canvas is all damage");
+    assert_eq!(cv.take_damage(), None);
+    cv.fill_rect(Rect::new(10, 10, 5, 5), 0xFFFFFF);
+    cv.fill_rect(Rect::new(90, 40, 20, 20), 0xFFFFFF);
+    assert_eq!(cv.take_damage(), Some(Rect { x0: 10, y0: 10, x1: 100, y1: 50 }), "the union, cut to the canvas");
+}
+
+#[test]
+fn round_rect() {
+    let mut cv = Canvas::new(40, 40).unwrap();
+    cv.clear(0x000000);
+    cv.fill_round_rect(Rect::new(0, 0, 40, 40), 10.0, 0xFFFFFF);
+    assert_eq!(cv.get(0, 0), 0x000000, "the corner left out");
+    assert_eq!(cv.get(20, 20), 0xFFFFFF, "the middle filled");
+    assert_eq!(cv.get(20, 0), 0xFFFFFF, "the straight edge filled");
+    let partial = (0..10).flat_map(|y| (0..10).map(move |x| (x, y))).filter(|&(x, y)| (1..0xFF).contains(&(cv.get(x, y) & 0xFF))).count();
+    assert!(partial >= 8, "the curve anti-aliased: {} pixels part covered", partial);
+    cv.clear(0x000000);
+    cv.stroke_round_rect(Rect::new(0, 0, 40, 40), 6.0, 0xFFFFFF);
+    assert_eq!(cv.get(20, 0), 0xFFFFFF, "the outline's top");
+    assert_eq!(cv.get(20, 1), 0x000000, "1 px wide");
+    assert_eq!(cv.get(20, 20), 0x000000, "hollow");
+}
+
+#[test]
+fn text() {
+    let mut f = inter();
+    let px = 20.0;
+    let line = f.line(px);
+    assert!(line.ascent > 14.0 && line.ascent < 22.0 && line.descent < 0.0 && line.height >= line.ascent - line.descent, "{:?}", line);
+    let mut cv = Canvas::new(200, 50).unwrap();
+    cv.clear(0x000000);
+    cv.take_damage();
+    let end = f.draw(&mut cv, px, 10.0, 35, 0xFFFFFF, "Hxg");
+    assert!((end - 10.0 - f.measure(px, "Hxg")).abs() < 0.01, "draw ends where measure says");
+    let ink: Vec<(i32, i32)> = (0..50).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| cv.get(x, y) != 0).collect();
+    let top = ink.iter().map(|p| p.1).min().unwrap();
+    let bottom = ink.iter().map(|p| p.1).max().unwrap();
+    let (left, right) = (ink.iter().map(|p| p.0).min().unwrap(), ink.iter().map(|p| p.0).max().unwrap());
+    assert!(top >= 35 - line.ascent as i32 - 1 && top < 35 - 10, "H's top near the cap height: {}", top);
+    assert!(bottom > 35 && bottom <= 35 - line.descent as i32 + 1, "g below the baseline: {}", bottom);
+    assert!(left >= 10 && left <= 13 && right < end as i32 + 1, "from x to where it ends: {}..{} ({})", left, right, end);
+    let shades: std::collections::BTreeSet<u32> = ink.iter().map(|&(x, y)| cv.get(x, y) & 0xFF).collect();
+    assert!(shades.len() > 10, "anti-aliased: {} shades", shades.len());
+    let d = cv.take_damage().unwrap();
+    assert!(d.x0 <= left && d.x1 > right && d.y0 <= top && d.y1 > bottom, "the damage covers the ink: {:?}", d);
+}
+
+#[test]
+fn kerning() {
+    let mut f = inter();
+    let (a, v) = (f.measure(20.0, "A"), f.measure(20.0, "V"));
+    assert!(f.measure(20.0, "AV") < a + v - 0.5, "AV kerned closer");
+    let mut cv = Canvas::new(100, 40).unwrap();
+    let end = f.draw(&mut cv, 20.0, 0.0, 30, 0xFFFFFF, "AV");
+    assert!((end - f.measure(20.0, "AV")).abs() < 0.01, "draw kerns as measure does");
+}
+
+#[test]
+fn mono_is_monospaced() {
+    let f = font("JetBrainsMono-Regular.ttf");
+    let w = f.measure(14.0, "i");
+    for s in ["W", "m", "0", "-", " "] {
+        assert_eq!(f.measure(14.0, s), w, "{:?} as wide as i", s);
+    }
+}
+
+#[test]
+fn themes() {
+    assert_eq!(gfx::Theme::by_name("clay").unwrap().accent, 0xC4572B);
+    assert_eq!(gfx::Theme::by_name("ember").unwrap().desktop, 0x161514);
+    assert_eq!(theme::EMBER.radius, theme::CLAY.radius, "Ember changes only colours");
+    assert!(gfx::Theme::by_name("nope").is_none());
+}

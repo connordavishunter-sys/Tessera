@@ -34,9 +34,17 @@ INIT_SERVICES = [line.split()[0] for line in open(INIT_CONF) if line.strip() and
 INIT_SPAWNERS = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t" and "spawn" in line.split()[3:]]
 BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init", "rng", "vblk", "input", "display")
 # What the initial ramdisk's /bin holds: what init starts, and hello.
-INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello", "demo")
-# The ramdisk's files: those programs and /etc/init (as fs says when it mounts).
-INITRD_FILES = len(INITRD_PROGRAMS) + 1
+INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello", "demo", "fonts")
+# The ramdisk's size (kiln.kconfig's default RAMDISK_MIB), and the log
+# segments (128 KiB) its volume has after the two checkpoint blocks.
+RAMDISK_MIB = 6
+RAMDISK_SEGMENTS = ((RAMDISK_MIB << 10) - 8) // 128
+# The toolkit's fonts, in /fonts (the Makefile's INITRD_FONTS).
+INITRD_FONTS = ("third_party/fonts/Inter-Regular.ttf", "third_party/fonts/JetBrainsMono-Regular.ttf")
+# The ramdisk's files: those programs, /etc/init and the fonts (as fs says
+# when it mounts), in /bin, /etc and /fonts.
+INITRD_FILES = len(INITRD_PROGRAMS) + 1 + len(INITRD_FONTS)
+INITRD_DIRS = 3
 # The boot programs and the initial ramdisk.
 BOOT_MODULES = len(BOOT_PROGRAMS) + 1
 # Where a KX image may start: from USER_BASE to 1 MiB below the stack top,

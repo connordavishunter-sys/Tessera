@@ -1,10 +1,13 @@
 """The display server: taking the screen from the console, the pointer, and
 giving the screen back."""
 
+import os
 import re
+import subprocess
 import time
 
 from ktest.check import check
+from ktest.kiln import ROOT
 from ktest.qemu import hmp, qmp, screendump
 from ktest.screen import check_screen, read_screen
 from ktest.shell import since
@@ -357,3 +360,60 @@ def test_restart(m, st):
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the restart")
+
+
+def reference(theme):
+    """gfx's sample scene drawn on the host (tools/gfxref): (w, h, px)."""
+    path = f"build/test-sample-{theme}.ppm"
+    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path, theme], check=True)
+    data = open(path, "rb").read()
+    f = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    w, h, rgb = int(f[1]), int(f[2]), data[f.end():]
+    return w, h, lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3])
+
+
+def compare(st, x, y, theme, what):
+    """The window at (x, y) against the host's sample scene in `theme`."""
+    sw, sh, ref = reference(theme)
+    time.sleep(0.2)
+    _, _, px = shot(st)
+    bad = [(i, j, px(x + i, y + j), ref(i, j)) for j in range(sh) for i in range(sw) if px(x + i, y + j) != ref(i, j)]
+    check(not bad, f"{what}: {len(bad)} of {sw * sh} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
+    check(len(set(ref(i, j) for j in range(0, sh, 3) for i in range(0, sw, 3))) > 50, f"{theme}: anti-aliased text, many shades")
+    return sw, sh
+
+
+def test_text(m, st):
+    """The toolkit's first program, `fonts`: it reads Inter and JetBrains
+    Mono from the ramdisk and draws gfx's sample scene (text at several
+    sizes with fontdue, a button and a field with tiny-skia) in a window.
+    Every pixel of it on kiln's screen is what the same code draws on the
+    host, in both themes; and again after a key switches the focused
+    one's theme and it draws everything again (its damage, not a new
+    surface)."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    use_tablet(st)
+    qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": 32767}},
+                                            {"type": "abs", "data": {"axis": "y", "value": 32767}}])
+    jobs = []
+    for theme, (x, y) in (("clay", (60, 40)), ("ember", (640, 420))):
+        out = m.run(f"start +display +fs fonts {x} {y} {theme}")
+        f = re.search(r"start: job (\d+): task \d+ 'fonts'\n", out)
+        check(f, "start fonts", out)
+        jobs.append(f[1])
+        f = m.expect(rf"fonts: surface \d+, (\d+)x(\d+) at {x},{y} \({theme}; fonts read in (\d+) ms, drawn in (\d+) ms\)\n", 10)
+        if theme == "clay":
+            st.info.append(f"toolkit: fonts read in {f[3]} ms, the sample drawn in {f[4]} ms")
+        sw, sh = compare(st, x, y, theme, theme)
+        check((int(f[1]), int(f[2])) == (sw, sh), "the sample's size", f[0])
+    # The second has the keyboard: a key switches it to Clay.
+    start = len(m.text())
+    sendkeys(st, "f1")
+    since(m, start, r"fonts: theme clay\n", 5)
+    compare(st, 640, 420, "clay", "ember switched to clay")
+    check(info(m)["surfaces"] == 2, "the same two surfaces", info(m))
+    for j in jobs:
+        check("was killed" in m.run(f"kill {j}"), "kill fonts")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the text")

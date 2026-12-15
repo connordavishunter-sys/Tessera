@@ -90,6 +90,7 @@ SUITE = [
     gui.test_surfaces,
     gui.test_windows,
     gui.test_restart,
+    gui.test_text,
     drivers.test_usb_poke,
     acpi.test_acpi,
     acpi.test_acpi_sci,

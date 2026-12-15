@@ -1,0 +1,14 @@
+[package]
+name = "toolkit"
+version = "0.1.0"
+edition = "2024"
+description = "kiln's GUI toolkit: an app's window, its event loop, fonts from the file system; drawing is gfx's"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+gfx.workspace = true

@@ -133,11 +133,12 @@ menu "File system"
 config RAMDISK_MIB
     int "Ramdisk size (MiB)"
     range 2 6
-    default 4
+    default 6
     help
       The ramdisk's memory, in 1 MiB memory objects, which the volume
       in it fills to about two thirds (the rest is kept for the
-      cleaner). The initial ramdisk image is made for this size. At
+      cleaner). The initial ramdisk image is made for this size, and
+      holds the programs and the toolkit's fonts (about 0.7 MiB). At
       most 6: the fs server maps every object, and a task holds at
       most 8 mappings (one more is for the buffers cp and fill lend).
 

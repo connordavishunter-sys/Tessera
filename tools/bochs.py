@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 
 from ktest import runner  # noqa: E402 (after the path)
 from ktest.check import TestFailure, check  # noqa: E402
-from ktest.kiln import INITRD_FILES  # noqa: E402
+from ktest.kiln import INITRD_DIRS, INITRD_FILES  # noqa: E402
 from ktest.session import PROMPT, Machine  # noqa: E402
 from ktest.shell import wait_for  # noqa: E402
 from ktest.tests import BY_NAME  # noqa: E402
@@ -334,7 +334,7 @@ def boot_to_prompt(m, st):
     for line in (r"nvme: no NVMe controller\n", r"vblk: no virtio block device\n",
                  r"diskfs: no disk: nothing to mount\n",
                  r"acpi: ready: DSDT and 0 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, \d+ warnings?\n",
-                 rf"fs: mounted: replayed 0 chunks in \d+ us: {INITRD_FILES} files, 2 directories, \d+ bytes\n",
+                 rf"fs: mounted: replayed 0 chunks in \d+ us: {INITRD_FILES} files, {INITRD_DIRS} directories, \d+ bytes\n",
                  r"init: started 'shout' \(filter upper\) as task \d+, pipe registered\n"):
         wait_for(m, line, 20 * m.slow)
 

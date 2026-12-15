@@ -90,12 +90,14 @@ BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
   $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input display
 # Programs only spawned (by glaze), not started by init.
-SPAWNED    := hello demo
-# The initial ramdisk: a kiln volume with these programs in /bin and the
-# files under initrd/ (such as /etc/init), made for the configured size.
+SPAWNED    := hello demo fonts
+# The initial ramdisk: a kiln volume with these programs in /bin, the
+# files under initrd/ (such as /etc/init) and the toolkit's fonts in
+# /fonts, made for the configured size.
 INITRD     := build/initrd.img
-INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) demo
-RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),4) << 20 )))
+INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) demo fonts
+INITRD_FONTS := third_party/fonts/Inter-Regular.ttf=/fonts/inter.ttf third_party/fonts/JetBrainsMono-Regular.ttf=/fonts/mono.ttf
+RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),6) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 # User mode: the kernel built as a Linux program, and the boot programs it
 # reads (those without devices to drive) with the initial ramdisk.
@@ -153,7 +155,7 @@ user: kx-tools
 	mkdir -p build/kx
 	for p in $(PROGRAMS) $(SPAWNED); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
 	$(KX_TOOLS)/mkvol -o $(INITRD) --size $(RAMDISK_BYTES) $(foreach p,$(INITRD_BIN),build/kx/$(p).kx=/bin/$(p).kx) \
-	  $(foreach f,$(shell cd initrd && find . -type f | sort),initrd/$(f:./%=%)=/$(f:./%=%))
+	  $(foreach f,$(shell cd initrd && find . -type f | sort),initrd/$(f:./%=%)=/$(f:./%=%)) $(INITRD_FONTS)
 
 kernel:
 	cd kernel && cargo build --release

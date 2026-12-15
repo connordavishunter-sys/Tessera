@@ -447,7 +447,10 @@ client is killed the other gets the keyboard. `restart` crashes the
 display server under three clients: each shows its surface again where
 it was (one dragged elsewhere, which only it knew), an animated one runs
 on through it, no surface is shown twice, and input reaches the
-surfaces shown again.
+surfaces shown again. `text` runs the toolkit's `fonts` program in both
+themes and compares every pixel of its window with what `gfxref` draws
+on the host from the same code; `cargo test -p gfx` checks that drawing
+itself (blending, rounded corners, kerning, where text lands).
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -696,7 +699,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
-| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart) |
+| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart). `start +display +fs fonts <x> <y> [clay\|ember]` shows the toolkit's text and shapes |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -735,6 +738,8 @@ lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the ke
                   checkpoints, roll-forward, cleaning) and the GUID partition table (gpt.rs)
   calendar/       dates BC and AD for any i64 of seconds, and the CMOS clock's registers
   heap/           the allocator ulib makes global
+  gfx/            the toolkit's drawing: a canvas (tiny-skia), text (fontdue, with GPOS
+                  kerning), the theme (Clay, Ember), and the sample scene
   hw/             device and firmware layouts: pci.rs (BARs, the capability walk, class
                   names), nvme.rs and virtio.rs (registers, commands, split rings, the
                   whitelists), acpi.rs (RSDP, XSDT, MADT, FADT, MCFG, HPET), clock.rs (the
@@ -773,7 +778,7 @@ kernel/  the microkernel
   src/trace.rs    the IPC trace ring
   src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
-Cargo.toml   the workspace: the user crates, lib/ and the host tools (abi, tools/kx, tools/config),
+Cargo.toml   the workspace: the user crates, lib/ and the host tools (abi, tools/kx, tools/config, tools/gfxref),
              one lock file and one target/; the kernel and loader build in their own folders
 user/        user space, a crate per program
   ulib/          the runtime every program links: system calls, IPC, the entry point and
@@ -784,6 +789,7 @@ user/        user space, a crate per program
   ulib-virtio/   virtio devices: finding one, setting it up, its split virtqueues
   ulib-disk/     what whole-disk drivers share: the GPT, the kiln partition, lent buffers,
                  the disk protocol
+  toolkit/       GUI programs' window, present, event loop and fonts (drawing is lib/gfx)
   build-support/ the build script every program shares: how it is linked (see below)
   pie.ld         linker script: static position-independent programs, a page per segment
   drivers/       the boot programs that drive devices
@@ -794,7 +800,7 @@ user/        user space, a crate per program
     rng/         the virtio entropy device, on ulib-virtio
     vblk/        the virtio block device, on ulib-virtio and ulib-disk
   services/      the boot programs that serve the rest
-    ramdisk/     memory as a block device (4 MiB by default), its storage shared with fs
+    ramdisk/     memory as a block device (6 MiB by default), its storage shared with fs
     fs/          the fs server: storage::fs over the fs protocol, its log on the ramdisk; also
                  the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
     names/       the name server
@@ -816,8 +822,10 @@ user/        user space, a crate per program
                  carries and their assembled .wasm
     hello/       the test program, for run and start
     demo/        a display client: a surface in shared memory, still or animated
+    fonts/       the toolkit's first program: gfx's sample scene in a window
 initrd/      files for the initial ramdisk besides the programs: etc/init
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
+third_party/fonts/ Inter 4.1 and JetBrains Mono 2.304 (OFL), unchanged (see README.md there)
 tools/acpi/        the test SSDT: a battery, an AC adapter and a lid
 tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
@@ -827,6 +835,7 @@ tools/boot_test.py boots altered ESPs (missing or corrupt files)
 tools/um_test.py   the tests for user mode: boot, ps, power-off, and the QEMU suite's tests that apply
 tools/bochs.py     kiln in Bochs: run, debug, and a smoke suite
 tools/kx/          host tools (kx-tools): elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk)
+tools/gfxref/      draws gfx's sample scene on the host: the text test's reference
 tools/config/      the configuration's core (kiln.kconfig, .config, abi::config) and the terminal menu (kconfig)
 tools/xconfig/     the configuration in a window (egui), with make's targets
 kiln.kconfig       the build options (see Configuration)
@@ -853,13 +862,14 @@ build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
 build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng, vblk, input, display
                                  (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
-build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init and, in /bin,
-                                 glaze, ping, filter, time, wasm and hello (wasm and hello unless left out)
+build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init, the fonts in
+                                 /fonts and, in /bin, glaze, ping, filter, time, wasm, hello (wasm
+                                 and hello unless left out), demo and fonts
 ```
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
-programs in `INITRD_BIN` (Makefile; the configuration picks them) to `/bin` and the files
-under `initrd/` to the same paths, with `storage::fs` itself, so the volume is
+programs in `INITRD_BIN` (Makefile; the configuration picks them) to `/bin`, the files
+under `initrd/` to the same paths and the fonts to `/fonts`, with `storage::fs` itself, so the volume is
 exactly what the fs server mounts. To change a program, replace its `.kx`
 file (or rebuild `initrd.img`); neither the loader nor the kernel needs
 rebuilding.
@@ -1607,6 +1617,25 @@ it straight back and draws; the surfaces come back within a second. The
 stacking order and the focus start afresh. Until there is a terminal window (G6) the GUI is
 something to turn on, not where the machine starts.
 
+**Toolkit.** GUI programs draw with `gfx` (`lib/gfx`): a canvas that is
+a tiny-skia pixmap (anti-aliased shapes: rounded rectangles, outlines),
+which remembers what changed; text with fontdue, glyphs rasterised once
+per size and kept, kerned from the font's GPOS table (fontdue reads only
+the old `kern` table, which Inter doesn't have; ttf-parser reads the
+pairs once, for printable ASCII); and the theme, every colour and size
+in one place: "Clay", light warm paper tones with a terracotta accent,
+and "Ember", its dark mode. No shaping: one glyph per character, left to
+right. The fonts are Inter (the interface) and JetBrains Mono (the
+terminal), unmodified, in the ramdisk's `/fonts` (`third_party/fonts`,
+both under the OFL). `toolkit` (`user/toolkit`) is the kiln side: an
+app's window (a `display::Window`, so it survives a display server
+restart), `present` (the canvas's damage copied into the surface and
+sent), an event loop that waits for frames, input and the restart check,
+and fonts read from the file system. The `fonts` program shows gfx's
+sample scene with it: `start +display +fs fonts <x> <y> [clay|ember]`.
+The same `gfx` builds on the host, where `gfxref` draws that scene too,
+so the tests compare kiln's screen with it pixel for pixel.
+
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all
 described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of
 it on the development laptop). The `acpi` server runs it with
@@ -1656,7 +1685,7 @@ how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
 **Files.** The file system is two servers. The `ramdisk` holds
-4 MiB of memory, four memory objects of 1 MiB, starting out with the
+6 MiB of memory, six memory objects of 1 MiB, starting out with the
 initial ramdisk's volume (see Spawning tasks), and serves it over the
 block protocol: glaze may read it a 128-byte piece at a time. The `fs`
 server serves the fs protocol. It asks the ramdisk for handles
@@ -1869,7 +1898,7 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   the disk has a kiln data partition (the test disk does; the laptop's
   doesn't, and making one there is the next step on real hardware). Each
   volume: at most 4096 nodes and 4 GiB of device, files up to 4 GiB; the
-  ramdisk's 4 MiB fills at about 2.5 MB of files, as some segments are
+  ramdisk's 6 MiB fills at about 4 MB of files (0.7 MB of them the fonts), as some segments are
   kept back for the cleaner and it can't pack a volume tight; names up
   to 48 printable ASCII characters; no rename, links, timestamps or
   permissions beyond the handle's rights. A write of more than 15 blocks
