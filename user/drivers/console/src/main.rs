@@ -4,6 +4,8 @@
 //!   * the PS/2 keyboard.
 //! Interrupts arrive as IPC messages from the kernel. Clients talk to it with
 //! `call`: proto::console::WRITE, proto::console::READ (deferred reply until input arrives), ...
+//! The display server may take the screen (`SCREEN`): the text is kept
+//! meanwhile, and redrawn when the screen comes back.
 #![no_std]
 #![no_main]
 
@@ -69,6 +71,9 @@ struct Term {
     esc: Esc,
     params: [u16; 4],
     nparams: usize,
+    /// Someone else (the display server) has the screen: keep the cells,
+    /// draw nothing.
+    hidden: bool,
 }
 
 impl Term {
@@ -89,6 +94,7 @@ impl Term {
             esc: Esc::None,
             params: [0; 4],
             nparams: 0,
+            hidden: false,
         }
     }
 
@@ -102,6 +108,9 @@ impl Term {
     }
 
     fn fill_rows(&mut self, y0: usize, y1: usize) {
+        if self.hidden {
+            return;
+        }
         let bg = self.pixel(BG);
         for y in y0..y1 {
             let row = unsafe { self.base.add(y * self.stride) };
@@ -122,6 +131,9 @@ impl Term {
 
     /// Draw cell (x, y) from `cells`, with the cursor's underline if asked.
     fn draw_cell(&mut self, x: usize, y: usize, cursor: bool) {
+        if self.hidden {
+            return;
+        }
         let cell = self.cells[y * self.cols + x];
         let c = cell as u8;
         let glyph = if (FIRST..=LAST).contains(&c) { GLYPHS[(c - FIRST) as usize] } else { [0; 16] };
@@ -250,6 +262,24 @@ impl Term {
                     self.newline();
                 }
             }
+        }
+    }
+
+    /// Give the screen up (`true`) or take it back, drawing all of it.
+    fn set_hidden(&mut self, hidden: bool) {
+        if hidden == self.hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if !hidden {
+            self.fill_rows(0, self.rows * CH);
+            for y in 0..self.rows {
+                for x in 0..self.cols {
+                    self.draw_cell(x, y, false);
+                }
+            }
+            self.cursor = None;
+            self.show_cursor();
         }
     }
 
@@ -717,6 +747,17 @@ fn main() {
                         input.push(c);
                     }
                     m.label = 0;
+                    m.len = 0;
+                    reply(r, &m);
+                }
+                proto::console::SCREEN => {
+                    m.label = match term.as_mut() {
+                        Some(t) => {
+                            t.set_hidden(m.args[0] != 0);
+                            0
+                        }
+                        None => E_INVAL, // no framebuffer
+                    };
                     m.len = 0;
                     reply(r, &m);
                 }

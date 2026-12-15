@@ -5,7 +5,7 @@ earlier ones left, in the machine and in `st`), so the order matters.
 um_test.py and bochs.py run the ones that hold there, by name.
 """
 
-from ktest.tests import acpi, boot, clock, disks, drivers, fs, glaze, ipc, memory, tasks, trace, wasm
+from ktest.tests import acpi, boot, clock, disks, drivers, fs, glaze, gui, ipc, memory, tasks, trace, wasm
 
 SUITE = [
     boot.test_boot,
@@ -86,6 +86,7 @@ SUITE = [
     drivers.test_usb,
     drivers.test_usb_keyboard,
     drivers.test_input,
+    gui.test_display,
     drivers.test_usb_poke,
     acpi.test_acpi,
     acpi.test_acpi_sci,

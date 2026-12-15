@@ -32,7 +32,7 @@ INIT_CONF = os.path.join(ROOT, "initrd", "etc", "init")
 INIT_SERVICES = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t"]
 # Those init lets spawn (the `spawn` option).
 INIT_SPAWNERS = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t" and "spawn" in line.split()[3:]]
-BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init", "rng", "vblk", "input")
+BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init", "rng", "vblk", "input", "display")
 # What the initial ramdisk's /bin holds: what init starts, and hello.
 INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello")
 # The boot programs and the initial ramdisk.

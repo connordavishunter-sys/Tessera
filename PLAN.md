@@ -22,7 +22,14 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
   owner runs next.
 - **G4. Compositor** (step 13), drawing on the UEFI framebuffer: clients
   draw into shared surfaces and send damage; it composes, draws the
-  cursor, and routes input to the focused window.
+  cursor, and routes input to the focused window. In four parts:
+  1. the display server takes the screen from the console (and gives it
+     back), with a background and a pointer from the input server. Done.
+  2. surfaces: clients draw into shared memory and send damage; composed
+     on the frame tick;
+  3. input routing: focus, raising and dragging windows, keys to the
+     focused one;
+  4. a restartable compositor: clients keep their surfaces and reattach.
 - **G5. Toolkit** (step 14).
 - **G6. A terminal running glaze** (step 15).
 

@@ -271,6 +271,8 @@ def test_handles(m, st):
     want["vblk"] = ("client", "'glaze'", "disk", "ready", restarts["vblk"], ["call", "trace"])
     # The input server: glaze may subscribe, not feed.
     want["input"] = ("client", "'glaze'", "input", "ready", restarts["input"], ["call", "trace"])
+    # The display server: glaze may turn it on and off.
+    want["display"] = ("client", "'glaze'", "display", "ready", restarts["display"], ["call", "trace", "SHOW"])
     check(msg="glaze's handles", output=out, got=rows, want=want)
 
 

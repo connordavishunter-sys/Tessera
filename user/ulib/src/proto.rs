@@ -89,6 +89,10 @@ pub mod console {
     pub fn clear(h: u64) -> Result<()> {
         simple(h, CLEAR, TIMEOUT_NEVER)
     }
+    /// Give the screen up (`true`) or take it back (needs `R_SCREEN`).
+    pub fn screen(h: u64, give_up: bool) -> Result<()> {
+        call_in(h, &mut request(SCREEN, &[give_up as u64], b""), TIMEOUT_NEVER)
+    }
     /// Needs `R_POWER`; returns only if it fails.
     pub fn reboot(h: u64) -> Error {
         simple(h, REBOOT, TIMEOUT_NEVER).err().unwrap_or(Error::new(E_INVAL))
@@ -280,6 +284,48 @@ pub mod input {
         let mut m = request(STATS, &[], b"");
         call_in(h, &mut m, TIMEOUT_NEVER)?;
         Ok(m.args)
+    }
+}
+
+pub mod display {
+    pub use abi::proto::display::*;
+    use super::*;
+
+    /// What `INFO` says.
+    pub struct Info {
+        pub on: bool,
+        pub width: u64,
+        pub height: u64,
+        pub pointer: (u32, u32),
+        pub frames: u64,
+        pub events: u64,
+        pub ticks: u64,
+        pub idle_ticks: u64,
+    }
+
+    pub fn on(h: u64) -> Result<()> {
+        simple(h, ON, 5_000)
+    }
+    pub fn off(h: u64) -> Result<()> {
+        simple(h, OFF, 5_000)
+    }
+    pub fn crash(h: u64) -> Result<()> {
+        simple(h, CRASH, 5_000)
+    }
+    pub fn info(h: u64) -> Result<Info> {
+        let mut m = request(INFO, &[], b"");
+        call_in(h, &mut m, 5_000)?;
+        let n = |i: usize| u64::from_le_bytes(m.data[i * 8..i * 8 + 8].try_into().unwrap());
+        Ok(Info {
+            on: m.args[0] != 0,
+            width: m.args[1],
+            height: m.args[2],
+            pointer: ((m.args[3] >> 32) as u32, m.args[3] as u32),
+            frames: n(0),
+            events: n(1),
+            ticks: n(2),
+            idle_ticks: n(3),
+        })
     }
 }
 

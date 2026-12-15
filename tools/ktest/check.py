@@ -26,6 +26,7 @@ def check(cond=True, msg="", output=None, *, got=_UNSET, want=_UNSET):
             msg += ": " + _difference(got, want)
     if not ok:
         if output is not None:
+            output = output if isinstance(output, str) else repr(output)
             msg += "\n" + "\n".join("    | " + l for l in output.rstrip("\n").split("\n"))
         raise TestFailure(msg)
 

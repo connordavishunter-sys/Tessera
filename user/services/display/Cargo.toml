@@ -1,0 +1,18 @@
+[package]
+name = "display"
+version = "0.1.0"
+edition = "2024"
+description = "The display server: takes the screen from the console and composes on it"
+
+[[bin]]
+name = "display"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

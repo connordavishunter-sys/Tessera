@@ -4,6 +4,7 @@
 mod acpi;
 mod disk;
 mod edu;
+mod display;
 mod events;
 mod frames;
 mod handles;
@@ -23,6 +24,7 @@ mod wasm;
 pub(crate) use acpi::*;
 pub(crate) use disk::*;
 pub(crate) use edu::*;
+pub(crate) use display::*;
 pub(crate) use events::*;
 pub(crate) use frames::*;
 pub(crate) use handles::*;

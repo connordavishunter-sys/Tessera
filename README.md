@@ -427,7 +427,13 @@ to see them counted in one message. `frames` takes 60 ticks of a 60 Hz
 timer idle and beside two spinning tasks, and checks none was missed or
 off schedule and each came within 2 ms; and a receiver that sleeps
 through the first 100 ms gets those six ticks in one message, the rest on
-time. `console_input_right`
+time. `display` turns the display server on and checks the screen pixel
+by pixel: the background's gradient on every row and the pointer in the
+middle; the tablet's position and the mouse's motion move it (and the
+background comes back where it was); F12 gives the screen back, and every
+cell the console redraws matches what it was sent; and a display server
+that crashes with the screen gives it back when it restarts.
+`console_input_right`
 checks that glaze can't type into the console itself.
 
 The main suite also adds an SSDT (`tools/acpi/test-devices.asl`, compiled
@@ -675,6 +681,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
+| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, frames drawn, input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it, and the restarted one gives the screen back to the console |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -777,6 +784,7 @@ user/        user space, a crate per program
                  the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
     names/       the name server
     input/       the input server: events from the drivers, queued per subscriber
+    display/     the display server: takes the screen from the console, background, pointer
     init/        starts the services /etc/init lists (from /disk/bin if there, else the
                  ramdisk's /bin), with the handles it gives each
     acpi/        the ACPI server: uACPI's kernel API, events, the report; glue.c, its use
@@ -827,7 +835,7 @@ They are then copied onto the ESP:
 ```
 build/esp/EFI/BOOT/BOOTX64.EFI   the loader (about 30 KB)
 build/esp/kiln/kernel.elf        the kernel (about 110 KiB)
-build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng, vblk, input
+build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ramdisk, fs, nvme, names, init, rng, vblk, input, display
                                  (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init and, in /bin,
                                  glaze, ping, filter, time, wasm and hello (wasm and hello unless left out)
@@ -1260,7 +1268,7 @@ its own endpoint. `@name` is one of the handles init holds only to pass
 on, named so in the boot manifest: the shell's (its console with `POWER`,
 edu, usb, acpi, the root directory with `WRITE`, the ramdisk, the disk,
 the name server with `REGISTER`, `/disk`, rng, the virtio disk, the input
-server), each
+server, the display server with `SHOW`), each
 given to init with `GRANT` added. A service listed above means a new
 client handle to its endpoint, badged with this service's name. Each can
 be narrowed (`/call,trace`). `restart` makes the task restartable, and `spawn` lets it
@@ -1523,6 +1531,23 @@ a queue of 256 events (the oldest go when it is full, and are counted),
 and the server `notify`s a subscriber when its queue stops being empty, so
 it never waits on one. The subscriber then `READ`s up to 12 events a call.
 A subscriber that has died is dropped on the next feed.
+
+**Display server.** The `display` server is the compositor to be. It
+starts idle: the console has the screen. `display on` (glaze) has it take
+the screen, with the console's `SCREEN` call (a right only it holds): the
+console stops drawing but keeps its text, and serial goes on as before.
+The display server then draws a background and a pointer, composed in a
+back buffer in memory and copied to the framebuffer only where something
+changed, since reading video memory back is very slow on real hardware.
+It waits on one endpoint for glaze's calls, the input server's
+notifications and its own 60 Hz frame tick; the pointer follows the
+tablet's positions and the mouse's motion, and is redrawn on the next tick
+if it moved (the background put back where it was). F12 or `display off`
+gives the screen back, and the console redraws all of its text, what was
+written meanwhile included. When the display server starts, a restart
+included, it gives the screen back too, so one that crashed never leaves
+the screen to nobody. Until there is a terminal window (G6) the GUI is
+something to turn on, not where the machine starts.
 
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all
 described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of

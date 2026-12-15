@@ -22,7 +22,7 @@ from ktest.tests import BY_NAME, SUITE
 from ktest.tests.glaze import check_task_layout
 
 # The user-mode boot programs: the PC's drivers aren't started.
-UM_PROGRAMS = ("console", "ramdisk", "fs", "names", "init", "input")
+UM_PROGRAMS = ("console", "ramdisk", "fs", "names", "init", "input", "display")
 
 
 def test_um_boot(m, st):
@@ -51,7 +51,7 @@ def test_um_ps(m, st):
         "idle": "ready", "console": "recv-blocked", "ramdisk": "recv-blocked", "fs": "recv-blocked",
         "names": "recv-blocked", "init": "sleeping", "ping": "recv-blocked", "upper": "recv-blocked",
         "wc": "recv-blocked", "wasm": "recv-blocked", "shout": "recv-blocked", "time": "recv-blocked",
-        "glaze": "running", "input": "recv-blocked",
+        "glaze": "running", "input": "recv-blocked", "display": "recv-blocked",
     }
     for name, state in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")

@@ -110,6 +110,9 @@ def check_screen(m, st, what):
     w, h, rgb = screendump(st.monitor, "build/test-screen.ppm")
     cols, rows = w // CW, h // CH
     stream = m.raw[m.raw.rindex("\x1b[2J\x1b[H"):]
+    # The kernel's log lines (a task killed and restarted) go to serial
+    # only once the console has the screen.
+    stream = re.sub(r"(?m)^kiln: [^\n]*\n", "", stream)
     cells, (curx, cury) = model_terminal(stream, cols, rows)
     font = load_font()
     bg = bytes(SCREEN_BG)

@@ -243,6 +243,7 @@ pub const BOOT: &[BootTask] = &[
             shell("@vblk", "vblk", R_CALL | R_TRACE, GLAZE),
             // glaze may subscribe to input (and so see every key typed).
             shell("@input", "input", R_CALL | R_TRACE, GLAZE),
+            shell("@display", "display", R_CALL | R_TRACE | proto::display::R_SHOW, GLAZE),
             to("diskfs", "diskfs", R_CALL, ROOT),
         ],
     },
@@ -307,6 +308,25 @@ pub const BOOT: &[BootTask] = &[
         spawn: false,
         line: 2,
         handles: &[me(), console("input")],
+    },
+    // The display server: a driver for the framebuffer, which it takes from
+    // the console (and gives back) with SCREEN; it subscribes to the input
+    // server for the pointer.
+    BootTask {
+        name: "display",
+        program: "display",
+        protocol: Some(&proto::display::PROTOCOL),
+        on: true,
+        driver: true,
+        pci: false,
+        acpi: false,
+        spawn: false,
+        line: 2,
+        handles: &[
+            me(),
+            to("console", "console", R_CALL | proto::console::R_SCREEN, name_badge("display")),
+            to("input", "input", R_CALL, name_badge("display")),
+        ],
     },
 ];
 

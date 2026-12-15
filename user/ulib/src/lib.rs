@@ -172,9 +172,10 @@ pub fn ep_create(protocol: u64) -> u64 {
 /// found as fs's) and REVOKE (listed here as "memory"'s).
 pub const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 11] = [
+pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 13] = [
     ("console", proto::console::R_POWER, "POWER"),
     ("console", proto::console::R_INPUT, "INPUT"),
+    ("console", proto::console::R_SCREEN, "SCREEN"),
     ("pipe", proto::pipe::R_WIRE, "WIRE"),
     ("acpi", proto::acpi::R_POWER, "POWER"),
     ("fs", proto::fs::R_WRITE, "WRITE"),
@@ -183,6 +184,7 @@ pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 11] = [
     ("names", proto::names::R_REGISTER, "REGISTER"),
     ("time", proto::time::R_SET, "SET"),
     ("input", proto::input::R_FEED, "FEED"),
+    ("display", proto::display::R_SHOW, "SHOW"),
     ("memory", R_MEM_REVOKE, "REVOKE"),
 ];
 
