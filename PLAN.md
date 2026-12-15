@@ -30,6 +30,7 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
   3. input routing: focus, raising and dragging windows, keys to the
      focused one. Done.
   4. a restartable compositor: clients keep their surfaces and reattach.
+     Done.
 - **G5. Toolkit** (step 14).
 - **G6. A terminal running glaze** (step 15).
 

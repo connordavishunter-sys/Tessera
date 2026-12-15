@@ -93,6 +93,12 @@ pub mod console {
     pub fn screen(h: u64, give_up: bool) -> Result<()> {
         call_in(h, &mut request(SCREEN, &[give_up as u64], b""), TIMEOUT_NEVER)
     }
+    /// Whether someone else (the display server) has the screen.
+    pub fn screen_taken(h: u64) -> Result<bool> {
+        let mut m = request(SCREEN, &[2], b"");
+        call_in(h, &mut m, TIMEOUT_NEVER)?;
+        Ok(m.args[0] != 0)
+    }
     /// Needs `R_POWER`; returns only if it fails.
     pub fn reboot(h: u64) -> Error {
         simple(h, REBOOT, TIMEOUT_NEVER).err().unwrap_or(Error::new(E_INVAL))
@@ -340,6 +346,103 @@ pub mod display {
     /// Move surface `id` with the pointer while the left button is down.
     pub fn grab(h: u64, id: u64) -> Result<()> {
         call_in(h, &mut request(GRAB, &[id], b""), 5_000)
+    }
+
+    /// A surface that outlives the display server: it remembers its memory,
+    /// size and place, and when the server has been restarted (a call says
+    /// `E_NOENT` or `E_DEAD`, or `check` finds the endpoint's epoch moved
+    /// on) it shows itself again, with a new `id`.
+    pub struct Window {
+        pub disp: u64,
+        mem: u64,
+        to: u64,
+        pub id: u64,
+        pub w: u32,
+        pub h: u32,
+        pub x: i32,
+        pub y: i32,
+    }
+
+    /// How many times the display server behind `h` has been restarted
+    /// (as an id's top half says it).
+    fn epoch(h: u64) -> u64 {
+        let mut hi = HandleInfo::default();
+        handle_info(h, &mut hi);
+        hi.epoch & 0xFFFF_FFFF
+    }
+
+    impl Window {
+        /// Show `w` x `h` pixels of `mem` at (`x`, `y`), notified through
+        /// `to` (see `create`).
+        pub fn new(disp: u64, mem: u64, to: u64, w: u32, h: u32, x: i32, y: i32) -> Result<Window> {
+            let mut win = Window { disp, mem, to, id: 0, w, h, x, y };
+            win.attach()?;
+            Ok(win)
+        }
+
+        fn attach(&mut self) -> Result<()> {
+            let mut r = Err(Error::new(E_DEAD));
+            // A call that meets the server dying fails: the restarted one
+            // takes the next.
+            for _ in 0..3 {
+                r = create(self.disp, self.mem, self.to, self.w, self.h, self.x, self.y);
+                match r {
+                    Ok(id) => {
+                        self.id = id;
+                        return Ok(());
+                    }
+                    Err(ref e) if e.code == E_DEAD => sleep(10),
+                    Err(_) => break,
+                }
+            }
+            r.map(|_| ())
+        }
+
+        /// Shown again if the display server was restarted since; call it
+        /// now and then (once a second), as nothing else may. Whether it was.
+        pub fn check(&mut self) -> Result<bool> {
+            if epoch(self.disp) == self.id >> 32 {
+                return Ok(false);
+            }
+            self.attach()?;
+            Ok(true)
+        }
+
+        /// `f`, and once more after showing the surface again if the
+        /// server that had it is gone.
+        fn again<T>(&mut self, mut f: impl FnMut(&Self) -> Result<T>) -> Result<T> {
+            match f(self) {
+                Err(e) if e.code == E_NOENT || e.code == E_DEAD => {
+                    self.attach()?;
+                    f(self)
+                }
+                r => r,
+            }
+        }
+
+        pub fn damage(&mut self, x: u32, y: u32, w: u32, h: u32) -> Result<()> {
+            self.again(|s| damage(s.disp, s.id, x, y, w, h))
+        }
+        pub fn read(&mut self, out: &mut [input::Event; input::EVENTS_PER_MSG]) -> Result<(usize, u64, u64)> {
+            self.again(|s| read(s.disp, s.id, out))
+        }
+        pub fn grab(&mut self) -> Result<()> {
+            self.again(|s| grab(s.disp, s.id))
+        }
+        pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+            self.again(|s| move_to(s.disp, s.id, x, y))?;
+            (self.x, self.y) = (x, y);
+            Ok(())
+        }
+        /// Take in an event: a drag's end says where the surface is now.
+        pub fn event(&mut self, e: &input::Event) {
+            if e.kind == PLACED {
+                (self.x, self.y) = (e.x, e.y);
+            }
+        }
+        pub fn destroy(self) -> Result<()> {
+            destroy(self.disp, self.id)
+        }
     }
 
     pub fn on(h: u64) -> Result<()> {

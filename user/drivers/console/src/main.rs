@@ -756,9 +756,13 @@ fn main() {
                     reply(r, &m);
                 }
                 proto::console::SCREEN => {
+                    let what = m.args[0];
                     m.label = match term.as_mut() {
                         Some(t) => {
-                            t.set_hidden(m.args[0] != 0);
+                            m.args[0] = t.hidden as u64;
+                            if what != 2 {
+                                t.set_hidden(what != 0);
+                            }
                             0
                         }
                         None => E_INVAL, // no framebuffer

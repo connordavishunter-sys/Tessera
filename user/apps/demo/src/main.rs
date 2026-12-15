@@ -12,6 +12,10 @@
 //!   the bar left and entered, then waits for the display server to say
 //!   that frame is on screen before drawing the next. Then it says how
 //!   long the frames took, takes the surface away and ends.
+//!
+//! When the display server is restarted, it shows its surface again where
+//! it last was (`display::Window` does that), and says so (`demo 1: shown
+//! again as 4294967298, at 100,80`).
 #![no_std]
 #![no_main]
 
@@ -64,33 +68,32 @@ fn main() {
             px[yy * w + xx] = pattern(xx, yy, w, h, false);
         }
     }
-    let id = match display::create(disp, mem, to, w as u32, h as u32, x as i32, y as i32) {
-        Ok(id) => id,
+    let win = match display::Window::new(disp, mem, to, w as u32, h as u32, x as i32, y as i32) {
+        Ok(win) => win,
         Err(e) => return println!("demo: create: {}", e),
     };
-    println!("demo: surface {}, {}x{} at {},{}", id, w, h, x, y);
-    let mut m = Message::new(0);
+    println!("demo: surface {}, {}x{} at {},{}", win.id, w, h, x, y);
+    // Once a second: is it the same display server?
+    timer(ep, 1_000_000, 1_000_000);
+    let mut d = Demo { shown: win.id, win, px, w, h, ep, m: Message::new(0) };
     // The first frame (the whole surface) goes out by itself.
-    let wait_frame = |m: &mut Message| loop {
-        if recv(ep, m) == 0 && m.badge == IRQ_BADGE | NOTIFY_IRQ && m.args[0] & display::FRAME_BIT != 0 {
-            return;
-        }
-    };
-    wait_frame(&mut m);
+    d.wait(display::FRAME_BIT);
     if frames == 0 {
         // The keyboard may have come with the first frame: read before waiting.
         let mut evs = [input::Event::default(); input::EVENTS_PER_MSG];
         loop {
             loop {
-                let Ok((n, _, left)) = display::read(disp, id, &mut evs) else { break };
+                let r = d.win.read(&mut evs);
+                d.note();
+                let Ok((n, _, left)) = r else { break };
                 for e in &evs[..n] {
-                    event(disp, id, px, w, h, e);
+                    d.event(e);
                 }
                 if left == 0 {
                     break;
                 }
             }
-            while !(recv(ep, &mut m) == 0 && m.badge == IRQ_BADGE | NOTIFY_IRQ && m.args[0] & display::INPUT_BIT != 0) {}
+            d.wait(display::INPUT_BIT);
         }
     }
     let start = now_ns();
@@ -100,47 +103,97 @@ fn main() {
         bar = (f as usize * STEP) % (w - BAR).max(1);
         for yy in 0..h {
             for xx in old..old + BAR {
-                px[yy * w + xx] = pattern(xx, yy, w, h, false);
+                d.px[yy * w + xx] = pattern(xx, yy, w, h, false);
             }
             for xx in bar..bar + BAR {
-                px[yy * w + xx] = 0xFFFFFF;
+                d.px[yy * w + xx] = 0xFFFFFF;
             }
         }
         let (x0, x1) = (old.min(bar), (old.max(bar) + BAR).min(w));
-        if let Err(e) = display::damage(disp, id, x0 as u32, 0, (x1 - x0) as u32, h as u32) {
+        let r = d.win.damage(x0 as u32, 0, (x1 - x0) as u32, h as u32);
+        d.note();
+        if let Err(e) = r {
             return println!("demo: damage: {}", e);
         }
-        wait_frame(&mut m);
+        d.wait(display::FRAME_BIT);
     }
     let ms = (now_ns() - start) / 1_000_000;
     println!("demo: {} frames in {} ms", frames, ms);
-    let _ = display::destroy(disp, id);
+    let _ = d.win.destroy();
 }
 
-/// What surface `id` heard: said, and acted on.
-fn event(disp: u64, id: u64, px: &mut [u32], w: usize, h: usize, e: &input::Event) {
-    let updown = |v: i32| if v != 0 { "down" } else { "up" };
-    match e.kind {
-        display::FOCUS => {
-            println!("demo {}: focus {}", id, if e.value != 0 { "in" } else { "out" });
-            for yy in 0..TITLE.min(h) {
-                for xx in 0..w {
-                    px[yy * w + xx] = pattern(xx, yy, w, h, e.value != 0);
+struct Demo {
+    win: display::Window,
+    /// The surface id last said.
+    shown: u64,
+    px: &'static mut [u32],
+    w: usize,
+    h: usize,
+    ep: u64,
+    m: Message,
+}
+
+impl Demo {
+    /// Say so if the surface was shown again (the display server was
+    /// restarted).
+    fn note(&mut self) {
+        if self.win.id != self.shown {
+            println!("demo {}: shown again as {}, at {},{}", self.shown, self.win.id, self.win.x, self.win.y);
+            self.shown = self.win.id;
+        }
+    }
+
+    /// Wait for a notification with one of `bits`, checking once a second
+    /// that the display server still has the surface. A surface shown
+    /// again counts as anything waited for.
+    fn wait(&mut self, bits: u64) {
+        loop {
+            if recv(self.ep, &mut self.m) != 0 {
+                continue;
+            }
+            if self.m.badge == IRQ_BADGE | TIMER_IRQ {
+                let again = self.win.check();
+                self.note();
+                if matches!(again, Ok(true)) {
+                    return;
+                }
+            } else if self.m.badge == IRQ_BADGE | NOTIFY_IRQ && self.m.args[0] & bits != 0 {
+                return;
+            }
+        }
+    }
+
+    /// What the surface heard: said, and acted on.
+    fn event(&mut self, e: &input::Event) {
+        let (id, w, h) = (self.win.id, self.w, self.h);
+        let updown = |v: i32| if v != 0 { "down" } else { "up" };
+        self.win.event(e);
+        match e.kind {
+            display::FOCUS => {
+                println!("demo {}: focus {}", id, if e.value != 0 { "in" } else { "out" });
+                for yy in 0..TITLE.min(h) {
+                    for xx in 0..w {
+                        self.px[yy * w + xx] = pattern(xx, yy, w, h, e.value != 0);
+                    }
+                }
+                let _ = self.win.damage(0, 0, w as u32, TITLE.min(h) as u32);
+                self.note();
+            }
+            display::PLACED => println!("demo {}: placed at {},{}", id, e.x, e.y),
+            input::KEY => println!("demo {}: key {:#04x} {}", id, e.code, updown(e.value)),
+            input::BUTTON => {
+                println!("demo {}: button {} {} at {},{}", id, e.code, updown(e.value), e.x, e.y);
+                if e.code == 1 && e.value != 0 && (0..TITLE as i32).contains(&e.y) {
+                    let r = self.win.grab();
+                    self.note();
+                    match r {
+                        Ok(()) => println!("demo {}: dragged", id),
+                        Err(err) => println!("demo {}: grab: {}", id, err),
+                    }
                 }
             }
-            let _ = display::damage(disp, id, 0, 0, w as u32, TITLE.min(h) as u32);
+            input::WHEEL => println!("demo {}: wheel {:+} at {},{}", id, e.value, e.x, e.y),
+            _ => {} // the pointer's moves, and leaving
         }
-        input::KEY => println!("demo {}: key {:#04x} {}", id, e.code, updown(e.value)),
-        input::BUTTON => {
-            println!("demo {}: button {} {} at {},{}", id, e.code, updown(e.value), e.x, e.y);
-            if e.code == 1 && e.value != 0 && (0..TITLE as i32).contains(&e.y) {
-                match display::grab(disp, id) {
-                    Ok(()) => println!("demo {}: dragged", id),
-                    Err(err) => println!("demo {}: grab: {}", id, err),
-                }
-            }
-        }
-        input::WHEEL => println!("demo {}: wheel {:+} at {},{}", id, e.value, e.x, e.y),
-        _ => {} // the pointer's moves, and leaving
     }
 }

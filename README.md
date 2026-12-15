@@ -432,7 +432,8 @@ by pixel: the background's gradient on every row and the pointer in the
 middle; the tablet's position and the mouse's motion move it (and the
 background comes back where it was); F12 gives the screen back, and every
 cell the console redraws matches what it was sent; and a display server
-that crashes with the screen gives it back when it restarts. `surfaces`
+that crashes without the screen leaves it to the console, and one that
+crashes with it takes it straight back when it restarts. `surfaces`
 shows two of `demo`'s surfaces, one overlapping the other, and checks
 their pixels; runs an animated one for 60 frames, which take about a
 second as each waits for the last to be on screen; and kills the clients,
@@ -442,7 +443,11 @@ keyboard (both clients' title bars change colour), the client hears the
 press and the wheel where they were in it, keys reach the focused client
 and neither the other nor glaze, a press on a title bar drags the surface
 and Alt drags one without its client hearing, and when the focused
-client is killed the other gets the keyboard.
+client is killed the other gets the keyboard. `restart` crashes the
+display server under three clients: each shows its surface again where
+it was (one dragged elsewhere, which only it knew), an animated one runs
+on through it, no surface is shown twice, and input reaches the
+surfaces shown again.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -691,7 +696,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
-| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it, and the restarted one gives the screen back to the console. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt) |
+| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart) |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -1586,9 +1591,20 @@ keyboard.
 
 F12 or `display off`
 gives the screen back, and the console redraws all of its text, what was
-written meanwhile included. When the display server starts, a restart
-included, it gives the screen back too, so one that crashed never leaves
-the screen to nobody. Until there is a terminal window (G6) the GUI is
+written meanwhile included.
+
+The display server may crash, and the kernel restarts it: its endpoint
+lives on, one epoch on, but the new instance knows nothing of the
+surfaces. The clients still have them (the memory is theirs) and show
+them again. A surface's id carries the epoch of the instance that made
+it, so the new one answers an old id with `E_NOENT`; and since a client
+waiting for input makes no calls, each also checks the endpoint's epoch
+once a second. ulib's `display::Window` does both, and creates the
+surface again where it last was: it hears where drags leave it
+(`PLACED`). A restarted display server asks the console whether the
+screen is still hidden: if so, the dead one had it, and the new one takes
+it straight back and draws; the surfaces come back within a second. The
+stacking order and the focus start afresh. Until there is a terminal window (G6) the GUI is
 something to turn on, not where the machine starts.
 
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all

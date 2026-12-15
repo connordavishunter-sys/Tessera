@@ -64,7 +64,8 @@ def test_display(m, st):
     background is put back where it was. F12 gives the screen back: the
     console redraws all of its text, what glaze printed meanwhile
     included, exactly as it would have drawn it. A display server that
-    crashes with the screen gives it back when it restarts."""
+    crashes without the screen leaves it to the console; one that crashes
+    with it takes it straight back when it restarts, and draws."""
     i = info(m)
     w, h, _ = shot(st)
     check(msg="the display before", got=i | {"frames": 0}, want=i | {"on": "off", "w": w, "h": h, "x": w // 2, "y": h // 2, "frames": 0})
@@ -98,13 +99,20 @@ def test_display(m, st):
     sendkeys(st, "f12")
     wait_info(m, "off after F12", lambda i: i["on"] == "off")
     check_screen(m, st, "after F12")
-    # A display server that dies with the screen.
-    m.run("display on")
-    start = len(m.text())
-    out = m.run("display crash")
-    check("display: E_DEAD\n" in out, "the crash call", out)
-    since(m, start, r"kiln: restarted task \d+ 'display'")
-    wait_info(m, "off after the restart", lambda i: i["on"] == "off")
+    # A display server that dies without the screen, then one with it.
+    for was in ("off", "on"):
+        m.run(f"display {was}")
+        start = len(m.text())
+        out = m.run("display crash")
+        check("display: E_DEAD\n" in out, "the crash call", out)
+        since(m, start, r"kiln: restarted task \d+ 'display'")
+        since(m, start, rf"display: ready, {w}x{h}, {was} \(")
+        wait_info(m, f"{was} after the restart", lambda i: i["on"] == was)
+    time.sleep(0.2)
+    _, _, px = shot(st)
+    rows = [y for y in range(0, h, 7) if px(3, y) != background(y, h)]
+    check(not rows, f"the restarted server's background is wrong on rows {rows[:5]}")
+    check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the display server's restart")
 
 
@@ -281,3 +289,71 @@ def test_windows(m, st):
     wait_info(m, "no surfaces, no focus", lambda i: i["surfaces"] == 0 and i["focus"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the windows")
+
+
+def test_restart(m, st):
+    """A restarted display server: its clients show their surfaces again,
+    where they were (one dragged elsewhere included), within a second; an
+    animated client runs on through it, its frames paced by the new
+    server; there are no more surfaces than before; and input reaches the
+    surfaces shown again."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    at(w - 20, h - 20)
+    start = len(m.text())
+    a, ia = start_demo(m, 200, 120, 100, 80)
+    b, ib = start_demo(m, 160, 100, 400, 300)
+    # The first dragged by its title bar to 150,500: only it knows.
+    at(200, 85, btn("left", True))
+    since(m, start, rf"demo {ia}: dragged\n", 5)
+    for i in range(1, 6):
+        at(200 + 10 * i, 85 + 84 * i)
+    at(250, 505, btn("left", False))
+    since(m, start, rf"demo {ia}: placed at 150,500\n", 5)
+    out = m.run("start +display demo 300 60 500 100 240")
+    check(re.search(r"start: job \d+: task \d+ 'demo'\n", out), "start the animated demo", out)
+    ic = m.expect(r"demo: surface (\d+), 300x60 at 500,100\n", 5)[1]
+    time.sleep(0.5)
+    start = len(m.text())
+    out = m.run("display crash")
+    check("display: E_DEAD\n" in out, "the crash call", out)
+    since(m, start, r"kiln: restarted task \d+ 'display'")
+    since(m, start, rf"display: ready, {w}x{h}, on \(the screen was still ours\)")
+    na = since(m, start, rf"demo {ia}: shown again as (\d+), at 150,500\n", 3)[1]
+    nb = since(m, start, rf"demo {ib}: shown again as (\d+), at 400,300\n", 3)[1]
+    since(m, start, rf"demo {ic}: shown again as \d+, at 500,100\n", 3)
+    f = since(m, start, r"demo: 240 frames in (\d+) ms\n", 10)
+    st.info.append(f"display: 240 frames of the demo, through a restart, in {f[1]} ms")
+    wait_info(m, "the two still clients' surfaces", lambda i: i["surfaces"] == 2 and i["on"] == "on")
+    time.sleep(1.5)  # long enough for each client to check again
+    i = info(m)
+    check(i["surfaces"] == 2, "no surface shown twice", i)
+    at(w - 20, h - 20)
+    time.sleep(0.2)
+    _, _, px = shot(st)
+    check_surface(px, 150, 500, 200, 120, "the first, where it was dragged", region=(0, TITLE, 200, 120))
+    check_surface(px, 400, 300, 160, 100, "the second", region=(0, TITLE, 160, 100))
+    check(px(110, 90) == background(90, h), "nothing where the first started", px(110, 90))
+    # Input reaches the new surfaces.
+    start = len(m.text())
+    at(160, 530, btn("left", True))
+    at(160, 530, btn("left", False))
+    since(m, start, rf"demo {na}: button 1 down at 10,30\n", 5)
+    wait_info(m, "the first focused", lambda i: i["focus"] == int(na))
+    at(w - 20, h - 20)
+    time.sleep(0.2)
+    _, _, px = shot(st)
+    check_surface(px, 150, 500, 200, 120, "the first, focused", focused=True)
+    for j in (a, b):
+        check("was killed" in m.run(f"kill {j}"), "kill a client")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the restart")

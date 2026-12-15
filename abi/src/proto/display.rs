@@ -22,6 +22,17 @@
 //! or if the press came with Alt held (any surface; the client hears
 //! nothing of that press). While the display server has the screen, the
 //! keyboard types into the focused surface rather than the console.
+//!
+//! The server may be restarted (it crashed): its endpoint lives on, one
+//! epoch on (`HandleInfo::epoch`), but the new instance knows nothing of
+//! the old one's surfaces. Clients keep their surfaces (the memory is
+//! theirs) and show them again: a surface's id carries the epoch of the
+//! instance that made it, so the new one answers a call naming an old id
+//! with `E_NOENT`; a client also checks the epoch now and then (a client
+//! waiting for input makes no calls), and when it changed, creates its
+//! surface again, where it last was (`PLACED` says where a drag left it).
+//! A restarted server that finds the console still hidden (it had the
+//! screen) takes it straight back.
 
 use super::*;
 
@@ -49,12 +60,14 @@ pub const CRASH: u64 = 4;
 /// client's endpoint, for `FRAME_BIT`; `args[0]`, `args[1]` its width and
 /// height, `args[2]`, `args[3]` where its top left corner goes on the
 /// screen (as i32: it may be partly off screen). On top of the others.
-/// Reply `args[0]`: its id. `E_FULL` with `MAX_SURFACES` already.
+/// Reply `args[0]`: its id (the server's epoch << 32, then a count).
+/// `E_FULL` with `MAX_SURFACES` already.
 pub const CREATE: u64 = 5;
 /// `args[0]` a surface, `args[1]` x << 32 | y and `args[2]` width << 32 |
 /// height of what changed in it (width 0: all of it). Shown on the next
 /// frame tick, then the client is notified. Only the badge that created
-/// a surface may touch it (`E_PERM`).
+/// a surface may touch it (`E_PERM`); `E_NOENT` for a surface this server
+/// instance doesn't have (one from before a restart: create it again).
 pub const DAMAGE: u64 = 6;
 /// `args[0]` a surface: taken away.
 pub const DESTROY: u64 = 7;
@@ -85,6 +98,8 @@ pub const POINTER: u16 = 16;
 pub const LEAVE: u16 = 17;
 /// The surface got the keyboard (`value` 1) or lost it (0).
 pub const FOCUS: u16 = 18;
+/// A drag left the surface's top left corner at (`x`, `y`) on the screen.
+pub const PLACED: u16 = 19;
 /// Events queued for each surface: past that, the oldest are dropped.
 pub const QUEUE: usize = 32;
 /// Surfaces the server shows at once.

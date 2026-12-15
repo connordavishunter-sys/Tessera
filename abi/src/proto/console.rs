@@ -21,7 +21,9 @@ pub const INPUT: u64 = 6;
 /// `args[0]` 1: stop drawing on the screen, which someone else (the
 /// display server) now draws on; the text goes on being kept, and to
 /// serial, and `INPUT` is dropped (the keys are the display server's).
-/// 0: take it back, redrawing everything. Needs `R_SCREEN`.
+/// 0: take it back, redrawing everything. 2: change nothing (a restarted
+/// display server asking whether it had the screen). Reply `args[0]`: 1 if
+/// the screen was someone else's before this call. Needs `R_SCREEN`.
 pub const SCREEN: u64 = 7;
 
 /// One state: the protocol enforces the label set and the POWER right.

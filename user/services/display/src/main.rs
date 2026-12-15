@@ -19,8 +19,11 @@
 //! (`INPUT_BIT`). A press raises and focuses its surface; a drag (the
 //! client's `GRAB`, or Alt held) moves it.
 //!
-//! When it starts (a restart too) it tells the console to take the screen
-//! back, so a display server that died never leaves the screen to nobody.
+//! A restarted display server that finds the console still hidden (the
+//! dead one had the screen) takes it straight back and draws; otherwise
+//! the console keeps it. Its clients show their surfaces again themselves:
+//! surface ids carry this instance's epoch, so one from a dead instance is
+//! `E_NOENT`.
 #![no_std]
 #![no_main]
 
@@ -146,7 +149,7 @@ impl Surface {
 
     /// Queue `e`, with the pointer at `p` (screen) made the surface's own.
     fn push(&mut self, mut e: Event, p: (usize, usize)) {
-        if e.kind != input::KEY && e.kind != FOCUS && e.kind != LEAVE {
+        if e.kind != input::KEY && e.kind != FOCUS && e.kind != LEAVE && e.kind != PLACED {
             (e.x, e.y) = ((p.0 as i64 - self.x) as i32, (p.1 as i64 - self.y) as i32);
         }
         self.woken = true;
@@ -445,9 +448,14 @@ impl Display {
         } else {
             self.buttons &= !bit;
         }
-        if self.drag.is_some() {
+        if let Some((id, _, _)) = self.drag {
             if code == 1 && !down {
                 self.drag = None;
+                if let Some(i) = self.index(id) {
+                    let s = self.surfaces[i].as_mut().unwrap();
+                    let (x, y) = (s.x as i32, s.y as i32);
+                    s.push(Event { kind: PLACED, code: 0, value: 0, x, y }, (0, 0));
+                }
                 self.pointer_moved();
             }
             return;
@@ -604,7 +612,7 @@ impl Display {
 
     fn find(&self, id: u64, badge: u64) -> Result<usize, u64> {
         match self.surfaces.iter().position(|s| s.as_ref().is_some_and(|s| s.id == id)) {
-            None => Err(E_INVAL),
+            None => Err(E_NOENT),
             Some(i) if self.surfaces[i].as_ref().unwrap().badge != badge => Err(E_PERM),
             Some(i) => Ok(i),
         }
@@ -733,8 +741,8 @@ impl Display {
 }
 
 fn main() {
-    // A display server that died may have had the screen: the console's again.
-    let _ = console::screen(handle("console"), false);
+    // A display server that died may have had the screen: then it is ours.
+    let had = console::screen_taken(handle("console")).unwrap_or(false);
     let mut fbm = FbMapping::default();
     let screen = if map_framebuffer(&mut fbm) == 0 {
         let (w, h) = (fbm.width as usize, fbm.height as usize);
@@ -750,17 +758,22 @@ fn main() {
         None
     };
     match &screen {
+        Some(s) if had => println!("display: ready, {}x{}, on (the screen was still ours)", s.w, s.h),
         Some(s) => println!("display: ready, {}x{}, off (the console has the screen)", s.w, s.h),
         None => println!("display: ready, no framebuffer"),
     }
     let pointer = screen.as_ref().map_or((0, 0), |s| (s.w / 2, s.h / 2));
+    // Surface ids start at this instance's epoch, so a dead instance's are
+    // never taken for ours.
+    let mut hi = HandleInfo::default();
+    handle_info(service(), &mut hi);
     let mut d = Display {
         screen,
         on: false,
         pointer,
         drawn: None,
         surfaces: [const { None }; MAX_SURFACES],
-        next_id: 0,
+        next_id: hi.epoch << 32,
         dirty: NONE,
         frames: 0,
         events: 0,
@@ -774,6 +787,11 @@ fn main() {
         buttons: 0,
         alt: 0,
     };
+    // The endpoint's timer outlives a dead instance: ours starts with ON.
+    timer_off(service());
+    if had && d.turn_on() != 0 {
+        let _ = console::screen(handle("console"), false);
+    }
     let mut m = Message::new(0);
     loop {
         let r = recv(service(), &mut m);

@@ -3,8 +3,9 @@
 use crate::*;
 
 /// `display`: its state. `display on`: it takes the screen (F12 or
-/// `display off` gives it back). `display crash`: it dies, and the
-/// restarted one gives the screen back to the console.
+/// `display off` gives it back). `display crash`: it dies; the restarted
+/// one takes the screen back if the dead one had it, and its clients show
+/// their surfaces again.
 pub(crate) fn display(mut parts: core::str::SplitWhitespace) {
     let h = handle("display");
     let r = match parts.next() {
