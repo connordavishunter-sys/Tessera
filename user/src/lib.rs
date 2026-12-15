@@ -93,6 +93,29 @@ pub fn handle_info(h: u64, info: &mut HandleInfo) -> u64 {
     syscall(SYS_HANDLE_INFO, h, info as *mut _ as u64)
 }
 
+/// The slot of my handle called `name` (see `handle_name`), or 0 if I have
+/// none by that name (0 is never a handle: using it fails with
+/// `E_BADHANDLE`).
+pub fn handle(name: &str) -> u64 {
+    let r = syscall(SYS_HANDLE_FIND, handle_name(name), 0);
+    if is_err(r) { 0 } else { r }
+}
+
+static SERVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The owner handle of my own endpoint (`self`), which a server receives
+/// on.
+pub fn service() -> u64 {
+    SERVICE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Before `main`: find `self` and `console` (where `print!` goes).
+#[doc(hidden)]
+pub fn start() {
+    SERVICE.store(handle("self"), core::sync::atomic::Ordering::Relaxed);
+    console::start(handle("console"));
+}
+
 /// Turn tracing of the endpoint behind `h` on or off (needs `R_TRACE`).
 /// Returns 1 if it was on, 0 if not, or an error.
 pub fn trace(h: u64, on: bool) -> u64 {
@@ -318,6 +341,7 @@ macro_rules! entry {
         #[unsafe(no_mangle)]
         #[unsafe(link_section = ".text._start")]
         pub extern "C" fn _start() -> ! {
+            $crate::start();
             $main();
             $crate::exit()
         }

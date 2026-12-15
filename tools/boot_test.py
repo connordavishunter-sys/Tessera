@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import time
 
@@ -188,6 +189,46 @@ def no_initrd(esp):
     return check
 
 
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+BAD_INIT = """\
+# What init does with entries it can only partly follow.
+twice    ping      ping     private self=self self=self
+missing  ping      ping     private self=self x=@nosuch
+nowhere  ping      ping     private self=self x=elsewhere
+# No handles given: its console (and the name server) by default.
+hi       -         hello    find console
+glaze    glaze     glaze    spawn console=@console/call,grant,trace,POWER fs=@fs/call,grant,trace,WRITE
+"""
+
+
+def bad_init(esp):
+    """An initial ramdisk whose /etc/init gives handles init can't: two with
+    one name, one of the shell's init doesn't hold, one to a service that
+    isn't listed. init says which, and starts each service with the rest.
+    A service given no handles gets init's console as `console`."""
+    d = os.path.join(os.path.dirname(esp), "initrd")
+    os.makedirs(os.path.join(d, "etc"))
+    with open(os.path.join(d, "etc", "init"), "w") as f:
+        f.write(BAD_INIT)
+    kx = os.path.join(ROOT, "build", "kx")
+    files = [f"{kx}/{p}.kx=/bin/{p}.kx" for p in ("glaze", "ping", "hello")] + [f"{d}/etc/init=/etc/init"]
+    mkvol = os.path.join(ROOT, "tools", "kx", "target", "release", "mkvol")
+    subprocess.run([mkvol, "-o", os.path.join(esp, KILN, "initrd.img"), "--size", str(4 << 20)] + files, check=True,
+                   capture_output=True)
+
+    def check(m, t):
+        expect_prompt(m, t)
+        for line in (r"init: 'twice': two handles called 'self'\n",
+                     r"init: 'missing': x: init has no handle '@nosuch'\n",
+                     r"init: 'nowhere': x: no handle to 'elsewhere' \(no service by that name above\)\n",
+                     r"hello: find 'console': slot 2\n"):
+            wait_serial(m, line, t)
+        for name in ("twice", "missing", "nowhere", "hi"):
+            wait_serial(m, rf"init: started '{name}' \(", t)
+        run_cmd(m, "handles", r"\n\s+2\s+fs\s+client\s")
+    return check
+
+
 def run_cmd(m, cmd, pattern, timeout=10):
     """Type `cmd` at the prompt and wait for `pattern` in what follows."""
     start = len(m.text())
@@ -233,8 +274,8 @@ def disk_persists(esp):
         expect_prompt(m, t)
         wait_serial(m, r"diskfs: mounted the NVMe disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: 3 files, 1 directory, \d+ bytes\n", t)
         # init preferred the disk's ping to the ramdisk's, and only that.
-        wait_serial(m, r"init: started 'ping' \(ping\) from /disk as task 13\n", t)
-        wait_serial(m, r"init: started 'upper' \(filter upper\) as task 14\n", t)
+        wait_serial(m, r"init: started 'ping' \(ping\) from /disk as task \d+\n", t)
+        wait_serial(m, r"init: started 'upper' \(filter upper\) as task \d+\n", t)
         run_cmd(m, "ping 100", r"100 round trips to the ping server")
         run_cmd(m, "cat /disk/note", r"kept across reboots\n")
         run_cmd(m, "run /disk/bin/hello.kx exit 6", r"run: task \d+ 'hello' exited with 6\n")
@@ -554,7 +595,7 @@ def loader_above_4gib(esp):
     return Boot(check, memory="4G")
 
 
-SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_initrd,
+SCENARIOS = [kernel_missing, kernel_truncated, kernel_not_elf, kernel_entry_in_data, module_missing, module_corrupt, extra_files, no_initrd, bad_init,
              disk_persists, disk_without_kiln_partition, no_ps2_controller,
              panic_on_screen, no_serial_port, no_pit, no_acpi, reboot, pci_bridges, no_virtio_rng, virtio_transitional, virtio_rate_limited, rtc_2085, rtc_1998, usb_keyboard_only, usb_msi, usb_polled, power_button, loader_above_4gib]
 

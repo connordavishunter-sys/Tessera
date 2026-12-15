@@ -30,11 +30,11 @@ def test_um_boot(m, st):
     m.expect(r"kiln: tickless: CLOCK_MONOTONIC, timer through poll")
     m.expect(r"kiln: PCI: 0 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
-    f = m.expect(r"kiln: started tasks 1-4, 11 'console' at 0x([0-9a-f]+)\s")
+    f = m.expect(r"kiln: started tasks [\d, -]+ 'console' at 0x([0-9a-f]+)\s")
     st.boot_bases = {"console": int(f[1], 16)}
     m.expect(r"kiln: starting scheduler")
-    for tid, task in ((13, "ping"), (20, "time"), (21, "glaze")):
-        f = m.expect(rf"kiln: task 9 'init' spawned task {tid} '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
+    for task in ("ping", "time", "glaze"):
+        f = m.expect(rf"kiln: task \d+ 'init' spawned task \d+ '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
         st.boot_bases[task] = int(f[1], 16)
     m.expect(r"Type 'help' for a list of commands\.")
     m.expect(re.escape(PROMPT))
@@ -43,18 +43,18 @@ def test_um_boot(m, st):
 def test_um_ps(m, st):
     """The boot tasks of user mode (no drivers for devices) and init's."""
     rows = q.ps(m)
+    q.check_task_layout(m, rows)
     expect = {
-        "idle": (0, "ready"), "console": (1, "recv-blocked"), "ramdisk": (5, "recv-blocked"),
-        "fs": (6, "recv-blocked"), "names": (8, "recv-blocked"), "init": (9, "sleeping"),
-        "ping": (13, "recv-blocked"), "upper": (14, "recv-blocked"), "wc": (17, "recv-blocked"),
-        "wasm": (18, "recv-blocked"), "shout": (19, "recv-blocked"), "time": (20, "recv-blocked"),
-        "glaze": (21, "running"),
+        "idle": "ready", "console": "recv-blocked", "ramdisk": "recv-blocked", "fs": "recv-blocked",
+        "names": "recv-blocked", "init": "sleeping", "ping": "recv-blocked", "upper": "recv-blocked",
+        "wc": "recv-blocked", "wasm": "recv-blocked", "shout": "recv-blocked", "time": "recv-blocked",
+        "glaze": "running",
     }
-    for name, (tid, state) in expect.items():
+    for name, state in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")
-        check(rows[name][:2] == (tid, state), f"ps '{name}' is {rows[name][:2]}, expected {(tid, state)}")
+        check(rows[name][1] == state, f"ps '{name}' is {rows[name][1]}, expected {state}")
         check(rows[name][3] == 0, f"'{name}' already restarted {rows[name][3]} times")
-    for name in ("edu", "xhci", "acpi", "nvme", "diskfs", "rng"):
+    for name in ("edu", "xhci", "acpi", "nvme", "diskfs", "rng", "vblk"):
         check(name not in rows, f"'{name}' runs in user mode, which has no devices for it")
     st.glaze_pages = rows["glaze"][2]
 
@@ -75,7 +75,7 @@ SHARED = [
     "crash_restarts_glaze", "exit_restarts_glaze", "nx_stack", "wx_text", "nx_rodata", "nx_data",
     "int80_is_gone", "ipc_after_restarts", "no_leak_across_restarts", "ping_restart", "replay", "trace",
     "pipelines", "wasm", "fs", "fs_redirect_pipelines", "fs_confinement", "fs_restart", "fs_cleaning",
-    "fs_ramdisk", "fs_trace", "spawn", "spawn_confined", "shm", "shm_surfaces", "spawn_bad_images", "jobs", "restartable",
+    "fs_ramdisk", "fs_trace", "spawn", "spawn_confined", "handle_names", "shm", "shm_surfaces", "spawn_bad_images", "jobs", "restartable",
     "task_slots", "services", "endpoint_reuse", "restart_handles", "names_restart", "time", "time_restart",
 ]
 

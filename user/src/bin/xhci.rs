@@ -750,7 +750,7 @@ fn type_keys(bytes: &[u8]) {
     }
     let mut m = Message::new(CON_INPUT);
     m.set_bytes(bytes);
-    call(H_USB_CONSOLE, &mut m);
+    call(console::handle(), &mut m);
 }
 
 fn keyboard_report(k: &mut Kbd, r: &[u8]) {
@@ -918,7 +918,7 @@ fn start(index: u64, info: PciInfo) -> Res<Ctrl> {
     wr64(ir + 0x18, evp.pa); // ERDP
     wr64(ir + 0x10, erst.pa); // ERSTBA, last
     wr(ir + 0x04, 4000); // at most one interrupt per ms (250 ns units)
-    let irq = pci_msi(index, H_SERVICE);
+    let irq = pci_msi(index, service());
     let irq = (!is_err(irq)).then_some(irq);
     // Without MSI the kernel used MSI-X: find its table (in BAR 0 here, as
     // in QEMU's controller) to show the kernel's entry and for USB_POKE.
@@ -1000,7 +1000,6 @@ fn summary(c: &Ctrl, out: &mut Line) {
 }
 
 fn main() {
-    console::set_output(H_USB_CONSOLE);
     let mut ctrls: [Option<Ctrl>; MAX_CTRL] = [const { None }; MAX_CTRL];
     let mut failed: [Option<(u16, Fail)>; MAX_CTRL] = [None; MAX_CTRL];
     let mut info = PciInfo::default();
@@ -1046,8 +1045,8 @@ fn main() {
             }
         }
         let r = match next {
-            Some(t) => recv_timeout(H_SERVICE, &mut m, (t.saturating_sub(now) / 1_000_000).max(1)),
-            None => recv(H_SERVICE, &mut m),
+            Some(t) => recv_timeout(service(), &mut m, (t.saturating_sub(now) / 1_000_000).max(1)),
+            None => recv(service(), &mut m),
         };
         for c in ctrls.iter_mut().flatten() {
             c.service();

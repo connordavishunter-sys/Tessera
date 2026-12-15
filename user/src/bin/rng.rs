@@ -44,7 +44,7 @@ struct Rng {
 
 fn setup() -> Result<Rng, Fail> {
     let (index, info) = find(TYPE_RNG, 0).ok_or(Fail("no virtio entropy device", E_UNSUPPORTED))?;
-    let dev = Device::open(index, &info, H_SERVICE, 0)?;
+    let dev = Device::open(index, &info, service(), 0)?;
     let q = dev.queue(0, ENTRIES)?;
     let mut buf = DmaBuf::default();
     let r = dma_alloc((q.size as u64 * SLOT).div_ceil(4096), &mut buf);
@@ -106,7 +106,7 @@ impl Rng {
     fn wait_irq(&mut self) -> Result<(), &'static str> {
         let mut m = Message::new(0);
         loop {
-            let r = recv_timeout(H_SERVICE, &mut m, 2000);
+            let r = recv_timeout(service(), &mut m, 2000);
             if r == E_TIMEOUT {
                 return Err("no interrupt within 2 s");
             }
@@ -220,7 +220,7 @@ fn main() {
     let mut rng = setup();
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }

@@ -246,6 +246,11 @@ pub const SYS_MEM_UNMAP: u64 = 39;
 /// reference, and mapping, copying or passing it fails with `E_DEAD`.
 /// Returns how many mappings were taken back.
 pub const SYS_MEM_REVOKE: u64 = 40;
+/// `handle_find(name)`: the slot of the caller's handle called `name` (as
+/// `handle_name` spells it), or `E_NOENT`. A boot task's handles are named
+/// by the boot manifest, a spawned task's by its spawner
+/// (`SpawnArgs::names`); handles made or received at run time have no name.
+pub const SYS_HANDLE_FIND: u64 = 41;
 /// Largest memory object: 64 MiB (a 3840x2160 32-bit surface is 32).
 pub const MEM_MAX_PAGES: u64 = 16384;
 /// Mappings a task may hold at once.
@@ -368,6 +373,9 @@ pub struct SpawnArgs {
     /// Rights the child's copy of `handles[i]` goes without (0: it gets
     /// the rights the caller's handle has).
     pub strip: [u16; SPAWN_HANDLES],
+    /// The name the child's copy of `handles[i]` goes by (`handle_name`;
+    /// 0: none), which it finds it by (`handle_find`).
+    pub names: [u64; SPAWN_HANDLES],
     pub flags: u64,
 }
 
@@ -381,6 +389,7 @@ impl SpawnArgs {
             args: [0; ARGS_MAX],
             handles: [0; SPAWN_HANDLES],
             strip: [0; SPAWN_HANDLES],
+            names: [0; SPAWN_HANDLES],
             flags: 0,
         }
     }
@@ -398,13 +407,6 @@ pub fn exit_text(status: u64) -> &'static str {
         _ => "exit",
     }
 }
-
-/// Where a spawned program finds what its spawner gave it (a convention
-/// of glaze and init, not of the kernel): its own endpoint, a console, the
-/// name server.
-pub const H_ARG_SERVICE: u64 = 1;
-pub const H_ARG_CONSOLE: u64 = 2;
-pub const H_ARG_NAMES: u64 = 3;
 
 pub const MSG_DATA: usize = 192;
 
@@ -451,7 +453,21 @@ pub struct TaskInfo {
     pub user_pages: u64,
     /// Where the task's program image starts (each load picks a new one).
     pub base: u64,
+    /// What it may do beyond IPC (`PRIV_*`).
+    pub privileges: u64,
 }
+
+/// `TaskInfo::privileges`: a driver (I/O ports, IRQs, the framebuffer).
+pub const PRIV_DRIVER: u64 = 1;
+/// May claim PCI devices, map their BARs, get their MSI and allocate DMA.
+pub const PRIV_PCI: u64 = 2;
+/// The ACPI server's: firmware memory, most I/O ports, any PCI function's
+/// configuration space, the SCI.
+pub const PRIV_ACPI: u64 = 4;
+/// May spawn tasks.
+pub const PRIV_SPAWN: u64 = 8;
+/// Each privilege's letter, as `ps` shows them.
+pub const PRIV_LETTERS: [(u64, char); 4] = [(PRIV_DRIVER, 'd'), (PRIV_PCI, 'p'), (PRIV_ACPI, 'a'), (PRIV_SPAWN, 's')];
 
 /// `task_info` argument naming the calling task itself.
 pub const TASK_SELF: u64 = u64::MAX;
@@ -598,6 +614,8 @@ pub struct HandleInfo {
     pub protocol: [u8; 16],
     /// Protocol state of a client handle (or `ST_UNCERTAIN`).
     pub state: u64,
+    /// Its name (`handle_name`), or 0.
+    pub name: u64,
     /// The endpoint's epoch: how many times its owner has been restarted.
     pub epoch: u64,
     /// Reply handle: how many times the call it answers has been replayed
@@ -723,76 +741,33 @@ pub fn trace_kind_name(k: u8) -> &'static str {
     }
 }
 
-/// The slot of each server's own endpoint (from the boot manifest, or `/etc/init`).
-pub const H_SERVICE: u64 = 1;
-/// The handles glaze is given (by init, as `/etc/init` says).
-pub const H_CONSOLE: u64 = 1;
-pub const H_PING: u64 = 2;
-/// glaze's own endpoint (nobody holds a client handle to it yet).
-pub const H_SELF: u64 = 3;
-/// glaze's handles to the filter servers, which speak `PROTO_PIPE`.
-pub const H_UPPER: u64 = 4;
-pub const H_REV: u64 = 5;
-pub const H_GREP: u64 = 6;
-pub const H_WC: u64 = 7;
-/// glaze's handle to the wasm runtime server (`PROTO_WASM`).
-pub const H_WASM: u64 = 8;
-/// glaze's handle to the edu device driver (`PROTO_EDU`).
-pub const H_EDU: u64 = 9;
-/// glaze's handle to the USB driver (`PROTO_USB`).
-pub const H_USB: u64 = 10;
-/// The USB driver's handle to the console (WRITE, and INPUT for key presses).
-pub const H_USB_CONSOLE: u64 = 2;
-/// glaze's handle to the ACPI server (`PROTO_ACPI`).
-pub const H_ACPI: u64 = 11;
-/// The ACPI server's handle to the console (WRITE).
-pub const H_ACPI_CONSOLE: u64 = 2;
-/// glaze's handle to the file system's root directory (`PROTO_FS`).
-pub const H_FS: u64 = 12;
-/// glaze's handle to the ramdisk (`PROTO_BLOCK`), without the write right.
-pub const H_BLOCK: u64 = 13;
-/// The fs server's handles: its block device, and the console (WRITE).
-/// The disk fs (the same program, as task `diskfs`) has the same slots,
-/// with the NVMe driver (`PROTO_DISK`) in `H_FS_BLOCK`, and the virtio
-/// block driver in `H_FS_VBLK`: it uses the first of the two, virtio
-/// first, whose disk has a kiln data partition.
-pub const H_FS_BLOCK: u64 = 2;
-pub const H_FS_CONSOLE: u64 = 3;
-pub const H_FS_VBLK: u64 = 4;
-/// glaze's handle to the NVMe driver (`PROTO_DISK`).
-pub const H_DISK: u64 = 14;
-/// The NVMe driver's handle to the console (WRITE).
-pub const H_NVME_CONSOLE: u64 = 2;
-/// glaze's handle to the name server (`PROTO_NAMES`).
-pub const H_NAMES: u64 = 15;
-/// glaze's handle to the disk volume's root directory (`PROTO_FS`): `/disk`.
-pub const H_DISKFS: u64 = 16;
-/// glaze's handle to the virtio entropy driver (`PROTO_RNG`).
-pub const H_RNG: u64 = 17;
-/// glaze's handle to the time service (`PROTO_TIME`), with SET.
-pub const H_TIME: u64 = 18;
-/// glaze's handle to the virtio block driver (`PROTO_DISK`).
-pub const H_VBLK: u64 = 19;
-/// The virtio block driver's handle to the console (WRITE).
-pub const H_VBLK_CONSOLE: u64 = 2;
-/// The name server's handle to the console (WRITE).
-pub const H_NAMES_CONSOLE: u64 = 2;
-/// init's handles: the console and the name server (both to hand on to
-/// what it starts), and the root directory, read-only.
-pub const H_INIT_CONSOLE: u64 = 1;
-pub const H_INIT_NAMES: u64 = 2;
-pub const H_INIT_FS: u64 = 3;
-/// Then the shell's handles, which init holds only to pass on: copies of
-/// what glaze gets (with its badge), each with `R_GRANT` added. `/etc/init`
-/// names them with an `@`, as `INIT_GRANTS` lists them.
-pub const H_INIT_SHELL: u64 = 4;
-/// The shell's handles in init's table, from `H_INIT_SHELL` on, by name.
-pub const INIT_GRANTS: [&str; 11] = ["console", "edu", "usb", "acpi", "fs", "block", "disk", "names", "diskfs", "rng", "vblk"];
-/// After them, init's own handle to the disk volume's root directory,
-/// read-only: it starts programs from `/disk/bin` when they are there.
-pub const H_INIT_DISK: u64 = H_INIT_SHELL + INIT_GRANTS.len() as u64;
-/// The filters by name, with glaze's handle to each.
-pub const FILTERS: [(&str, u64); 4] = [("upper", H_UPPER), ("rev", H_REV), ("grep", H_GREP), ("wc", H_WC)];
+/// A task finds the handles it was given by name (`handle_find`), never by
+/// slot number: the boot manifest (kernel/src/boot.rs) names a boot task's
+/// handles, and its spawner (`/etc/init` for what init starts) a spawned
+/// task's. The names programs use:
+///
+/// - `self`: the owner handle of its own endpoint;
+/// - `console`: the console (WRITE, for `print!`);
+/// - `names`: the name server;
+/// - a service's name for a handle to it (`time`, `fs`, `ping`, ...);
+/// - init holds the operator's handles, to hand to glaze, as `@` and the
+///   service's name (`@console`, `@fs`, ...).
+pub const fn handle_name(name: &str) -> u64 {
+    name_badge(name)
+}
+
+/// The longest handle name (`handle_name` keeps this many bytes).
+pub const HANDLE_NAME_MAX: usize = 8;
+
+/// The name `handle_name` packed into `n`, as text.
+pub fn handle_name_str(n: &u64) -> &str {
+    let b: &[u8; 8] = unsafe { &*(n as *const u64 as *const [u8; 8]) };
+    let len = b.iter().position(|&c| c == 0).unwrap_or(8);
+    core::str::from_utf8(&b[..len]).unwrap_or("?")
+}
+
+/// The pipe filters glaze can run, each also its handle's name.
+pub const FILTERS: [&str; 4] = ["upper", "rev", "grep", "wc"];
 
 /// A badge spelling `name` (its first 8 bytes), as the ones below do.
 pub const fn name_badge(name: &str) -> u64 {
@@ -933,7 +908,8 @@ pub const PING_END: u64 = 4;
 /// Back to idle from any state, including uncertain.
 pub const PING_RESET: u64 = 5;
 /// Passes a console handle in `handles[0]`; ping writes `"ping: " + data`
-/// through it, then closes it.
+/// through it, then closes it. The reply's `args[0]` is the name the
+/// handle arrived with (`HandleInfo::name`).
 pub const PING_PRINT: u64 = 6;
 /// Ping keeps the handles passed with it; the reply's `args[0]` is how many
 /// it now holds. For filling a handle table in tests.

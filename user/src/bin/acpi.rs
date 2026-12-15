@@ -427,7 +427,7 @@ extern "C" fn uacpi_kernel_install_interrupt_handler(
     ctx: *mut c_void,
     out: *mut *mut c_void,
 ) -> u32 {
-    let r = irq_register(irq as u64, H_SERVICE);
+    let r = irq_register(irq as u64, service());
     if is_err(r) {
         warn(format_args!("can't take the SCI (IRQ {}): {}", irq, err_name(r)));
         return INTERNAL_ERROR;
@@ -719,7 +719,7 @@ fn check(out: &mut Line) -> bool {
         }
         i += 1;
     }
-    want(out, format_args!("IRQ 1"), irq_register(1, H_SERVICE), E_PERM);
+    want(out, format_args!("IRQ 1"), irq_register(1, service()), E_PERM);
     want(out, format_args!("heap past HEAP_MAX"), mem_alloc(HEAP_MAX / 4096 + 1), E_NOSPACE);
     let _ = write!(out, "acpi check: {} of {} refused{}", tried - bad, tried, fails.as_str());
     bad == 0
@@ -769,7 +769,6 @@ fn handle_events() {
 }
 
 fn main() {
-    console::set_output(H_ACPI_CONSOLE);
     let t0 = now_ns();
     let r = unsafe { kiln_acpi_start() };
     run_work();
@@ -795,7 +794,7 @@ fn main() {
 
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }

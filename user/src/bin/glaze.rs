@@ -163,7 +163,7 @@ fn run(cmdline: &str) {
             },
             Some("crash") => {
                 let mut m = Message::new(NAMES_CRASH);
-                let r = call(H_NAMES, &mut m);
+                let r = call(handle("names"), &mut m);
                 println!("names crash: {}", err_name(r));
             }
             _ => names(),
@@ -176,8 +176,8 @@ fn run(cmdline: &str) {
         "rng" => rng(parts.next()),
         "time" => time(parts),
         "usb" => usb(parts.next()),
-        "nvme" => disk("nvme", H_DISK, parts),
-        "vblk" => disk("vblk", H_VBLK, parts),
+        "nvme" => disk("nvme", handle("disk"), parts),
+        "vblk" => disk("vblk", handle("vblk"), parts),
         "acpi" => acpi(parts.next()),
         "sleep" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(ms) => {
@@ -194,12 +194,12 @@ fn run(cmdline: &str) {
         "call" => raw(true, parts),
         "dup" => dup(parts),
         "mint" => mint(parts),
-        "close" => match parts.next().and_then(|s| s.parse().ok()) {
+        "close" => match parts.next().and_then(slot_arg) {
             Some(h) => {
                 let r = handle_close(h);
                 println!("close: {}", err_name(r));
             }
-            None => println!("usage: close <slot>"),
+            None => println!("usage: close <slot|name>"),
         },
         "send" => raw(false, parts),
         "trace" => trace_cmd(cmdline["trace".len()..].trim()),
@@ -260,8 +260,8 @@ fn pipeline(line: &str) {
             println!("pipeline: each filter can appear once (there is one '{}' server)", name);
             return;
         }
-        let h = match FILTERS.iter().find(|f| f.0 == name) {
-            Some(&(_, h)) => h,
+        let h = match FILTERS.iter().find(|&&f| f == name) {
+            Some(&f) => handle(f),
             // Not one of mine: a pipe service someone registered.
             None => match lookup(name) {
                 Ok((h, p)) if PROTOCOLS[p as usize].name == "pipe" => {
@@ -386,13 +386,13 @@ fn help() {
     println!("  rm <path>       remove a file or an empty directory");
     println!("  cp <file> <to>  copy a file (between volumes too: cp /bin/hello.kx /disk/hello.kx)");
     println!("  cd [path]       change directory: a handle to it; there is no .., so cd / goes back");
-    println!("  cd +<slot>      use a directory handle I hold (say a read-only copy made with dup)");
+    println!("  cd +<h>         use a directory handle I hold (say a read-only copy made with dup)");
     println!("  pwd             the current directory");
     println!("  fs [disk] [compact|crash|churn <file> <n>|fill <file> <KiB>]  the volume's report;");
     println!("                  clean its log; crash the fs server (it mounts again); overwrite a file");
     println!("                  n times; write a file of that size and read it back;");
     println!("                  with disk, the disk's volume (/disk), which survives a reboot");
-    println!("  ps              list tasks");
+    println!("  ps              list tasks (PRIV: d driver, p PCI, a ACPI, s may spawn)");
     println!("  run [-r] [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait for it");
     println!("                  to end; it gets my output and the name server, and my handle h for");
     println!("                  each +h; with -r the kernel restarts it if it crashes (all three)");
@@ -407,13 +407,13 @@ fn help() {
     println!("  sleep <ms>      sleep, and show how long it took");
     println!("  timeout         try IPC timeouts: recv, a call nobody answers, a poll");
     println!("  spin [ms]       busy-loop, then show timer interrupts and context switches meanwhile");
-    println!("  handles         list my handles: kind, badge, endpoint, protocol state, rights");
+    println!("  handles         list my handles: name, kind, badge, endpoint, protocol state, rights");
     println!("  call <h> <label> [ms]  call through handle h with any label (name or number)");
     println!("  send <h> <label>       the same as a one-way send");
-    println!("                         (both also take =n for args[0], +slot to pass a handle, and text)");
+    println!("                         (both also take =n for args[0], +h to pass a handle, and text)");
     println!("  dup <h> <rights>       copy a client handle with fewer rights");
     println!("  mint <h> <badge> <rights>  make a client handle for the endpoint I own in h");
-    println!("  close <h>              free a handle slot");
+    println!("  close <h>              free a handle (h: a slot, or a name 'handles' shows)");
     println!("  trace <command>        run a command and show the IPC it caused (console, ping, filters)");
     println!("  trace on|off [<server>|<h>]  trace in the background; trace show prints what came in");
     println!("  regs [n]        check that n system calls preserve every register but rax/rcx/r11");
@@ -449,7 +449,7 @@ fn help() {
 fn ps() {
     let mut si = SysInfo::default();
     sysinfo(&mut si);
-    println!("\x1b[1m TID  NAME        STATE           CPU%  PAGES  RESTARTS  BASE\x1b[0m");
+    println!("\x1b[1m TID  NAME        STATE           CPU%  PAGES  RESTARTS  PRIV  BASE\x1b[0m");
     for tid in 0..si.max_tasks {
         let mut t = TaskInfo::default();
         if task_info(tid, &mut t) != 0 || t.state == TASK_FREE {
@@ -458,8 +458,14 @@ fn ps() {
         let len = t.name.iter().position(|&c| c == 0).unwrap_or(16);
         let name = core::str::from_utf8(&t.name[..len]).unwrap_or("?");
         let pct = t.cpu_ns * 1000 / si.uptime_ns.max(1);
+        let mut privs = [b'-'; 4];
+        for (i, (bit, c)) in PRIV_LETTERS.iter().enumerate() {
+            if t.privileges & bit != 0 {
+                privs[i] = *c as u8;
+            }
+        }
         println!(
-            " {:>3}  {:<10}  {:<14} {:>3}.{}  {:>5}  {:>8}  {:#x}",
+            " {:>3}  {:<10}  {:<14} {:>3}.{}  {:>5}  {:>8}  {}  {:#x}",
             tid,
             name,
             task_state_name(t.state),
@@ -467,6 +473,7 @@ fn ps() {
             pct % 10,
             t.user_pages,
             t.restarts,
+            core::str::from_utf8(&privs).unwrap_or("?"),
             t.base
         );
     }
@@ -506,10 +513,11 @@ fn ping(n: u64) {
     let t0 = si.uptime_ns;
     let c0 = rdtsc();
     let mut m = Message::new(0);
+    let h = handle("ping");
     for i in 0..n {
         m.label = PING_ECHO;
         m.args[0] = i;
-        let r = call(H_PING, &mut m);
+        let r = call(h, &mut m);
         if is_err(r) || m.label != 0 || m.args[0] != i + 1 {
             println!("ping: bad reply at {} (err {:#x})", i, r);
             return;
@@ -565,31 +573,31 @@ fn timeouts() {
     sleep(20);
     // Nobody holds a handle to glaze's endpoint, so nothing ever arrives.
     let t0 = now_ns();
-    let r = recv_timeout(H_SELF, &mut m, 50);
+    let r = recv_timeout(service(), &mut m, 50);
     show("recv on my endpoint, 50 ms timeout:", r, t0);
 
     // The ping server takes DROP messages and never replies.
     m.label = PING_DROP;
     let t0 = now_ns();
-    let r = call_timeout(H_PING, &mut m, 100);
+    let r = call_timeout(handle("ping"), &mut m, 100);
     show("call with no reply, 100 ms timeout:", r, t0);
 
     let t0 = now_ns();
-    let r = recv_timeout(H_SELF, &mut m, 0);
+    let r = recv_timeout(service(), &mut m, 0);
     show("recv poll (0 ms):", r, t0);
 
     // The server is fine afterwards; its dropped call doesn't linger.
     m.label = PING_ECHO;
     m.args[0] = 41;
-    let r = call_timeout(H_PING, &mut m, 1000);
+    let r = call_timeout(handle("ping"), &mut m, 1000);
     println!("ping server still answers: {}", if r == 0 && m.args[0] == 42 { "yes" } else { "no" });
 
     // The dropped call was delivered but never answered, so the kernel no
     // longer knows the handle's protocol state. RESET puts it back to idle.
-    println!("ping handle after the dropped call: {}", handle_state(H_PING));
+    println!("ping handle after the dropped call: {}", handle_state(handle("ping")));
     m.label = PING_RESET;
-    call(H_PING, &mut m);
-    println!("ping handle after RESET: {}", handle_state(H_PING));
+    call(handle("ping"), &mut m);
+    println!("ping handle after RESET: {}", handle_state(handle("ping")));
 }
 
 /// The protocol a handle speaks, by name.
@@ -610,14 +618,19 @@ fn handle_state(h: u64) -> &'static str {
     handle_protocol(&hi).map_or("?", |p| p.state_name(hi.state))
 }
 
-/// `call <slot> <label> [ms] [=arg] [+slot ...] [text]` / `send ...`: send
+/// `call <h> <label> [ms] [=arg] [+h ...] [text]` / `send ...`: send
 /// any label, by name or number, through one of my handles, with `args[0]`,
-/// up to two handles (`+slot`) and some text, and show what the kernel and
+/// up to two handles (`+h`) and some text, and show what the kernel and
 /// the server made of it.
 fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     let op = if is_call { "call" } else { "send" };
-    let (Some(h), Some(label)) = (args.next().and_then(|s| s.parse::<u64>().ok()), args.next()) else {
-        println!("usage: {} <slot> <label> [timeout ms] [=arg ...] [+slot ...] [text]", op);
+    // The handle as it was given (a slot or a name), to show.
+    let (Some(given), Some(label)) = (args.next(), args.next()) else {
+        println!("usage: {} <h> <label> [timeout ms] [=arg ...] [+h ...] [text]", op);
+        return;
+    };
+    let Some(h) = slot_arg(given) else {
+        println!("{}: no handle '{}'", op, given);
         return;
     };
     let mut ms = 1000;
@@ -628,12 +641,12 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     let mut text = [0u8; MSG_DATA];
     let mut ntext = 0;
     for a in args {
-        if let Some(slot) = a.strip_prefix('+').and_then(|s| s.parse().ok()) {
+        if let Some(slot) = a.strip_prefix('+').and_then(slot_arg) {
             if npass == 2 {
                 println!("{}: at most two handles per message", op);
                 return;
             }
-            pass[npass] = slot;
+            pass[npass] = slot as u32;
             npass += 1;
         } else if let Some(n) = a.strip_prefix('=').and_then(|s| s.parse().ok()) {
             if nargs == 4 {
@@ -670,7 +683,7 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     m.set_bytes(&text[..ntext]);
     let r = if is_call { call_timeout(h, &mut m, ms) } else { send_timeout(h, &m, ms) };
     let res = if r == 0 && is_call { m.label } else { r };
-    println!("{} {} {} ({}): {} ({:#x}), state now {}", op, h, name, l, err_name(res), res, handle_state(h));
+    println!("{} {} {} ({}): {} ({:#x}), state now {}", op, given, name, l, err_name(res), res, handle_state(h));
     if r == 0 && is_call && m.args[0] != 0 {
         println!("reply args[0] = {}", m.args[0]);
     }
@@ -678,6 +691,15 @@ fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
     for h in m.handles.iter().filter(|&&h| r == 0 && is_call && h != 0) {
         println!("reply handle in slot {h}");
     }
+}
+
+/// A handle argument: a slot number, or the name of one of my handles
+/// (`handles` shows them).
+fn slot_arg(s: &str) -> Option<u64> {
+    s.parse().ok().or_else(|| match handle(s) {
+        0 => None,
+        h => Some(h),
+    })
 }
 
 fn show_new(op: &str, r: u64) {
@@ -688,10 +710,10 @@ fn show_new(op: &str, r: u64) {
     }
 }
 
-/// `dup <slot> <rights...>`: copy a client handle with fewer rights.
+/// `dup <h> <rights...>`: copy a client handle with fewer rights.
 fn dup(mut args: core::str::SplitWhitespace) {
-    let Some(h) = args.next().and_then(|s| s.parse().ok()) else {
-        println!("usage: dup <slot> <rights...|none>");
+    let Some(h) = args.next().and_then(slot_arg) else {
+        println!("usage: dup <h> <rights...|none>");
         return;
     };
     let Some(rights) = parse_rights(args) else {
@@ -701,11 +723,11 @@ fn dup(mut args: core::str::SplitWhitespace) {
     show_new("dup", handle_dup(h, rights));
 }
 
-/// `mint <owner slot> <badge> <rights...>`: a badge is a number or up to 8
+/// `mint <owner h> <badge> <rights...>`: a badge is a number or up to 8
 /// characters of text.
 fn mint(mut args: core::str::SplitWhitespace) {
-    let (Some(h), Some(b)) = (args.next().and_then(|s| s.parse().ok()), args.next()) else {
-        println!("usage: mint <owner slot> <badge> <rights...|none>");
+    let (Some(h), Some(b)) = (args.next().and_then(slot_arg), args.next()) else {
+        println!("usage: mint <owner h> <badge> <rights...|none>");
         return;
     };
     let badge = b.parse().unwrap_or_else(|_| {
@@ -737,13 +759,14 @@ fn show_badge(b: u64) {
 }
 
 fn handles() {
-    println!("SLOT  KIND    BADGE       ENDPOINT  STATE      EPOCH  RIGHTS");
+    println!("SLOT  NAME      KIND    BADGE       ENDPOINT  STATE      EPOCH  RIGHTS");
     for h in 1..MAX_HANDLES as u64 {
         let mut hi = HandleInfo::default();
         if handle_info(h, &mut hi) != 0 {
             continue;
         }
-        print!("{:>4}  {:<6}  ", h, handle_kind_name(hi.kind));
+        let name = if hi.name == 0 { "-" } else { handle_name_str(&hi.name) };
+        print!("{:>4}  {:<8}  {:<6}  ", h, name, handle_kind_name(hi.kind));
         show_badge(hi.badge);
         let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
         let proto = core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?");
@@ -869,22 +892,28 @@ fn crash(what: &str) {
 
 /// The handles glaze traces through, and each one's read cursor.
 const NT: usize = 14;
-const TRACED: [(u64, &str); NT] = [
-    (H_CONSOLE, "console"),
-    (H_PING, "ping"),
-    (H_UPPER, "upper"),
-    (H_REV, "rev"),
-    (H_GREP, "grep"),
-    (H_WC, "wc"),
-    (H_WASM, "wasm"),
-    (H_FS, "fs"),
-    (H_BLOCK, "ramdisk"),
-    (H_DISK, "nvme"),
-    (H_DISKFS, "diskfs"),
-    (H_RNG, "rng"),
-    (H_TIME, "time"),
-    (H_VBLK, "vblk"),
+/// Each one's handle name, and the name it is shown and picked by.
+const TRACED: [(&str, &str); NT] = [
+    ("console", "console"),
+    ("ping", "ping"),
+    ("upper", "upper"),
+    ("rev", "rev"),
+    ("grep", "grep"),
+    ("wc", "wc"),
+    ("wasm", "wasm"),
+    ("fs", "fs"),
+    ("block", "ramdisk"),
+    ("disk", "nvme"),
+    ("diskfs", "diskfs"),
+    ("rng", "rng"),
+    ("time", "time"),
+    ("vblk", "vblk"),
 ];
+
+/// `TRACED` with my handle to each.
+fn traced() -> [(u64, &'static str); NT] {
+    TRACED.map(|(h, name)| (handle(h), name))
+}
 static CURSORS: [core::sync::atomic::AtomicU64; NT] = [const { core::sync::atomic::AtomicU64::new(0) }; NT];
 
 fn cursor(i: usize) -> &'static core::sync::atomic::AtomicU64 {
@@ -895,7 +924,7 @@ fn cursor(i: usize) -> &'static core::sync::atomic::AtomicU64 {
 /// for ""). Returns which ones were on before.
 fn set_tracing(which: &str, on: bool) -> [bool; NT] {
     let mut was = [false; NT];
-    for (i, &(h, name)) in TRACED.iter().enumerate() {
+    for (i, &(h, name)) in traced().iter().enumerate() {
         if which.is_empty() || which == name {
             let r = trace(h, on);
             if is_err(r) {
@@ -924,7 +953,7 @@ fn trace_cmd(rest: &str) {
             }
             if word == "on" {
                 // Show only what happens from now on.
-                for (i, &(h, name)) in TRACED.iter().enumerate() {
+                for (i, &(h, name)) in traced().iter().enumerate() {
                     if arg.is_empty() || arg == name {
                         let mut tr = TraceRead::new();
                         trace_read(h, u64::MAX, &mut tr);
@@ -936,14 +965,14 @@ fn trace_cmd(rest: &str) {
         }
         "show" => show_trace(),
         _ => {
-            for (i, &(h, _)) in TRACED.iter().enumerate() {
+            for (i, &(h, _)) in traced().iter().enumerate() {
                 let mut tr = TraceRead::new();
                 trace_read(h, u64::MAX, &mut tr);
                 cursor(i).store(tr.next, core::sync::atomic::Ordering::Relaxed);
             }
             let was = set_tracing("", true);
             run(rest);
-            for (i, &(h, _)) in TRACED.iter().enumerate() {
+            for (i, &(h, _)) in traced().iter().enumerate() {
                 trace(h, was[i]);
             }
             show_trace();
@@ -1025,7 +1054,7 @@ fn pci<'a>(mut parts: impl Iterator<Item = &'a str>) {
 /// through the console and the kernel, which know only QEMU's sleep type.
 fn poweroff() {
     let mut m = Message::new(ACPI_POWEROFF);
-    let r = call_timeout(H_ACPI, &mut m, 5000);
+    let r = call_timeout(handle("acpi"), &mut m, 5000);
     let why = if is_err(r) { r } else { m.label };
     println!("poweroff: the ACPI server couldn't ({}), asking the kernel", err_name(why));
     let r = console::poweroff();
@@ -1039,7 +1068,7 @@ fn poweroff() {
 fn acpi(what: Option<&str>) {
     if what == Some("check") {
         let mut m = Message::new(ACPI_CHECK);
-        let r = call_timeout(H_ACPI, &mut m, 5000);
+        let r = call_timeout(handle("acpi"), &mut m, 5000);
         if is_err(r) {
             println!("acpi check: {}", err_name(r));
         } else {
@@ -1050,7 +1079,7 @@ fn acpi(what: Option<&str>) {
     for n in 0.. {
         let mut m = Message::new(ACPI_LIST);
         m.args[0] = n;
-        let r = call_timeout(H_ACPI, &mut m, 5000);
+        let r = call_timeout(handle("acpi"), &mut m, 5000);
         if is_err(r) {
             println!("acpi: {}", err_name(r));
             return;
@@ -1065,13 +1094,13 @@ fn acpi(what: Option<&str>) {
 fn usb(what: Option<&str>) {
     if what == Some("poke") {
         let mut m = Message::new(USB_POKE);
-        println!("usb poke: {}", err_name(call_timeout(H_USB, &mut m, 10_000)));
+        println!("usb poke: {}", err_name(call_timeout(handle("usb"), &mut m, 10_000)));
         return;
     }
     for n in 0.. {
         let mut m = Message::new(USB_LIST);
         m.args[0] = n;
-        let r = call_timeout(H_USB, &mut m, 5000);
+        let r = call_timeout(handle("usb"), &mut m, 5000);
         if is_err(r) {
             println!("usb: {}", err_name(r));
             return;
@@ -1204,7 +1233,7 @@ fn disk<'a>(name: &str, h: u64, mut parts: impl Iterator<Item = &'a str>) {
 
 fn edu(what: Option<&str>) {
     let mut m = Message::new(if what == Some("crash") { EDU_CRASH } else { EDU_TEST });
-    let r = call_timeout(H_EDU, &mut m, 10_000);
+    let r = call_timeout(handle("edu"), &mut m, 10_000);
     if what == Some("crash") {
         println!("edu crash: {}", err_name(r));
         return;
@@ -1233,7 +1262,7 @@ fn rng(what: Option<&str>) {
     };
     let mut m = Message::new(label);
     m.args[0] = n;
-    let r = call_timeout(H_RNG, &mut m, 10_000);
+    let r = call_timeout(handle("rng"), &mut m, 10_000);
     let what = what.unwrap_or("32");
     if is_err(r) {
         return println!("rng {}: {}", what, err_name(r));
@@ -1272,7 +1301,7 @@ fn time<'a>(parts: impl Iterator<Item = &'a str>) {
         *m = Message::new(label);
         m.args[0] = args;
         m.set_bytes(data.as_bytes());
-        let r = call_timeout(H_TIME, m, 5_000);
+        let r = call_timeout(handle("time"), m, 5_000);
         let r = if is_err(r) { r } else { m.label };
         if is_err(r) {
             let why = core::str::from_utf8(m.bytes()).unwrap_or("");
@@ -1344,8 +1373,9 @@ fn show_trace() {
     let was = set_tracing("", false);
     let mut src: [Source; NT] = core::array::from_fn(|i| {
         let mut hi = HandleInfo::default();
-        handle_info(TRACED[i].0, &mut hi);
-        Source { h: TRACED[i].0, i, proto: handle_protocol(&hi), batch: TraceRead::new(), pos: 0, lost: 0 }
+        let h = handle(TRACED[i].0);
+        handle_info(h, &mut hi);
+        Source { h, i, proto: handle_protocol(&hi), batch: TraceRead::new(), pos: 0, lost: 0 }
     });
     // Calls in flight, to show what a reply answers and how long it took:
     // (client, call number, label, time).
@@ -1383,7 +1413,7 @@ fn show_trace() {
     if lost > 0 {
         println!("({} events were overwritten before they were shown: the kernel keeps the last {})", lost, TRACE_RING);
     }
-    for (i, &(h, _)) in TRACED.iter().enumerate() {
+    for (i, &(h, _)) in traced().iter().enumerate() {
         if was[i] {
             trace(h, true);
         }
@@ -1504,7 +1534,7 @@ fn wasm(mut args: core::str::SplitWhitespace) {
 fn wasm_simple(label: u64, data: &[u8]) -> (u64, Message) {
     let mut m = Message::new(label);
     m.set_bytes(data);
-    let r = call(H_WASM, &mut m);
+    let r = call(handle("wasm"), &mut m);
     (if is_err(r) { r } else { m.label }, m)
 }
 
@@ -1553,7 +1583,7 @@ fn wasm_call(func: &str, args: core::str::SplitWhitespace) {
     if !is_err(out) {
         m.handles[0] = out as u32;
     }
-    let r = call(H_WASM, &mut m);
+    let r = call(handle("wasm"), &mut m);
     if !is_err(out) {
         handle_close(out);
     }
@@ -1632,7 +1662,7 @@ fn wasm_load() {
 }
 
 fn wasm_chunk(chunk: &mut Message) -> bool {
-    let r = call(H_WASM, chunk);
+    let r = call(handle("wasm"), chunk);
     let r = if is_err(r) { r } else { chunk.label };
     if is_err(r) {
         println!("wasm: {}: {}", err_name(r), core::str::from_utf8(chunk.bytes()).unwrap_or("?"));
@@ -1642,14 +1672,15 @@ fn wasm_chunk(chunk: &mut Message) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Files: the fs server, through handles. My root directory handle is H_FS;
-// the current directory is another directory handle (or H_FS itself).
-// /disk is the disk fs's root, H_DISKFS: a second volume, a second server.
+// Files: the fs server, through handles. My root directory handle is `fs`;
+// the current directory is another directory handle (or `fs` itself).
+// /disk is the disk fs's root, `diskfs`: a second volume, a second server.
 // ---------------------------------------------------------------------------
 
 /// The current directory's handle, and whether `cd` opened it (and so
 /// closes it when it moves on) or it is one I hold anyway.
-static CWD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(H_FS);
+/// 0 until `cd` first moves: the root directory (`fs`).
+static CWD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static CWD_OPENED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Its path, for `pwd` (the fs server keeps none: a handle is all there is).
 static mut CWD_PATH: ([u8; 128], usize) = ([0; 128], 0);
@@ -1657,7 +1688,10 @@ static mut CWD_PATH: ([u8; 128], usize) = ([0; 128], 0);
 const FS_MS: u64 = 10_000;
 
 fn cwd() -> u64 {
-    CWD.load(core::sync::atomic::Ordering::Relaxed)
+    match CWD.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => handle("fs"),
+        h => h,
+    }
 }
 
 /// Which handle a path starts from, and the rest of it: `/disk/x` from the
@@ -1668,8 +1702,8 @@ fn resolve(path: &str) -> (u64, &str) {
         Some(rest) => {
             let rest = rest.trim_matches('/');
             match rest.strip_prefix("disk") {
-                Some(r) if r.is_empty() || r.starts_with('/') => (H_DISKFS, r.trim_start_matches('/')),
-                _ => (H_FS, rest),
+                Some(r) if r.is_empty() || r.starts_with('/') => (handle("diskfs"), r.trim_start_matches('/')),
+                _ => (handle("fs"), rest),
             }
         }
         None => (cwd(), path.trim_end_matches('/')),
@@ -1752,7 +1786,7 @@ fn cat_file(path: &str) {
             }
         }
     }
-    if last != b'\n' && console::output() == H_CONSOLE {
+    if last != b'\n' && console::output() == console::handle() {
         println!(); // keep the prompt on a line of its own
     }
     handle_close(h);
@@ -1889,9 +1923,9 @@ fn cwd_path() -> &'static str {
 /// goes back to the root; `cd +slot` uses a handle I already hold.
 fn cd(path: &str) {
     if path == "/" {
-        return set_cwd(H_FS, false, b"");
+        return set_cwd(handle("fs"), false, b"");
     }
-    if let Some(slot) = path.strip_prefix('+').and_then(|s| s.parse::<u64>().ok()) {
+    if let Some(slot) = path.strip_prefix('+').and_then(slot_arg) {
         return match fs_call(slot, FS_STAT, 0, b"") {
             Ok(m) if m.args[0] == abi::fs::KIND_DIR as u64 => {
                 let mut label = [0u8; 16];
@@ -1954,9 +1988,9 @@ fn fs_cmd(mut parts: core::str::SplitWhitespace) {
     let mut sub = parts.next();
     let (root, name) = if sub == Some("disk") {
         sub = parts.next();
-        (H_DISKFS, "fs disk")
+        (handle("diskfs"), "fs disk")
     } else {
-        (H_FS, "fs")
+        (handle("fs"), "fs")
     };
     match sub {
         None => {
@@ -2173,10 +2207,11 @@ fn restart_flag(rest: &str) -> (bool, &str) {
 
 /// `run`/`start [-r] [+h...] <prog> [args]`: read the program
 /// (`/bin/<prog>.kx`, or a path with a `/`), spawn it with a copy of my
-/// output (so `run x | upper` and `run x > f` work), the name server
-/// without the right to register, and each handle `+h` names (from slot
-/// 4 on), and wait for it to end or keep it as a job. `serve` also gives it
-/// an endpoint of its own and registers a client handle to it. With `-r`
+/// output as `console` (so `run x | upper` and `run x > f` work), the name
+/// server without the right to register as `names`, and each handle `+h`
+/// names (my slot h) as `arg1`, `arg2`, ..., and wait for it to end or keep
+/// it as a job. `serve` also gives it
+/// an endpoint of its own (`self`) and registers a client handle to it. With `-r`
 /// the kernel restarts it when it crashes (`SPAWN_RESTART`).
 fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
     let wait = mode == Mode::Run;
@@ -2185,12 +2220,12 @@ fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
         Mode::Start => "start",
         Mode::Serve(..) => "serve",
     };
-    let mut extra = [0u32; SPAWN_HANDLES - H_ARG_NAMES as usize];
+    let mut extra = [0u32; SPAWN_HANDLES - 3];
     let mut n_extra = 0;
     while let Some(r) = rest.strip_prefix('+') {
         let (slot, more) = r.split_once(' ').unwrap_or((r, ""));
-        let Ok(h) = slot.parse::<u32>() else {
-            println!("{}: +{}: not a handle slot", cmd, slot);
+        let Some(h) = slot_arg(slot).map(|h| h as u32) else {
+            println!("{}: +{}: not a handle slot or name", cmd, slot);
             return;
         };
         if n_extra == extra.len() {
@@ -2221,7 +2256,7 @@ fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
         path.push("bin/");
         path.push(prog);
         path.push(".kx");
-        (H_FS, path.as_str(), prog)
+        (handle("fs"), path.as_str(), prog)
     };
     let len = match files::read(dir, file, buf) {
         Ok(n) => n,
@@ -2253,11 +2288,25 @@ fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
         a.flags |= SPAWN_RESTART;
     }
     let out = output_copy();
-    let names = handle_dup(H_NAMES, R_CALL | R_GRANT);
-    a.handles[(H_ARG_SERVICE - 1) as usize] = ep as u32;
-    a.handles[(H_ARG_CONSOLE - 1) as usize] = if is_err(out) { 0 } else { out as u32 };
-    a.handles[(H_ARG_NAMES - 1) as usize] = if is_err(names) { 0 } else { names as u32 };
-    a.handles[H_ARG_NAMES as usize..H_ARG_NAMES as usize + n_extra].copy_from_slice(&extra[..n_extra]);
+    let names = handle_dup(handle("names"), R_CALL | R_GRANT);
+    let given = [(ep, "self"), (if is_err(out) { 0 } else { out }, "console"), (if is_err(names) { 0 } else { names }, "names")];
+    for (i, (h, name)) in given.into_iter().enumerate() {
+        a.handles[i] = h as u32;
+        a.names[i] = handle_name(name);
+    }
+    for (i, &h) in extra[..n_extra].iter().enumerate() {
+        // `arg1`, `arg2`, ...
+        let mut name = *b"arg\0\0\0\0\0";
+        let n = i + 1;
+        if n >= 10 {
+            name[3] = b'0' + (n / 10) as u8;
+            name[4] = b'0' + (n % 10) as u8;
+        } else {
+            name[3] = b'0' + n as u8;
+        }
+        a.handles[3 + i] = h;
+        a.names[3 + i] = u64::from_le_bytes(name);
+    }
     let h = spawn(&a);
     for c in [out, names] {
         if !is_err(c) {
@@ -2276,7 +2325,7 @@ fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
         let mut m = Message::new(NAMES_REGISTER);
         m.set_bytes(svc.as_bytes());
         m.handles[0] = client as u32;
-        let r = call(H_NAMES, &mut m);
+        let r = call(handle("names"), &mut m);
         let r = if is_err(r) { r } else { m.label };
         handle_close(client); // the name server has its own copy
         if is_err(r) {
@@ -2377,7 +2426,7 @@ fn kill_job(j: u64) {
 fn lookup(name: &str) -> Result<(u64, u64), u64> {
     let mut m = Message::new(NAMES_LOOKUP);
     m.set_bytes(name.as_bytes());
-    let r = call(H_NAMES, &mut m);
+    let r = call(handle("names"), &mut m);
     let r = if is_err(r) { r } else { m.label };
     if is_err(r) {
         return Err(r);
@@ -2390,7 +2439,7 @@ fn names() {
     loop {
         let mut m = Message::new(NAMES_LIST);
         m.args[0] = i;
-        let r = call(H_NAMES, &mut m);
+        let r = call(handle("names"), &mut m);
         let r = if is_err(r) { r } else { m.label };
         if r == E_NOENT {
             break;

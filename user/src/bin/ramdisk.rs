@@ -95,7 +95,7 @@ fn adopt(s: &mut Storage, o: usize, h: u64) -> Result<(), u64> {
 fn serve(mut store: Option<&mut Storage>, why: u64) -> ! {
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }

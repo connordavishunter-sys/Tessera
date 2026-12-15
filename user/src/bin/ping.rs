@@ -4,7 +4,9 @@
 //! - DROP gets no reply, so the caller can test its timeout;
 //! - BEGIN, END and RESET just succeed. The kernel enforces their order, so
 //!   this server never checks it;
-//! - PRINT writes a line through a console handle passed with it;
+//! - PRINT writes a line through a console handle passed with it, and
+//!   replies with the name that handle arrived with (`args[0]`; 0, since
+//!   the kernel names no handle passed in a message);
 //! - KEEP holds on to the handles passed with it, and FREE lets them go;
 //! - CRASH makes it fault, to show that its endpoint and its clients'
 //!   handles survive the restart;
@@ -24,7 +26,7 @@ fn main() {
     let mut kept = [0u64; MAX_HANDLES];
     let mut nkept = 0;
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }
@@ -64,6 +66,9 @@ fn main() {
                     line[..6].copy_from_slice(b"ping: ");
                     line[6..6 + n].copy_from_slice(&text[..n]);
                     line[6 + n] = b'\n';
+                    let mut hi = HandleInfo::default();
+                    handle_info(passed[0] as u64, &mut hi);
+                    m.args[0] = hi.name;
                     console::write_to(passed[0] as u64, &line[..7 + n])
                 };
                 m.len = 0;

@@ -7,10 +7,10 @@
 //!
 //! ```text
 //! # name   protocol  program  options          arguments
-//! ping     ping      ping     restart 1=self
+//! ping     ping      ping     restart self=self
 //! shout    pipe      filter                    upper
-//! glaze    glaze     glaze    restart spawn 1=@console 2=ping/send,call,grant,trace
-//!          3=self ...
+//! glaze    glaze     glaze    restart spawn console=@console ping=ping/send,call,grant,trace
+//!          self=self ...
 //! ```
 //!
 //! A line that starts with a space continues the entry above. The options:
@@ -19,14 +19,16 @@
 //!   keeping its endpoint, so calls the dead instance took are replayed.
 //! - `spawn`: it may spawn tasks.
 //! - `private`: don't register it with the name server.
-//! - `N=HANDLE` or `N=HANDLE/rights`: put HANDLE in its slot N, with only
-//!   the rights named (comma separated, as glaze's `handles` shows them).
-//!   HANDLE is `self` (the owner handle of its own endpoint), `@name` (one
-//!   of the shell's handles init holds, `INIT_GRANTS`), or a service listed
-//!   above: a new client handle to that service's endpoint, badged with this
-//!   service's name. A service given no `N=` gets its endpoint in slot
-//!   `H_ARG_SERVICE`, init's console in `H_ARG_CONSOLE` and the name server
-//!   (without the right to register) in `H_ARG_NAMES`.
+//! - `NAME=HANDLE` or `NAME=HANDLE/rights`: give it HANDLE, with only the
+//!   rights named (comma separated, as glaze's `handles` shows them), as a
+//!   handle called NAME (at most 8 bytes), which it finds it by
+//!   (`handle_find`). HANDLE is `self` (the owner handle of its own
+//!   endpoint), `@name` (one of the shell's handles init holds, named so by
+//!   the boot manifest), or a service listed above: a new client handle to
+//!   that service's endpoint, badged with this service's name. The handles
+//!   fill its slots from 1 in the order given. A service given none gets
+//!   its endpoint (`self`), init's console (`console`) and the name server
+//!   without the right to register (`names`).
 //!
 //! The first word that is not an option starts the arguments: the rest of
 //! that line. A service with an endpoint that isn't `private` is registered
@@ -57,6 +59,7 @@ struct Entry<'a> {
     /// goes without, and which init made for it (to close once given).
     given: [u64; SPAWN_HANDLES],
     strip: [u16; SPAWN_HANDLES],
+    names: [u64; SPAWN_HANDLES],
     made: [bool; SPAWN_HANDLES],
     /// Its endpoint (owner handle in init's table until the spawn moves
     /// it), once init is starting it.
@@ -74,6 +77,7 @@ impl<'a> Entry<'a> {
         args: "",
         given: [0; SPAWN_HANDLES],
         strip: [0; SPAWN_HANDLES],
+        names: [0; SPAWN_HANDLES],
         made: [false; SPAWN_HANDLES],
         ep: 0,
         started: false,
@@ -87,23 +91,32 @@ impl<'a> Entry<'a> {
         self.opts().contains(&flag)
     }
 
-    /// Its `N=HANDLE[/rights]` options: (slot, handle, rights).
-    fn slots(&self) -> impl Iterator<Item = (usize, &'a str, Option<&'a str>)> + '_ {
-        self.opts().iter().filter_map(|o| {
-            let (n, h) = o.split_once('=')?;
-            let (h, rights) = h.split_once('/').map_or((h, None), |(h, r)| (h, Some(r)));
-            Some((n.parse().ok()?, h, rights))
-        })
+    /// Its `NAME=HANDLE[/rights]` options: (slot, name, handle, rights),
+    /// slots numbered from 1 in order.
+    fn slots(&self) -> impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)> + '_ {
+        self.opts()
+            .iter()
+            .filter_map(|o| {
+                let (n, h) = o.split_once('=')?;
+                let (h, rights) = h.split_once('/').map_or((h, None), |(h, r)| (h, Some(r)));
+                Some((n, h, rights))
+            })
+            .enumerate()
+            .map(|(i, (n, h, r))| (i + 1, n, h, r))
     }
 }
 
 fn is_option(w: &str) -> bool {
-    matches!(w, "restart" | "spawn" | "private")
-        || w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    matches!(w, "restart" | "spawn" | "private") || w.split_once('=').is_some_and(|(n, _)| valid_handle_name(n))
+}
+
+/// A handle name `/etc/init` can give: 1-8 bytes of lowercase letters,
+/// digits, `-` and `_`.
+fn valid_handle_name(n: &str) -> bool {
+    (1..=HANDLE_NAME_MAX).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 fn main() {
-    console::set_output(H_INIT_CONSOLE);
     let pages = SPAWN_MAX_IMAGE.div_ceil(4096);
     let va = mem_alloc(pages);
     if is_err(va) {
@@ -112,7 +125,7 @@ fn main() {
     }
     let image = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, (pages * 4096) as usize) };
     let mut conf = [0u8; CONF_MAX];
-    let len = match files::read(H_INIT_FS, "etc/init", &mut conf) {
+    let len = match files::read(handle("fs"), "etc/init", &mut conf) {
         Ok(n) => n,
         Err(e) => {
             println!("init: can't read /etc/init: {}", err_name(e));
@@ -251,40 +264,45 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
         // Client handles for the services below that are to get one.
         for j in i + 1..entries.len() {
             let c = entries[j];
-            for (slot, h, rights) in c.slots().filter(|s| s.1 == name && (1..=SPAWN_HANDLES).contains(&s.0)) {
-                let Some(want) = rights_for(&c, slot, rights, R_CLIENT) else { continue };
+            for (slot, hname, h, rights) in c.slots().filter(|s| s.2 == name && s.0 <= SPAWN_HANDLES) {
+                let Some(want) = rights_for(&c, hname, rights, R_CLIENT) else { continue };
                 // GRANT, so it can be passed on; the spawn strips it again.
                 let r = handle_mint(ep, want | R_GRANT, name_badge(c.name));
                 if is_err(r) {
-                    println!("init: '{}': slot {}: no handle to '{}': {}", c.name, slot, h, err_name(r));
+                    println!("init: '{}': {}: no handle to '{}': {}", c.name, hname, h, err_name(r));
                     continue;
                 }
-                give(&mut entries[j], slot, r, want, true);
+                give(&mut entries[j], slot, hname, r, want, true);
             }
         }
     }
     let (mut e, spec) = (entries[i], entries[i]);
     let mut any = false;
-    for (slot, h, rights) in spec.slots() {
+    for (slot, hname, h, rights) in spec.slots() {
         any = true;
-        if slot == 0 || slot > SPAWN_HANDLES {
-            println!("init: '{}': no slot {} (1-{})", name, slot, SPAWN_HANDLES);
+        if slot > SPAWN_HANDLES {
+            println!("init: '{}': more than {} handles; '{}' and on are left out", name, SPAWN_HANDLES, hname);
+            break;
+        } else if spec.slots().take(slot - 1).any(|s| s.1 == hname) {
+            println!("init: '{}': two handles called '{}'", name, hname);
         } else if h == "self" {
             if ep == 0 {
-                println!("init: '{}': slot {}: no endpoint (protocol '-')", name, slot);
+                println!("init: '{}': {}: no endpoint (protocol '-')", name, hname);
             } else {
-                give(&mut e, slot, ep, R_RECV | R_MINT, false);
+                give(&mut e, slot, hname, ep, R_RECV | R_MINT, false);
             }
-        } else if let Some(g) = h.strip_prefix('@') {
-            match INIT_GRANTS.iter().position(|&n| n == g) {
-                Some(k) => {
+        } else if h.starts_with('@') {
+            // One of the shell's handles, which the boot manifest names
+            // `@<name>` in init's table.
+            match handle(h) {
+                0 => println!("init: '{}': {}: init has no handle '{}'", name, hname, h),
+                g => {
                     let mut hi = HandleInfo::default();
-                    handle_info(H_INIT_SHELL + k as u64, &mut hi);
-                    if let Some(want) = rights_for(&e, slot, rights, hi.rights) {
-                        give(&mut e, slot, H_INIT_SHELL + k as u64, want, false);
+                    handle_info(g, &mut hi);
+                    if let Some(want) = rights_for(&e, hname, rights, hi.rights) {
+                        give(&mut e, slot, hname, g, want, false);
                     }
                 }
-                None => println!("init: '{}': slot {}: init has no handle '{}'", name, slot, h),
             }
         } else if e.given[slot - 1] == 0 {
             let up = entries[..i].iter().find(|s| s.name == h);
@@ -293,24 +311,25 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
                 Some(_) => "it didn't start",
                 None => "no service by that name above",
             };
-            println!("init: '{}': slot {}: no handle to '{}' ({})", name, slot, h, why);
+            println!("init: '{}': {}: no handle to '{}' ({})", name, hname, h, why);
         }
     }
     if !any {
         // The service may look others up, but not register.
-        let names = handle_dup(H_INIT_NAMES, R_CALL | R_GRANT);
+        let names = handle_dup(handle("names"), R_CALL | R_GRANT);
         if ep != 0 {
-            give(&mut e, H_ARG_SERVICE as usize, ep, R_RECV | R_MINT, false);
+            give(&mut e, 1, "self", ep, R_RECV | R_MINT, false);
         }
-        give(&mut e, H_ARG_CONSOLE as usize, H_INIT_CONSOLE, R_CALL | R_GRANT, false);
+        give(&mut e, 2, "console", console::handle(), R_CALL | R_GRANT, false);
         if !is_err(names) {
-            give(&mut e, H_ARG_NAMES as usize, names, R_CALL | R_GRANT, true);
+            give(&mut e, 3, "names", names, R_CALL | R_GRANT, true);
         }
     }
     let mut a = spawn_args(&image[..len], name, e.args.as_bytes());
     for s in 0..SPAWN_HANDLES {
         a.handles[s] = e.given[s] as u32;
         a.strip[s] = e.strip[s];
+        a.names[s] = e.names[s];
     }
     if e.has("restart") {
         a.flags |= SPAWN_RESTART;
@@ -356,33 +375,34 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
 /// used; a program the disk has but can't give is said, then the ramdisk's
 /// is used.
 fn read_program(path: &str, image: &mut [u8]) -> Result<(usize, bool), u64> {
-    match files::read(H_INIT_DISK, path, image) {
+    match files::read(handle("diskfs"), path, image) {
         Ok(n) => return Ok((n, true)),
         Err(E_NOENT | E_DEAD) => {}
         Err(err) => println!("init: can't read /disk/{}: {}; trying /{}", path, err_name(err), path),
     }
-    files::read(H_INIT_FS, path, image).map(|n| (n, false))
+    files::read(handle("fs"), path, image).map(|n| (n, false))
 }
 
-/// The rights slot `slot` of `e` is to have: those named, which must be
+/// The rights handle `hname` of `e` is to have: those named, which must be
 /// among `have`, or all of `have`.
-fn rights_for(e: &Entry, slot: usize, names: Option<&str>, have: u64) -> Option<u64> {
+fn rights_for(e: &Entry, hname: &str, names: Option<&str>, have: u64) -> Option<u64> {
     let Some(names) = names else { return Some(have) };
     match parse_rights(names.split(',')) {
         Some(want) if want & !have == 0 => Some(want),
         Some(_) => {
-            println!("init: '{}': slot {}: more rights than init can give ({})", e.name, slot, names);
+            println!("init: '{}': {}: more rights than init can give ({})", e.name, hname, names);
             None
         }
         None => {
-            println!("init: '{}': slot {}: no such rights: {}", e.name, slot, names);
+            println!("init: '{}': {}: no such rights: {}", e.name, hname, names);
             None
         }
     }
 }
 
-/// Give `e` handle `h` in slot `slot`, with only rights `want`.
-fn give(e: &mut Entry, slot: usize, h: u64, want: u64, made: bool) {
+/// Give `e` handle `h` in slot `slot`, called `hname`, with only rights
+/// `want`.
+fn give(e: &mut Entry, slot: usize, hname: &str, h: u64, want: u64, made: bool) {
     let s = slot - 1;
     if e.made[s] {
         handle_close(e.given[s]); // given twice: the last one counts
@@ -391,6 +411,7 @@ fn give(e: &mut Entry, slot: usize, h: u64, want: u64, made: bool) {
     handle_info(h, &mut hi);
     e.given[s] = h;
     e.strip[s] = (hi.rights & !want) as u16;
+    e.names[s] = handle_name(hname);
     e.made[s] = made;
 }
 
@@ -403,7 +424,7 @@ fn register(name: &str, client: u64) -> &'static str {
     let mut m = Message::new(NAMES_REGISTER);
     m.set_bytes(name.as_bytes());
     m.handles[0] = client as u32;
-    let r = call(H_INIT_NAMES, &mut m);
+    let r = call(handle("names"), &mut m);
     let r = if is_err(r) { r } else { m.label };
     handle_close(client);
     if is_err(r) { err_name(r) } else { "registered" }

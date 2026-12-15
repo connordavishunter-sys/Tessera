@@ -494,9 +494,9 @@ fn main() {
     serial_init();
     kbd_init();
     // Interrupts arrive on the service endpoint, with badge IRQ_BADGE | n.
-    irq_register(IRQ_KBD, H_SERVICE);
+    irq_register(IRQ_KBD, service());
     if have_com1() {
-        irq_register(IRQ_COM1, H_SERVICE);
+        irq_register(IRQ_COM1, service());
     }
 
     let mut input = Input { buf: [0; 256], head: 0, tail: 0 };
@@ -505,7 +505,7 @@ fn main() {
     let mut m = Message::new(0);
 
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }

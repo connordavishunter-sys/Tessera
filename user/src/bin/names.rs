@@ -134,11 +134,10 @@ fn text(b: &[u8]) -> &str {
 }
 
 fn main() {
-    console::set_output(H_NAMES_CONSOLE);
     let mut names = Names { entries: [Entry::EMPTY; MAX_NAMES], count: 0 };
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }

@@ -99,7 +99,7 @@ fn setup() -> Result<Edu, u64> {
     let check = |r: u64| if is_err(r) { Err(r) } else { Ok(r) };
     check(pci_claim(index))?;
     let regs = check(pci_map_bar(index, 0))?;
-    let irq = check(pci_msi(index, H_SERVICE))?;
+    let irq = check(pci_msi(index, service()))?;
     let mut dma = DmaBuf::default();
     check(dma_alloc(2, &mut dma))?;
     let fresh = unsafe { core::slice::from_raw_parts(dma.vaddr as *const u8, dma.size as usize) };
@@ -114,7 +114,7 @@ fn setup() -> Result<Edu, u64> {
 /// acknowledge what it raised. Returns the interrupt status.
 fn wait_irq(edu: &Edu) -> Result<u32, &'static str> {
     let mut m = Message::new(0);
-    let r = recv_timeout(H_SERVICE, &mut m, 2000);
+    let r = recv_timeout(service(), &mut m, 2000);
     if r == E_TIMEOUT {
         return Err("no interrupt within 2 s");
     }
@@ -191,7 +191,7 @@ fn main() {
     let edu = setup();
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) || r == 0 {
             continue; // an interrupt nobody waited for
         }

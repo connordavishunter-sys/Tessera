@@ -22,6 +22,7 @@
 mod serial;
 mod shm;
 mod arch;
+mod boot;
 mod acpi;
 mod cap;
 mod fbcon;

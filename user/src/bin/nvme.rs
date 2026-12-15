@@ -237,7 +237,7 @@ fn start(index: u64, info: PciInfo) -> Result<Disk<Ctrl>, Fail> {
         return Err(Fail("it reported a fatal error", 0));
     }
 
-    let irq = pci_msi(index, H_SERVICE);
+    let irq = pci_msi(index, service());
     let irq = (!is_err(irq)).then_some(irq);
     let msix = irq.is_some() && info.msi == 0;
 
@@ -273,7 +273,6 @@ fn start(index: u64, info: PciInfo) -> Result<Disk<Ctrl>, Fail> {
 }
 
 fn main() {
-    console::set_output(H_NVME_CONSOLE);
     let mut info = PciInfo::default();
     let mut i = 0;
     let mut state: State<Ctrl> = Err((NO_DEVICE, Fail("", 0)));

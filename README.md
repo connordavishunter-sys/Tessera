@@ -19,23 +19,24 @@ a reboot. The disk drivers write that partition and nothing else.
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
 kiln> ps
- TID  NAME        STATE           CPU%  PAGES  RESTARTS  BASE
-   0  idle        ready           99.7      0         0  0x0
-   1  console     recv-blocked     0.1     53         0  0x1b96f000
-   2  edu         recv-blocked     0.0     21         0  0x522d9000
+ TID  NAME        STATE           CPU%  PAGES  RESTARTS  PRIV  BASE
+   0  idle        ready           99.7      0         0  ----  0x0
+   1  console     recv-blocked     0.1     53         0  d---  0x1b96f000
+   2  edu         recv-blocked     0.0     21         0  -p--  0x522d9000
    ...
-   9  init        sleeping         0.0    285         0  0x2d54f000
-  10  diskfs      recv-blocked     0.0    272         0  0x1933f000
-  11  rng         recv-blocked     0.0      8         0  0x604b000
-  12  ping        recv-blocked     0.0     20         0  0x4f6cc000
-  13  upper       recv-blocked     0.0     21         0  0x2bda7000
+   9  init        sleeping         0.0    285         0  ---s  0x2d54f000
+  10  diskfs      recv-blocked     0.0    272         0  ----  0x1933f000
+  11  rng         recv-blocked     0.0      8         0  -p--  0x604b000
+  12  vblk        recv-blocked     0.0     26         0  -p--  0x3c1a5000
+  13  ping        recv-blocked     0.0     20         0  ----  0x4f6cc000
+  14  upper       recv-blocked     0.0     21         0  ----  0x2bda7000
   ...
-  17  wasm        recv-blocked     0.0    179         0  0x1d2cf000
-  18  shout       recv-blocked     0.0     21         0  0x5fca4000
-  19  time        recv-blocked     0.0     22         0  0x6b27b000
-  20  glaze       running          0.0     56         0  0x43e46000
+  18  wasm        recv-blocked     0.0    179         0  ----  0x1d2cf000
+  19  shout       recv-blocked     0.0     21         0  ----  0x5fca4000
+  20  time        recv-blocked     0.0     22         0  ----  0x6b27b000
+  21  glaze       running          0.0     56         0  ---s  0x43e46000
 kiln> ps | grep ping | upper
-  12  PING        RECV-BLOCKED     0.0     20         0  0X4F6CC000
+  13  PING        RECV-BLOCKED     0.0     20         0  ----  0X4F6CC000
 kiln> rng 8
 rng: 8 bytes: 3f 9a 07 c2 51 e8 6d 14
 kiln> time
@@ -215,6 +216,10 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - no initial ramdisk (`initrd.img` removed): the drivers and servers come
   up and the fs server makes a new, empty volume, but init says it has no
   `/etc/init` and starts nothing: there is no shell;
+- an initial ramdisk whose `/etc/init` gives handles init can't (two
+  with one name, an `@` handle init doesn't hold, a service that isn't
+  listed): init says which and starts each service with the rest, and a
+  service given no handles finds init's console as `console`;
 - files on the disk across three boots of one disk image: the first makes
   the volume on the NVMe disk's kiln partition (there is no virtio disk), writes a
   file, copies a program and ping there and powers off; the second finds them,
@@ -527,6 +532,11 @@ The spawned-task tests:
   without `REGISTER`, may not spawn, and glaze can pass it more of its own
   handles only if they carry `GRANT`, never the owner handle of a boot
   endpoint or of one kept for a restartable task (glaze's own);
+- handle names: a child finds `console`, `names` and the handles glaze
+  passed (`arg1`, `arg2`) by name, and nothing else (a longer, a shorter
+  or an empty name); glaze's own are in `/etc/init`'s order; a `dup` and a
+  handle that came in a message have no name, and ping sees none on the
+  console handle glaze passes it;
 - bad images (a text file, a fake KX, a missing file) are refused, and
   leak nothing;
 - jobs: waiting with a timeout, killing a sleeping and a running task, and
@@ -535,7 +545,7 @@ The spawned-task tests:
   same slot on the same endpoint, its job's task handle still naming it;
   killed for good (its endpoint dead), a `-r` task exiting with 0 not
   restarted, a memory handle refused, and no memory lost;
-- the 13 free spawn slots filling up and being freed;
+- the free spawn slots (13) filling up and being freed;
 - services: init's `shout`, a spawned task looking it up and using it,
   glaze serving another, a name registered twice refused, and a dead
   service's endpoint failing with `E_DEAD` and its name dropped;
@@ -562,27 +572,27 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `cp <file> <new file>` | copy a file, 256 KiB a call through a memory object, on one volume or between them: `cp /bin/hello.kx /disk/hello.kx`, then `run /disk/hello.kx` after a reboot |
 | `mkdir <path>`, `rm <path>` | make a directory, remove a file or an empty directory |
 | `<command> > <file>`, `<command> >> <file>` | write (or append) any command's output to a file, pipelines included: `ps \| grep recv > procs`, `cat procs \| wc`, `wasm run primes 50 >> out` |
-| `cd [path]`, `cd +<slot>`, `pwd` | change the current directory: a handle to it (writable only if the one it was opened through was); `cd /` goes back to the root; `cd +slot` uses a directory handle glaze holds, such as a read-only copy of the root made with `dup 12 call grant` |
+| `cd [path]`, `cd +<h>`, `pwd` | change the current directory: a handle to it (writable only if the one it was opened through was); `cd /` goes back to the root; `cd +h` uses a directory handle glaze holds, such as a read-only copy of the root made with `dup fs call grant` |
 | `fs [disk] [compact\|crash\|churn <file> <n>\|fill <file> <KiB>]` | the volume's report (with `disk`, the disk volume's): its size and free segments, the head of the log, the checkpoint and the chunks since, the blocks live, the contents, how the last mount went, and the chunks, checkpoints and cleaning since; `compact` checkpoints and cleans the segments at most half live now; `crash` kills the fs server, which mounts the volume again when it restarts; `churn` overwrites a file `n` times; `fill` writes a file of that size, 256 KiB a call, and reads it back to check it |
 | `wasm [list]` | the WebAssembly modules glaze carries: `hello`, `fib`, `primes`, `traps` (ways to fail) and `ops` (374 integer operations checked against V8's answers) |
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
-| `ps` | tasks, IPC state, CPU share, pages, restarts |
-| `run [+h…] <prog> [args]` | reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER`, and glaze's handle `h` for each `+h`, and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
+| `ps` | tasks, IPC state, CPU share, pages, restarts, privileges (`d` driver, `p` PCI, `a` ACPI, `s` may spawn) and image base |
+| `run [+h…] <prog> [args]` | reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
 | `start [+h…] <prog> [args]`, `jobs`, `wait <job> [ms]`, `kill <job>` | the same without waiting: the task becomes a job, which `jobs` lists (running or how it ended), `wait` waits for and `kill` ends |
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
 | `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
 | `stats` | uptime, timer interrupts, free memory, memory objects, context switches, IPC and syscall counts, tasks spawned |
-| `shm new <pages>`, `shm show`, `shm free`, `shm churn <n>`, `shm maps`, `shm revoke` | a memory object: make one, map it and fill it with a pattern (`run +<slot> hello shm` checks it in a child, `hello shm write` marks each page, which `show` shows), unmap and close it; `churn` makes, maps and drops `n` and checks free memory; `maps` maps it again until the kernel refuses, and checks every mapping; `revoke` takes it back from everyone else |
-| `run +<slot> hello shm part <first> <pages>`, `start +<slot> hello shm hold <ms>`, `run hello hoard` | map part of a memory object and read past it; hold a mapping, then report what a `shm revoke` meanwhile did to it; make memory objects until the kernel refuses |
+| `shm new <pages>`, `shm show`, `shm free`, `shm churn <n>`, `shm maps`, `shm revoke` | a memory object: make one, map it and fill it with a pattern (`run +<h> hello shm` checks it in a child, `hello shm write` marks each page, which `show` shows), unmap and close it; `churn` makes, maps and drops `n` and checks free memory; `maps` maps it again until the kernel refuses, and checks every mapping; `revoke` takes it back from everyone else |
+| `run +<h> hello shm part <first> <pages>`, `start +<h> hello shm hold <ms>`, `run hello hoard` | map part of a memory object and read past it; hold a mapping, then report what a `shm revoke` meanwhile did to it; make memory objects until the kernel refuses |
 | `ping [n]` | times `n` IPC round trips (`call`/`reply`) to the ping server |
 | `sleep <ms>` | sleeps and shows how long it took |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
-| `handles` | glaze's handle table: slot, kind, badge, endpoint, protocol state, epoch and rights |
+| `handles` | glaze's handle table: slot, name, kind, badge, endpoint, protocol state, epoch and rights |
 | `dup <h> <rights>`, `mint <h> <badge> <rights>`, `close <h>` | copy a client handle with fewer rights, mint a badged client handle for glaze's own endpoint, free a slot |
-| `call <h> <label> [ms] [=n…] [+slot…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards, and the slots of any handles the reply carried (`call 12 OPEN =0 notes` opens a file). `call 2 PRINT +4 hi` has ping write "hi" through console handle 4 |
-| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng, time and vblk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call 2 FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
+| `call <h> <label> [ms] [=n…] [+h…] [text]`, `send …` | send any label (by name, such as `BEGIN`, or number) through handle `h`, optionally with up to four arguments (`=n` fills `args[0]`, the next `args[1]`…), passed handles and text, and show the result and the handle's state afterwards, and the slots of any handles the reply carried (`call fs OPEN =0 notes` opens a file). `call ping PRINT +console hi` has ping write "hi" through a copy of glaze's console handle. Wherever a command takes a handle `h`, it is a slot or a handle's name (`handles` shows both) |
+| `trace <command>` | runs a command with the console, ping, filter, wasm, fs, ramdisk, nvme, diskfs, rng, time and vblk endpoints traced, then shows every message it caused: sent, refused, delivered, answered (with the round-trip time), failed or replayed. `trace call ping FLAKY =1` shows ping taking the call, dying, the kernel replaying it and the new ping answering |
 | `trace on\|off [console\|ping\|<h>]`, `trace show` | trace in the background (key presses, say), then show what came in |
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `run hello heap [oom]` | uses the heap (vectors, strings, a map, random boxes), checks it all and says what the heap holds; `oom` asks for more than a task may have |
@@ -641,7 +651,8 @@ kernel/  the microkernel
   src/shm.rs      memory objects: shared pages, their references and mappings
   src/task.rs     tasks, round-robin scheduler, KX loading, spawning, death and restart
   src/syscall.rs  system calls and synchronous IPC
-  src/cap.rs      handles, endpoints (boot and run-time) and the boot manifest
+  src/boot.rs     the boot manifest: the boot tasks, their privileges and the handles each starts with
+  src/cap.rs      handles (and their names), endpoints (boot and run-time)
   src/trace.rs    the IPC trace ring
   src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
@@ -651,25 +662,25 @@ user/    user space: ulib (lib.rs, console.rs, virtio.rs: virtio devices and the
          mem_alloc; arch/x86_64.rs: the syscall instruction, rdtsc, port I/O, the C
          memory functions) and the programs in src/bin/
   The boot programs:
-  console.rs  framebuffer + serial + PS/2 keyboard driver (task 1)
-  edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA (task 2)
-  xhci.rs     xHCI host controller driver and USB boot keyboards (task 3)
-  acpi.rs     the ACPI server (task 4): uACPI's kernel API, events, the report
-  ramdisk.rs  memory as a block device (task 5; 4 MiB by default), its storage shared with the fs server
-  fs.rs       the fs server (task 6): abi::fs over the fs protocol, its log on the ramdisk;
-              also the disk fs (task 10), its log on a disk's kiln partition (virtio's first, else NVMe's)
-  nvme.rs     the NVMe driver (task 7), on ulib::disk: the controller, Identify and its queues
-  names.rs    the name server (task 8)
-  init.rs     init (task 9): starts the services /etc/init lists (from /disk/bin if there,
+  console.rs  framebuffer + serial + PS/2 keyboard driver
+  edu.rs      driver for QEMU's edu PCI device: MMIO, MSI and DMA
+  xhci.rs     xHCI host controller driver and USB boot keyboards
+  acpi.rs     the ACPI server: uACPI's kernel API, events, the report
+  ramdisk.rs  memory as a block device (4 MiB by default), its storage shared with the fs server
+  fs.rs       the fs server: abi::fs over the fs protocol, its log on the ramdisk;
+              also the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
+  nvme.rs     the NVMe driver, on ulib::disk: the controller, Identify and its queues
+  names.rs    the name server
+  init.rs     init: starts the services /etc/init lists (from /disk/bin if there,
               else the ramdisk's /bin), with the handles it gives each
-  rng.rs      the virtio entropy driver (task 11), on ulib::virtio
-  vblk.rs     the virtio block driver (task 12), on ulib::virtio and ulib::disk
-  In the initial ramdisk, started by init (tasks 13-21, in /etc/init's order):
-  ping.rs     IPC echo server (task 13)
-  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (tasks 14-17, and shout)
-  wasm.rs     the WebAssembly runtime server (task 18)
-  time.rs     the time service (task 20)
-  glaze.rs    the glaze shell (task 21)
+  rng.rs      the virtio entropy driver, on ulib::virtio
+  vblk.rs     the virtio block driver, on ulib::virtio and ulib::disk
+  In the initial ramdisk, started by init (in /etc/init's order, after the boot tasks):
+  ping.rs     IPC echo server
+  filter.rs   a pipeline stage: upper, rev, grep or wc, by task name or argument (and shout)
+  wasm.rs     the WebAssembly runtime server
+  time.rs     the time service
+  glaze.rs    the glaze shell
   hello.rs    the test program, for run and start
 initrd/      files for the initial ramdisk besides the programs: etc/init
 user/acpi/glue.c   the ACPI server's use of uACPI: start-up, embedded controller,
@@ -844,7 +855,7 @@ struct definitions. It does the following:
 | 12 | `handle_mint(owner, rights, badge)` | a client handle for the owner's endpoint, in the caller's table; needs `mint` |
 | 13 | `handle_dup(h, rights)` | a copy of client or memory handle `h` with at most `rights` |
 | 14 | `handle_close(h)` | frees a slot; a server that won't answer a call closes its reply handle |
-| 15 | `handle_info(h, info)` | kind, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed; whether an endpoint's owner is gone for good, or a task has ended and how |
+| 15 | `handle_info(h, info)` | kind, name, rights, badge, endpoint, protocol name and epoch of a slot; for a reply handle, how many times its call was replayed; whether an endpoint's owner is gone for good, or a task has ended and how |
 | 16 | `trace(h, on)` | turns tracing of `h`'s endpoint on or off; needs `trace`. Returns whether it was on |
 | 17 | `trace_read(h, out, cursor)` | up to 16 trace events of `h`'s endpoint from `cursor` on, the next cursor and how many events were lost; needs `trace` |
 | 18 | `power(op)` | `POWER_RESET` (returns only if every method failed) or `POWER_OFF` (`E_UNSUPPORTED` where the kernel doesn't know the S5 sleep type); drivers only |
@@ -866,6 +877,7 @@ struct definitions. It does the following:
 | 38 | `mem_map(h, first, pages)` | maps pages `first..first+pages` of the object behind memory handle `h` (`pages` 0: to its end), writable only with `WRITE`, never executable; returns their address |
 | 39 | `mem_unmap(va)` | removes that mapping |
 | 40 | `mem_revoke(h)` | needs `REVOKE`: unmaps the object from every other task and revokes every other handle to it; returns how many mappings it took back |
+| 41 | `handle_find(name)` | the slot of the caller's handle called `name` (up to 8 bytes), or `E_NOENT`: how a task finds the handles it was given |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -899,10 +911,23 @@ through them:
 
 Each handle also carries rights: `send`, `call`, `recv`, `mint`, `grant` and
 `trace` (see below), plus up to eight protocol rights such as the console's `POWER` (reboot and
-power off). The boot endpoints, and the handles each boot task starts with,
-come from a *boot manifest* in `kernel/src/cap.rs`. A restarted boot task
-gets its manifest handles again, and a restarted spawned task the handles
-it was spawned with.
+power off). The boot tasks come from a *boot manifest*, one table in
+`kernel/src/boot.rs`: each task's program, endpoint protocol, privileges
+(driver, PCI, ACPI, spawn), whether kiln.kconfig loads it, and the handles
+it starts with. Its task number is its place in the table, and its
+endpoint the next boot endpoint; nothing else names either, and the
+kernel's build checks the table (unique names, handles only to tasks with
+an endpoint). A restarted boot task gets its manifest handles again, and a
+restarted spawned task the handles it was spawned with.
+
+Every handle a task starts with has a *name* of up to 8 bytes (`self` for
+its own endpoint, `console`, `names`, `time`, ...), and a task finds its
+handles by name (`handle_find`), never by slot number: the boot manifest
+names a boot task's, its spawner a spawned task's, and `handles` shows
+them. ulib finds `self` and `console` before `main` (`service()`, and
+where `print!` goes). A handle made or received at run time (a `dup`, a
+mint, one passed in a message) has no name. glaze takes a name wherever it
+takes a slot: `call ping BEGIN`, `dup console call`, `+fs`.
 
 Endpoints outlive the instances of their owner. When a server crashes and
 is restarted, its endpoint stays, with its *epoch* (shown by `handles`) one
@@ -911,7 +936,7 @@ waiting, and the new instance receives them. Clients waiting for a reply get
 `E_DEAD` (in a multi-state protocol their handle becomes uncertain, since
 the server may have acted on the request), unless their call is replayable
 (see below). Every client handle keeps
-working. `call 2 CRASH` makes the ping server fault, to try it.
+working. `call ping CRASH` makes the ping server fault, to try it.
 
 An owner can *mint* client handles for its endpoint, each with its own badge
 and rights. Any client handle can be copied with *dup*, but rights only
@@ -962,7 +987,7 @@ ends in `E_DEAD` instead of a crash loop. The server can tell a replay:
 replayed, so it can skip side effects a dead instance may already have had.
 The console's `READ` and `CLEAR` replay; `WRITE` doesn't, since it could
 print twice. In ping, `ECHO`, `RESET` and `FLAKY` replay, but not `BEGIN`,
-`END` or `CRASH`. `call 2 FLAKY =1` makes ping crash once on the call and
+`END` or `CRASH`. `call ping FLAKY =1` makes ping crash once on the call and
 answer the replay; `=2` crashes the replay too, and the call fails.
 
 **Pipelines.** glaze composes servers like Unix pipes, but the stages are
@@ -998,14 +1023,14 @@ a pipeline. `trace` shows a pipeline's calls nested stage by stage.
 **Spawning tasks.** The boot tasks are fixed in the boot manifest, but more
 can start at run time. `spawn` takes a KX image from the caller's memory
 (the kernel validates it and loads it at a random base, as it does a boot
-program), a name, an argument string and up to 16 of the caller's
-handles, which go into the new task's slots 1 to 16, each with any rights
-the caller names taken away. A client or memory handle must carry `GRANT`
+program), a name, an argument string and up to 24 of the caller's
+handles, which go into the new task's slots 1 to 24, each with a name and
+with any rights the caller names taken away. A client or memory handle must carry `GRANT`
 and is copied; an owner handle of an endpoint made at run time is moved, so
 the new task receives on it. Nothing else reaches it: a spawned task is
 never a driver, a PCI or ACPI task, and may spawn only if its spawner may
-and asks. It goes into one of slots 11 to 32 (the boot tasks' slots are
-never handed out), and its caller gets a *task handle*, which `task_wait`
+and asks. It goes into a slot after the boot tasks' (theirs are never
+handed out), and its caller gets a *task handle*, which `task_wait`
 waits on, with a timeout, for the exit status, and `task_kill` uses to end
 the task, wherever it is blocked. When a spawned task ends, the kernel marks
 every task handle to it with how, so a later wait still gets the status,
@@ -1073,39 +1098,42 @@ Programs come from the file system. The build makes an *initial ramdisk*,
 a kiln volume holding `/etc/init` and, in `/bin`, glaze, ping, filter, time,
 wasm and hello; the loader reads it, the kernel hands it to whoever asks
 (`initrd_read`), and the ramdisk starts out holding it, so the fs server
-mounts it instead of a new volume. `init` (task 9) reads `/etc/init`, where
+mounts it instead of a new volume. `init` reads `/etc/init`, where
 each entry names a service, its protocol, a program, options and arguments.
 For each it makes an endpoint, and spawns the program with the handles the
 entry gives it. The program is `/disk/bin/<program>.kx` if the disk volume
 has it, else the initial ramdisk's `/bin/<program>.kx`: init holds its own
-read-only handle to `/disk` (`H_INIT_DISK`), so a newer build of a
+read-only handle to `/disk` (`diskfs`), so a newer build of a
 service, or a program too big for the ramdisk, can live on the disk, and
 `init: started ... from /disk` says which ones did. With no disk volume
 (no disk driver, no kiln partition, or user mode) the disk fs isn't there
-or answers at once, and everything comes from the ramdisk. `N=self` is the owner handle of its own endpoint. `N=@name`
-is one of the handles init holds only to pass on: the shell's (its console
-with `POWER`, edu, usb, acpi, the root directory with `WRITE`, the ramdisk,
-the disk, the name server with `REGISTER`, `/disk`, rng, the virtio disk), each given to init with
-`GRANT` added. `N=service` is a new client handle to the endpoint of a
-service listed above, badged with this service's name. Each can be narrowed
-(`/call,trace`). `restart` makes the task restartable, and `spawn` lets it
+or answers at once, and everything comes from the ramdisk. Each handle
+an entry gives is `NAME=HANDLE`: the program finds it by NAME, and the
+handles fill its slots in the order listed. `self` is the owner handle of
+its own endpoint. `@name` is one of the handles init holds only to pass
+on, named so in the boot manifest: the shell's (its console with `POWER`,
+edu, usb, acpi, the root directory with `WRITE`, the ramdisk, the disk,
+the name server with `REGISTER`, `/disk`, rng, the virtio disk), each
+given to init with `GRANT` added. A service listed above means a new
+client handle to its endpoint, badged with this service's name. Each can
+be narrowed (`/call,trace`). `restart` makes the task restartable, and `spawn` lets it
 spawn. So the boot manifest no longer says who gets what: `/etc/init` does.
 
 ```
-ping     ping      ping     restart private 1=self
-upper    pipe      filter   restart private 1=self  upper
+ping     ping      ping     restart private self=self
+upper    pipe      filter   restart private self=self  upper
 ...
 shout    pipe      filter   upper
-time     time      time     restart private 1=self
+time     time      time     restart private self=self
 glaze    glaze     glaze    restart private spawn
-         1=@console/call,grant,trace,POWER  2=ping/send,call,grant,trace  3=self
-         4=upper/call,grant,trace,WIRE  ...  16=@diskfs/call,grant,trace,WRITE
-         17=@rng/call,grant,trace  18=time/call,grant,trace,SET
+         console=@console/call,grant,trace,POWER  ping=ping/send,call,grant,trace  self=self
+         upper=upper/call,grant,trace,WIRE  ...  diskfs=@diskfs/call,grant,trace,WRITE
+         rng=@rng/call,grant,trace  time=time/call,grant,trace,SET  vblk=@vblk/call,trace
 ```
 
-An entry with no `N=` gets its endpoint, init's console and the name server
-(without `REGISTER`), and unless it is `private`, init registers a client
-handle to its endpoint under its name. The `names` server (task 8) keeps
+An entry that gives no handles gets its endpoint (`self`), init's console
+(`console`) and the name server without `REGISTER` (`names`), and unless it is `private`, init registers a client
+handle to its endpoint under its name. The `names` server keeps
 those handles: `REGISTER` (which needs a right only init and glaze have)
 stores one under a name, and `LOOKUP` hands out a copy. So `/etc/init`'s
 `shout pipe filter upper` starts a fifth filter, in upper-case mode, that
@@ -1196,7 +1224,7 @@ message. glaze decodes events with the endpoint's protocol, so labels and
 states appear by name, and pauses tracing while it prints so that the
 printing doesn't trace itself.
 
-A server does `recv(H_SERVICE)` followed by `reply`, and a client uses
+A server does `recv(service())` followed by `reply`, and a client uses
 `call`. The console uses a *deferred reply* for `CON_READ`: it keeps the
 reader's reply handle and replies only when a key arrives. Its input
 buffer holds 256 bytes; when it is full, the console leaves serial input in
@@ -1225,7 +1253,7 @@ names each function by vendor and class (`01:00.0 10de:2860 NVIDIA VGA
 display controller`), gives each bridge's bus range, and says when nothing
 answers behind a bridge (an empty slot, or a device that is powered off).
 Anyone may list the devices (`pci_info`); a task with the PCI privilege
-(only the drivers `edu`, `xhci`, `nvme`, `rng` and `vblk`, tasks 2, 3, 7, 11 and 12,
+(only the drivers `edu`, `xhci`, `nvme`, `rng` and `vblk`,
 which have no I/O ports or ISA IRQs) may also:
 
 - claim a device, which no other task can then claim;
@@ -1282,7 +1310,7 @@ notify, three rounds over.
 **Time.** The kernel reads the CMOS clock once at boot (twice over, until
 two reads agree, so an update between registers can't give a time that
 never was), and `sysinfo` reports what it said and when. The `time`
-service (task 20, started by init) counts on from there with the kernel's
+service (started by init) counts on from there with the kernel's
 uptime, to the nanosecond. It also shows dates for any i64 of seconds since
 1970, from 292277022658 BC to 292277026596 AD, in the proleptic Gregorian
 calendar (today's leap years carried back, as ISO 8601 does) with years
@@ -1292,7 +1320,7 @@ clock needs, so `time set 500 BC` makes it 500 BC, and the clock runs on
 from there. Set two seconds before the last second an i64 holds, it runs
 on into 292 billion BC.
 
-**USB keyboards.** The `xhci` driver (task 3) takes each xHCI controller
+**USB keyboards.** The `xhci` driver takes each xHCI controller
 from the firmware (the legacy-support handoff, which also stops the
 firmware's SMIs), resets it, and gives it a command ring, one event ring
 and the device context array in DMA memory. It reads the supported-protocol
@@ -1315,7 +1343,7 @@ dropped. Hubs, mice and storage are only listed.
 
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all
 described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of
-it on the development laptop). The `acpi` server (task 4) runs it with
+it on the development laptop). The `acpi` server runs it with
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0, a C library kept unchanged in
 `third_party/uacpi` and built with clang into that one program
 (freestanding and position independent). The server provides uACPI's
@@ -1361,14 +1389,14 @@ At start the server prints one line: how long the namespace took to load,
 how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
-**Files.** The file system is two servers. The `ramdisk` (task 5) holds
+**Files.** The file system is two servers. The `ramdisk` holds
 4 MiB of memory, four memory objects of 1 MiB, starting out with the
 initial ramdisk's volume (see Spawning tasks), and serves it over the
 block protocol: glaze may read it a 128-byte piece at a time. The `fs`
-server (task 6) serves the fs protocol. It asks the ramdisk for handles
+server serves the fs protocol. It asks the ramdisk for handles
 to its storage (`BLK_STORAGE`, which only it may, `R_BLK_WRITE`) and maps
 them, so it reads and writes the device as memory, with no message per
-block. The same program runs again as the disk fs (task 10, below), with a
+block. The same program runs again as the disk fs (below), with a
 second volume on the disk.
 
 Every handle to the fs server names one file or directory: its badge is
@@ -1433,8 +1461,8 @@ ramdisk restarts, the fs server still holds its storage: it notices the
 ramdisk's endpoint epoch change and hands the objects to the new ramdisk
 (`BLK_ADOPT`), which serves the same bytes again, so nothing is lost.
 
-**Disks.** Two drivers serve disks: `nvme` (task 7) for an NVMe
-controller and `vblk` (task 12) for a virtio disk. Everything that
+**Disks.** Two drivers serve disks: `nvme` for an NVMe
+controller and `vblk` for a virtio disk. Everything that
 doesn't depend on the device is one library both are built on,
 `ulib::disk`: the partition table, finding the kiln partition, the buffers
 clients lend, the report and the disk protocol's server loop. A driver
@@ -1483,7 +1511,7 @@ disk's before the NVMe disk's: a driver that isn't running, or has no
 disk, answers at once, so on the laptop it is the NVMe disk, and under
 QEMU (`make run`, and the tests) the virtio one. `DISK_PART_INFO`, `READ` and
 `WRITE` take the block protocol's messages, a piece at a time (glaze reads
-the partition with them); the fs program, as the disk fs (task 10), which
+the partition with them); the fs program, as the disk fs, which
 alone has the write right (`R_DISK_WRITE`), moves whole blocks (below).
 Every block is written with Force Unit Access (NVMe) or followed by a flush (virtio): the reply comes when the
 data is on the medium, which is the promise the volume's log needs, and a
@@ -1491,7 +1519,7 @@ block is written whole or not at all. The volume uses up to the first
 4 GiB of the partition; mounting reads only the checkpoint and the log
 after it, so a big partition mounts as quickly as a small one.
 glaze shows the volume as `/disk`: its own root handle to the disk fs
-(slot 16), next to the ramdisk's; init gets one too, read-only (below). Files there survive a reboot, and a
+(`diskfs`), next to the ramdisk's (`fs`); init gets one too, read-only (below). Files there survive a reboot, and a
 crash at any moment loses at most the chunk being written. If the driver
 restarts, the disk fs has nothing to do (the disk still holds the volume;
 it says so, `BLK_PERSISTENT`) but lend its buffer again, and a write the
@@ -1593,7 +1621,7 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   partition (virtio before NVMe); the other's partition is left alone.
   User mode has no disk yet.
 - The boot tasks (the drivers, the servers and init), their endpoints and
-  their handles are fixed in the boot manifest. 22 tasks can be spawned,
+  their handles are fixed in the boot manifest, built into the kernel. 22 tasks can be spawned,
   init's nine among them, from programs of at most 1 MiB (the kernel's
   limit), with at most 54 run-time endpoints. Spawned tasks are not
   counted against any memory limit (each may take up to `HEAP_MAX` with

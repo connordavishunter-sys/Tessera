@@ -50,7 +50,7 @@ struct Vblk {
 fn setup() -> Result<Disk<Vblk>, (u16, Fail)> {
     let (index, info) = find(TYPE_BLOCK, 0).ok_or((NO_DEVICE, Fail("", 0)))?;
     let bdf = info.bdf;
-    let dev = Device::open(index, &info, H_SERVICE, BLK_F_RO | BLK_F_FLUSH).map_err(|f| (bdf, f))?;
+    let dev = Device::open(index, &info, service(), BLK_F_RO | BLK_F_FLUSH).map_err(|f| (bdf, f))?;
     let q = dev.queue(0, ENTRIES).map_err(|f| (bdf, f))?;
     if q.size < 4 {
         return Err((bdf, dev.fail("its queue is too small", q.size as u64)));
@@ -190,6 +190,5 @@ impl disk::Device for Vblk {
 }
 
 fn main() {
-    console::set_output(H_VBLK_CONSOLE);
     serve(setup())
 }

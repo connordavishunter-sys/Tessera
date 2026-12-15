@@ -20,7 +20,8 @@
 //! a fresh protocol session in state 0.
 
 use crate::KCell;
-use crate::task::{self, State, TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_RNG, TID_VBLK};
+use crate::boot::{self, BOOT};
+use crate::task::{self, State};
 use abi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,10 +57,14 @@ pub struct Handle {
     /// Reply: the endpoint the call came through (for the trace). Task: the
     /// exit status, once it has ended.
     pub via: u16,
+    /// What its task finds it by (`handle_name`; 0: no name). Only the
+    /// boot manifest and a spawner name handles; a copy made or passed at
+    /// run time has none.
+    pub name: u64,
 }
 
 impl Handle {
-    pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0, via: 0 };
+    pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0, via: 0, name: 0 };
 
     /// A memory handle that holds a reference (one `mem_revoke` hasn't
     /// revoked).
@@ -101,34 +106,26 @@ const fn ep(owner: usize, protocol: &'static Protocol) -> Endpoint {
 const UNUSED: Endpoint =
     Endpoint { owner: 0, protocol: &PROTO_GLAZE, epoch: 0, irq_pending: 0, traced: false, alive: false, kept: false };
 
-pub const EP_CONSOLE: usize = 0;
-pub const EP_EDU: usize = 1;
-pub const EP_XHCI: usize = 2;
-pub const EP_ACPI: usize = 3;
-pub const EP_RAMDISK: usize = 4;
-pub const EP_FS: usize = 5;
-pub const EP_DISK: usize = 6;
-pub const EP_NAMES: usize = 7;
-pub const EP_DISKFS: usize = 8;
-pub const EP_RNG: usize = 9;
-pub const EP_VBLK: usize = 10;
-/// Endpoints from here on are made at run time (`ep_create`).
-pub const BOOT_EPS: usize = 11;
+/// Endpoints `0..BOOT_EPS` are the boot tasks' (boot.rs); from there on
+/// they are made at run time (`ep_create`).
+pub use boot::BOOT_EPS;
 pub const MAX_ENDPOINTS: usize = 65;
 
-const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = [
-    ep(TID_CONSOLE, &PROTO_CONSOLE),
-    ep(TID_EDU, &PROTO_EDU),
-    ep(TID_XHCI, &PROTO_USB),
-    ep(TID_ACPI, &PROTO_ACPI),
-    ep(TID_RAMDISK, &PROTO_BLOCK),
-    ep(TID_FS, &PROTO_FS),
-    ep(TID_NVME, &PROTO_DISK),
-    ep(TID_NAMES, &PROTO_NAMES),
-    ep(TID_DISKFS, &PROTO_FS),
-    ep(TID_RNG, &PROTO_RNG),
-    ep(TID_VBLK, &PROTO_DISK),
-];
+/// The boot endpoints, in the order the boot tasks with a protocol come in
+/// the manifest.
+const BOOT_ENDPOINTS: [Endpoint; BOOT_EPS] = {
+    let mut a = [UNUSED; BOOT_EPS];
+    let mut i = 0;
+    while i < BOOT_EPS {
+        let tid = boot::owner(i);
+        match BOOT[tid - 1].protocol {
+            Some(p) => a[i] = ep(tid, p),
+            None => panic!("a boot endpoint without a protocol"),
+        }
+        i += 1;
+    }
+    a
+};
 
 static ENDPOINTS: KCell<[Endpoint; MAX_ENDPOINTS]> = KCell::new({
     let mut a = [UNUSED; MAX_ENDPOINTS];
@@ -201,7 +198,7 @@ pub fn ep_create(tid: usize, proto: u64) -> u64 {
     *NEXT_EP.get() = BOOT_EPS + (i + 1 - BOOT_EPS) % n;
     *endpoint(i) = Endpoint { owner: tid, protocol, epoch: 0, irq_pending: 0, traced: false, alive: true, kept: false };
     crate::trace::forget(i as u16); // events of an earlier endpoint in this slot
-    put(tid, Handle { kind: Kind::Owner, rights: (R_RECV | R_MINT) as u16, object: i as u16, badge: 0, state: 0, via: 0 })
+    put(tid, Handle { kind: Kind::Owner, rights: (R_RECV | R_MINT) as u16, object: i as u16, badge: 0, state: 0, via: 0, name: 0 })
 }
 
 /// The task with serial number `serial` in slot `tid` ended with `status`:
@@ -217,134 +214,23 @@ pub fn task_ended(tid: usize, serial: u64, status: u64) {
     }
 }
 
-/// One handle the boot manifest puts in a boot task's table.
-struct Grant {
-    tid: usize,
-    slot: u64,
-    kind: Kind,
-    ep: usize,
-    rights: u64,
-    badge: u64,
-}
-
-const MANIFEST: &[Grant] = &[
-    Grant { tid: TID_CONSOLE, slot: H_SERVICE, kind: Kind::Owner, ep: EP_CONSOLE, rights: R_RECV | R_MINT, badge: 0 },
-    // glaze, the operator's shell, is not a boot task: init starts it (and
-    // the servers only it talks to: ping, the filters, the wasm runtime),
-    // with handles it holds for the purpose, `shell(..)` below. Its console
-    // handle lets it reboot and power off, and trace the servers.
-    shell(0, EP_CONSOLE, R_CALL | R_GRANT | R_TRACE | R_CON_POWER, BADGE_GLAZE),
-    // The edu driver owns its endpoint (its MSI arrives there too); glaze
-    // may run its self-test.
-    Grant { tid: TID_EDU, slot: H_SERVICE, kind: Kind::Owner, ep: EP_EDU, rights: R_RECV | R_MINT, badge: 0 },
-    shell(1, EP_EDU, R_CALL | R_TRACE, BADGE_GLAZE),
-    // The USB driver owns its endpoint (MSI arrives there) and may write to
-    // the console and type into it; glaze may ask it what it found.
-    Grant { tid: TID_XHCI, slot: H_SERVICE, kind: Kind::Owner, ep: EP_XHCI, rights: R_RECV | R_MINT, badge: 0 },
-    Grant {
-        tid: TID_XHCI,
-        slot: H_USB_CONSOLE,
-        kind: Kind::Client,
-        ep: EP_CONSOLE,
-        rights: R_CALL | R_CON_INPUT,
-        badge: BADGE_USB,
-    },
-    shell(2, EP_XHCI, R_CALL | R_TRACE, BADGE_GLAZE),
-    // The ACPI server owns its endpoint (the SCI arrives there) and may
-    // write to the console; glaze may ask it for its report, and to power off.
-    Grant { tid: TID_ACPI, slot: H_SERVICE, kind: Kind::Owner, ep: EP_ACPI, rights: R_RECV | R_MINT, badge: 0 },
-    Grant { tid: TID_ACPI, slot: H_ACPI_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_ACPI },
-    shell(3, EP_ACPI, R_CALL | R_TRACE | R_ACPI_POWER, BADGE_GLAZE),
-    // The file system. The ramdisk owns its endpoint and nothing else. The
-    // fs server owns its endpoint, may read and write the ramdisk, and write
-    // to the console. glaze gets the root directory (its badge is the
-    // root's inode number), and may read the ramdisk but not write it.
-    Grant { tid: TID_RAMDISK, slot: H_SERVICE, kind: Kind::Owner, ep: EP_RAMDISK, rights: R_RECV | R_MINT, badge: 0 },
-    Grant { tid: TID_FS, slot: H_SERVICE, kind: Kind::Owner, ep: EP_FS, rights: R_RECV | R_MINT, badge: 0 },
-    Grant {
-        tid: TID_FS,
-        slot: H_FS_BLOCK,
-        kind: Kind::Client,
-        ep: EP_RAMDISK,
-        rights: R_CALL | R_BLK_WRITE,
-        badge: BADGE_FS,
-    },
-    Grant { tid: TID_FS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_FS },
-    shell(4, EP_FS, R_CALL | R_GRANT | R_TRACE | R_FS_WRITE, fs::ROOT as u64),
-    shell(5, EP_RAMDISK, R_CALL | R_TRACE, BADGE_GLAZE),
-    // The NVMe driver owns its endpoint (its interrupt arrives there) and
-    // may write to the console; glaze may read the disk through it.
-    Grant { tid: TID_NVME, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISK, rights: R_RECV | R_MINT, badge: 0 },
-    Grant { tid: TID_NVME, slot: H_NVME_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_NVME },
-    shell(6, EP_DISK, R_CALL | R_TRACE, BADGE_GLAZE),
-    // The name server owns its endpoint and may write to the console. glaze
-    // and init may register names and look them up; init's handles carry
-    // GRANT, so it can hand them to the tasks it starts (it narrows them
-    // first), and so does its read-only root directory, which it reads the
-    // programs from.
-    Grant { tid: TID_NAMES, slot: H_SERVICE, kind: Kind::Owner, ep: EP_NAMES, rights: R_RECV | R_MINT, badge: 0 },
-    Grant { tid: TID_NAMES, slot: H_NAMES_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_NAMES },
-    shell(7, EP_NAMES, R_CALL | R_GRANT | R_TRACE | R_NAMES_REGISTER, BADGE_GLAZE),
-    Grant { tid: TID_INIT, slot: H_INIT_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL | R_GRANT, badge: BADGE_INIT },
-    Grant {
-        tid: TID_INIT,
-        slot: H_INIT_NAMES,
-        kind: Kind::Client,
-        ep: EP_NAMES,
-        rights: R_CALL | R_GRANT | R_NAMES_REGISTER,
-        badge: BADGE_INIT,
-    },
-    Grant { tid: TID_INIT, slot: H_INIT_FS, kind: Kind::Client, ep: EP_FS, rights: R_CALL | R_GRANT, badge: fs::ROOT as u64 },
-    // The disk fs owns its endpoint, may read and write the kiln partition
-    // of either disk (and only that: the right is for the PART labels, and
-    // the drivers write nowhere else), and write to the console. glaze gets
-    // its root directory, which it shows as /disk; init gets it read-only,
-    // to start programs from /disk/bin.
-    Grant { tid: TID_DISKFS, slot: H_SERVICE, kind: Kind::Owner, ep: EP_DISKFS, rights: R_RECV | R_MINT, badge: 0 },
-    Grant {
-        tid: TID_DISKFS,
-        slot: H_FS_BLOCK,
-        kind: Kind::Client,
-        ep: EP_DISK,
-        rights: R_CALL | R_DISK_WRITE,
-        badge: BADGE_DISKFS,
-    },
-    Grant {
-        tid: TID_DISKFS,
-        slot: H_FS_VBLK,
-        kind: Kind::Client,
-        ep: EP_VBLK,
-        rights: R_CALL | R_DISK_WRITE,
-        badge: BADGE_DISKFS,
-    },
-    Grant { tid: TID_DISKFS, slot: H_FS_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_DISKFS },
-    shell(8, EP_DISKFS, R_CALL | R_GRANT | R_TRACE | R_FS_WRITE, fs::ROOT as u64),
-    Grant { tid: TID_INIT, slot: H_INIT_DISK, kind: Kind::Client, ep: EP_DISKFS, rights: R_CALL, badge: fs::ROOT as u64 },
-    // The virtio entropy driver owns its endpoint (its interrupt arrives
-    // there); glaze may read from it and run its self-test.
-    Grant { tid: TID_RNG, slot: H_SERVICE, kind: Kind::Owner, ep: EP_RNG, rights: R_RECV | R_MINT, badge: 0 },
-    shell(9, EP_RNG, R_CALL | R_TRACE, BADGE_GLAZE),
-    // The virtio block driver: as the NVMe driver.
-    Grant { tid: TID_VBLK, slot: H_SERVICE, kind: Kind::Owner, ep: EP_VBLK, rights: R_RECV | R_MINT, badge: 0 },
-    Grant { tid: TID_VBLK, slot: H_VBLK_CONSOLE, kind: Kind::Client, ep: EP_CONSOLE, rights: R_CALL, badge: BADGE_VBLK },
-    shell(10, EP_VBLK, R_CALL | R_TRACE, BADGE_GLAZE),
-];
-
-/// Shell handle `i` (`INIT_GRANTS[i]`): what glaze gets, held by init with
-/// `R_GRANT` so it can pass it on (narrowed to `rights` in `/etc/init`).
-const fn shell(i: usize, ep: usize, rights: u64, badge: u64) -> Grant {
-    Grant { tid: TID_INIT, slot: H_INIT_SHELL + i as u64, kind: Kind::Client, ep, rights: rights | R_GRANT, badge }
-}
-
 /// Reset `tid`'s handle table to what it starts with: what the boot
-/// manifest gives it, or for a spawned task, what its spawner gave it
-/// (`spawn_handles[i]` in slot `i + 1`).
+/// manifest gives it (its handles in slots from 1 on, in order), or for a
+/// spawned task, what its spawner gave it (`spawn_handles[i]` in slot
+/// `i + 1`).
 pub fn install_handles(tid: usize) {
     clear(tid);
     let t = &mut task::k().tasks[tid];
-    for g in MANIFEST.iter().filter(|g| g.tid == tid) {
-        t.handles[g.slot as usize] =
-            Handle { kind: g.kind, rights: g.rights as u16, object: g.ep as u16, badge: g.badge, state: 0, via: 0 };
+    let given = if (1..=boot::BOOT_TASKS).contains(&tid) { BOOT[tid - 1].handles } else { &[] };
+    for (i, g) in given.iter().enumerate() {
+        let (kind, ep) = match g.to {
+            boot::SELF => (Kind::Owner, boot::endpoint(tid)),
+            to => (Kind::Client, boot::tid(to).and_then(boot::endpoint)),
+        };
+        let rights = if kind == Kind::Owner { R_RECV | R_MINT } else { g.rights };
+        let ep = ep.expect("checked when the kernel was built");
+        let name = handle_name(g.name);
+        t.handles[i + 1] = Handle { kind, rights: rights as u16, object: ep as u16, badge: g.badge, state: 0, via: 0, name };
     }
     for (i, h) in t.spawn_handles.iter().enumerate().filter(|(_, h)| h.kind != Kind::Free) {
         t.handles[i + 1] = *h;
@@ -358,6 +244,15 @@ pub fn clear(tid: usize) {
     for h in 1..MAX_HANDLES as u64 {
         free(tid, h);
     }
+}
+
+/// The slot of `tid`'s handle called `name` (`handle_name`).
+pub fn find(tid: usize, name: u64) -> u64 {
+    if name == 0 {
+        return E_INVAL;
+    }
+    let table = &task::k().tasks[tid].handles;
+    (1..MAX_HANDLES).find(|&i| table[i].kind != Kind::Free && table[i].name == name).map_or(E_NOENT, |i| i as u64)
 }
 
 /// The handle in slot `h` of `tid`'s table, if there is one.
@@ -501,7 +396,7 @@ pub fn transfer(from: usize, to: usize, msg: &mut Message, reply: Option<Handle>
         } else {
             0
         };
-        *slot = put(to, Handle { state, ..hd }) as u32;
+        *slot = put(to, Handle { state, name: 0, ..hd }) as u32;
     }
     Ok(reply.map_or(0, |r| put(to, r)))
 }
@@ -519,7 +414,7 @@ pub fn mint(tid: usize, h: u64, rights: u64, badge: u64) -> u64 {
     if rights & !R_CLIENT != 0 || badge & IRQ_BADGE != 0 {
         return E_INVAL; // not client rights, or a badge reserved for interrupts
     }
-    let new = Handle { kind: Kind::Client, rights: rights as u16, object: hd.object, badge, state: 0, via: 0 };
+    let new = Handle { kind: Kind::Client, rights: rights as u16, object: hd.object, badge, state: 0, via: 0, name: 0 };
     alloc(tid, new).unwrap_or(E_NOSPACE)
 }
 
@@ -534,7 +429,7 @@ pub fn dup(tid: usize, h: u64, rights: u64) -> u64 {
     if hd.revoked() {
         return E_DEAD;
     }
-    let new = Handle { rights: hd.rights & rights as u16, state: 0, ..hd };
+    let new = Handle { rights: hd.rights & rights as u16, state: 0, name: 0, ..hd };
     match alloc(tid, new) {
         Some(slot) => {
             if hd.kind == Kind::Memory {
@@ -555,7 +450,7 @@ pub fn mem_create(tid: usize, pages: u64) -> u64 {
     match crate::shm::create(tid, pages) {
         Ok(i) => {
             let rights = (R_GRANT | R_MEM_WRITE | R_MEM_REVOKE) as u16;
-            put(tid, Handle { kind: Kind::Memory, rights, object: i as u16, badge: pages, state: 0, via: 0 })
+            put(tid, Handle { kind: Kind::Memory, rights, object: i as u16, badge: pages, state: 0, via: 0, name: 0 })
         }
         Err(e) => e,
     }

@@ -31,6 +31,31 @@ import wat2wasm
 PROMPT = "kiln> "
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PANIC_EXIT = (0x10 << 1) | 1  # kernel: arch::qemu_exit(0x10)
+# The kernel's task slots (slot 0 is idle).
+TASK_RS = os.path.join(os.path.dirname(__file__), "..", "kernel", "src", "task.rs")
+MAX_TASKS = int(re.search(r"pub const MAX_TASKS: usize = (\d+);", open(TASK_RS).read())[1])
+# The boot tasks, in the order of the kernel's boot manifest (tasks 1, 2, ...),
+# and the services init starts, in the order /etc/init lists them (the next
+# tasks). The tests find tasks by name; these say where each should be.
+BOOT_RS = os.path.join(os.path.dirname(__file__), "..", "kernel", "src", "boot.rs")
+BOOT_TASKS = re.findall(r'^        name: "(\w+)",$', open(BOOT_RS).read(), re.M)
+
+
+def boot_privileges():
+    """Each boot task's privileges, as `ps` shows them, from the manifest."""
+    privs = {}
+    for block in open(BOOT_RS).read().split("BootTask {")[2:]:
+        name = re.search(r'name: "(\w+)"', block)[1]
+        flag = lambda f: re.search(rf"^        {f}: true,$", block, re.M) is not None
+        privs[name] = "".join(c if flag(f) else "-" for f, c in (("driver", "d"), ("pci", "p"), ("acpi", "a"), ("spawn", "s")))
+    return privs
+
+
+BOOT_PRIVILEGES = boot_privileges()
+INIT_CONF = os.path.join(os.path.dirname(__file__), "..", "initrd", "etc", "init")
+INIT_SERVICES = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t"]
+# Those init lets spawn (the `spawn` option).
+INIT_SPAWNERS = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t" and "spawn" in line.split()[3:]]
 
 
 class TestFailure(Exception):
@@ -141,13 +166,13 @@ def check(cond, msg, output=None):
 
 
 def ps(m):
-    """Run `ps` and return {name: (tid, state, pages, restarts, base)}."""
+    """Run `ps` and return {name: (tid, state, pages, restarts, base, privileges)}."""
     out = m.run("ps")
     rows = {}
     for line in out.split("\n"):
-        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+[\d.]+\s+(\d+)\s+(\d+)\s+0x([0-9a-f]+)\s*$", line)
+        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+[\d.]+\s+(\d+)\s+(\d+)\s+([dpas-]{4})\s+0x([0-9a-f]+)\s*$", line)
         if f:
-            rows[f[2]] = (int(f[1]), f[3], int(f[4]), int(f[5]), int(f[6], 16))
+            rows[f[2]] = (int(f[1]), f[3], int(f[4]), int(f[5]), int(f[7], 16), f[6])
     check(rows, "ps printed no task rows", out)
     return rows
 
@@ -216,13 +241,13 @@ def test_boot(m, st):
     m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
     m.expect(r"kiln: PCI: 10 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
-    f = m.expect(r"kiln: started tasks 1-4, 11 'console' at 0x([0-9a-f]+)\s")
+    f = m.expect(r"kiln: started tasks [\d, -]+ 'console' at 0x([0-9a-f]+)\s")
     st.boot_bases = {"console": int(f[1], 16)}
     m.expect(r"kiln: starting scheduler")
     # init starts the rest from the initial ramdisk, as /etc/init lists
     # them: glaze last, with handles to the servers before it.
-    for tid, task in ((13, "ping"), (20, "time"), (21, "glaze")):
-        f = m.expect(rf"kiln: task 9 'init' spawned task {tid} '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
+    for task in ("ping", "time", "glaze"):
+        f = m.expect(rf"kiln: task \d+ 'init' spawned task \d+ '{task}' \(\d+ pages\) at 0x([0-9a-f]+)\s")
         st.boot_bases[task] = int(f[1], 16)
     m.expect(r"Type 'help' for a list of commands\.")
     m.expect(re.escape(PROMPT))
@@ -235,9 +260,9 @@ def test_boot(m, st):
     # The ramdisk starts with the initial ramdisk image, which the fs
     # server mounts; init starts the service /etc/init lists.
     wait_for(m, r"fs: mounted: replayed 0 chunks in \d+ us: 7 files, 2 directories, \d+ bytes\n", 20)
-    wait_for(m, r"kiln: task 9 'init' spawned task 19 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
-    wait_for(m, r"init: started 'shout' \(filter upper\) as task 19, pipe registered\n", 20)
-    # The disk fs (task 10) makes a new volume on the virtio test disk's
+    wait_for(m, r"kiln: task \d+ 'init' spawned task \d+ 'shout' \(\d+ pages\) at 0x[0-9a-f]+\n", 20)
+    wait_for(m, r"init: started 'shout' \(filter upper\) as task \d+, pipe registered\n", 20)
+    # The disk fs makes a new volume on the virtio test disk's
     # kiln partition (preferred to the NVMe disk's): a fresh image every run.
     # init found no /disk/bin there, and started everything from the ramdisk.
     wait_for(m, r"diskfs: made a new volume on the virtio disk's kiln partition \(p4\) \(8072 KiB\)\n", 20)
@@ -454,7 +479,7 @@ def test_vblk_sum(m, st):
 
 
 def test_disk_fs(m, st):
-    """/disk is a second volume, served by the disk fs (task 10) on the
+    """/disk is a second volume, served by the disk fs on the
     virtio test disk's kiln partition (the NVMe disk has one too: virtio
     comes first) through the virtio block driver: files and directories
     there, a program copied onto it and run from it, a path that only
@@ -487,26 +512,26 @@ def test_disk_fs(m, st):
     f = re.search(r"\); \d+ blocks? read, (\d+) written, all to p4 \(kiln data\)$", out, re.M)
     check(f and int(f[1]) > 0, "the driver counted no writes", out)
     # glaze's handle to the driver reads the partition but can't write it.
-    out = m.run("call 19 PART_INFO")
+    out = m.run("call vblk PART_INFO")
     check("PART_INFO (4): ok" in out and "reply args[0] = 65536" in out, "PART_INFO", out)
-    check("E_PERM" in m.run("call 19 PART_WRITE =0 xx"), "glaze wrote the kiln partition")
-    check("E_INVAL" in m.run("call 19 PART_READ =65536"), "a piece past the partition's end")
-    check("PART_READ (5): ok" in m.run("call 19 PART_READ =65535"), "the partition's last piece")
+    check("E_PERM" in m.run("call vblk PART_WRITE =0 xx"), "glaze wrote the kiln partition")
+    check("E_INVAL" in m.run("call vblk PART_READ =65536"), "a piece past the partition's end")
+    check("PART_READ (5): ok" in m.run("call vblk PART_READ =65535"), "the partition's last piece")
     # Whole blocks move through a buffer the client lends the driver. Each
     # client's is its own: glaze can read the partition with it, never
     # write, and diskfs's goes on working.
-    check("PART_READ_BLOCKS (8): E_BADHANDLE" in m.run("call 19 PART_READ_BLOCKS =0 =1 =0"), "a block read with no buffer")
+    check("PART_READ_BLOCKS (8): E_BADHANDLE" in m.run("call vblk PART_READ_BLOCKS =0 =1 =0"), "a block read with no buffer")
     rw = int(re.fullmatch(r"shm: 4 pages in slot (\d+), mapped at 0x600000000\n", m.run("shm new 4"))[1])
     ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} grant"))[1])
-    check("PART_BUF (7): E_INVAL" in m.run(f"call 19 PART_BUF +{ro}"), "a read-only buffer was lent")
-    out = m.run(f"call 19 PART_BUF +{rw}")
+    check("PART_BUF (7): E_INVAL" in m.run(f"call vblk PART_BUF +{ro}"), "a read-only buffer was lent")
+    out = m.run(f"call vblk PART_BUF +{rw}")
     check("PART_BUF (7): ok" in out and "reply args[0] = 4\n" in out, "lending a buffer", out)
     for args, want in (("=0 =1 =0", "ok"), ("=2047 =1 =3", "ok"),  # the first and last blocks
                        ("=2047 =2 =0", "E_INVAL"), ("=0 =1 =4", "E_INVAL"), ("=0 =0 =0", "E_INVAL"),
                        ("=18446744073709551615 =2 =0", "E_INVAL")):
-        out = m.run(f"call 19 PART_READ_BLOCKS {args}")
+        out = m.run(f"call vblk PART_READ_BLOCKS {args}")
         check(f"PART_READ_BLOCKS (8): {want}" in out, f"PART_READ_BLOCKS {args}: expected {want}", out)
-    check("PART_WRITE_BLOCKS (9): E_PERM" in m.run("call 19 PART_WRITE_BLOCKS =0 =1 =0"), "glaze wrote blocks")
+    check("PART_WRITE_BLOCKS (9): E_PERM" in m.run("call vblk PART_WRITE_BLOCKS =0 =1 =0"), "glaze wrote blocks")
     m.run(f"close {ro}")
     m.run("shm free")
     m.run("echo after glaze > /disk/after")
@@ -530,7 +555,7 @@ def test_disk_fs_restart(m, st):
           "the vblk restart (and the buffer lent to the new driver)", out)
     start = len(m.text())
     check(m.run("fs disk crash").endswith("fs disk crash: E_DEAD\n"), "fs disk crash")
-    since(m, start, r"kiln: restarted task 10 'diskfs'")
+    since(m, start, r"kiln: restarted task \d+ 'diskfs'")
     since(m, start, r"diskfs: mounted the virtio disk's kiln partition \(p4\): replayed \d+ chunks in \d+ us: 2 files, 1 directory, \d+ bytes\n")
     check(m.run("cat /disk/note") == "on the disk\n", "the note after a restart")
     # Two blocks a write, 2016 blocks in the volume: 17000 writes go round
@@ -595,7 +620,7 @@ def test_usb_poke(m, st):
     check("usb poke: E_DEAD" in out, "the driver's write to its MSI-X table didn't kill it", out)
     m.pos = start  # the kernel's lines may come before or after the prompt
     m.expect(r"kiln: PCI 00:0\d\.0 released: its driver died \(bus mastering off, MSI off\)", 10)
-    m.expect(r"kiln: restarted task 3 'xhci'", 10)
+    m.expect(r"kiln: restarted task \d+ 'xhci'", 10)
     m.expect(r"usb: ready, 1 controller, 1 keyboard", 15)
     check("protection violation on write" in m.text(), "the kernel's log doesn't show a write fault", m.tail())
     test_usb(m, st)
@@ -644,7 +669,7 @@ def test_usb_long_line(m, st):
 def test_console_input_right(m, st):
     """Only the USB driver may type into the console: glaze's console handle
     lacks the INPUT right, so the kernel refuses its CON_INPUT."""
-    out = m.run("call 1 INPUT injected")
+    out = m.run("call console INPUT injected")
     check("E_PERM" in out, "glaze could type into the console", out)
 
 
@@ -722,7 +747,7 @@ def test_acpi_check(m, st):
 def test_acpi_power_right(m, st):
     """Powering off through the ACPI server needs its POWER right: a copy of
     glaze's handle without it is refused by the kernel."""
-    nopower = new_handle(m, "dup 11 call")
+    nopower = new_handle(m, "dup acpi call")
     check(raw(m, f"call {nopower} POWEROFF") == ("E_PERM", "ready"), "ACPI poweroff without POWER was not refused")
     m.run(f"close {nopower}")
 
@@ -734,7 +759,7 @@ def test_acpi_power_right(m, st):
 
 def spawned(out, name):
     """The kernel's line for a task glaze spawned: its slot."""
-    f = re.search(rf"kiln: task 21 'glaze' spawned task (\d+) '{name}' \(\d+ pages\) at 0x[0-9a-f]+\n", out)
+    f = re.search(rf"kiln: task \d+ 'glaze' spawned task (\d+) '{name}' \(\d+ pages\) at 0x[0-9a-f]+\n", out)
     check(f, f"no spawn line for '{name}'", out)
     return int(f[1])
 
@@ -743,9 +768,10 @@ def test_spawn(m, st):
     """`run` reads a program from the initial ramdisk, the kernel loads it
     into a free slot, and glaze gets its exit status: what it passed to
     exit, or a fault."""
+    last = max(row[0] for row in ps(m).values())
     out = m.run("run hello")
     tid = spawned(out, "hello")
-    check(tid >= 22, f"spawned into slot {tid}: 13-21 are what init starts, below are the boot tasks")
+    check(tid > last, f"spawned into slot {tid}: up to {last} are the boot tasks and what init starts")
     check(re.search(r"^hello: I am 'hello', spawned at 0x[0-9a-f]+ with \d+ pages, and no arguments$", out, re.M), "hello", out)
     check(out.endswith(f"run: task {tid} 'hello' exited with 0\n"), "exit status", out)
     out = m.run("run hello exit 7")
@@ -771,18 +797,51 @@ def test_spawn_confined(m, st):
     give it more of its own handles, if they carry GRANT, but never a boot
     endpoint's owner handle."""
     out = m.run("run hello handles")
-    check("hello: my handles: 2=client console 3=client names\n" in out, "handles", out)
+    check("hello: my handles: 2:console=client console 3:names=client names\n" in out, "handles", out)
     out = m.run("run hello power")
     check("hello: reboot through my console handle: E_PERM\n" in out, "a spawned task could reboot", out)
     out = m.run("run hello spawn")
     check("hello: spawn: E_PERM\n" in out, "a spawned task could spawn", out)
-    out = m.run("run +2 hello handles")
-    check("hello: my handles: 2=client console 3=client names 4=client ping\n" in out, "passing glaze's ping handle", out)
-    for cmd, err in (("run +3 hello", "E_PERM"),  # glaze's own endpoint: kept for its restarts
-                     ("run +9 hello", "E_PERM"),  # edu: no GRANT
+    out = m.run("run +ping hello handles")
+    check("hello: my handles: 2:console=client console 3:names=client names 4:arg1=client ping\n" in out,
+          "passing glaze's ping handle", out)
+    for cmd, err in (("run +self hello", "E_PERM"),  # glaze's own endpoint: kept for its restarts
+                     ("run +edu hello", "E_PERM"),  # edu: no GRANT
                      ("run +31 hello", "E_BADHANDLE")):
         out = m.run(cmd)
         check(out == f"run: hello: {err}\n", f"{cmd!r}: expected {err}", out)
+
+
+def test_handle_names(m, st):
+    """A task finds its handles by name (`handle_find`): the boot manifest
+    names a boot task's, its spawner a spawned task's. A copy made at run
+    time, or one passed in a message, has no name."""
+    want = {"console": "slot 2", "names": "slot 3", "self": "E_NOENT", "arg1": "E_NOENT", "": "E_INVAL",
+            "consolex": "E_NOENT", "consol": "E_NOENT"}
+    for name, res in want.items():
+        out = m.run(f"run hello find {name}")
+        check(f"hello: find '{name}': {res}\n" in out, f"find {name!r}: expected {res}", out)
+    out = m.run("run +ping +time hello find arg2")
+    check("hello: find 'arg2': slot 5\n" in out, "the second handle passed", out)
+    # glaze's own: what /etc/init named them, in the order it lists them.
+    rows = {name: slot for slot, name in re.findall(r"^\s*(\d+)\s+(\S+)\s", m.run("handles"), re.M)}
+    check(rows.get("console") == "1" and rows.get("ping") == "2" and rows.get("vblk") == "19", "glaze's slots", rows)
+    copy = new_handle(m, "dup ping call")
+    out = m.run("handles")
+    check(re.search(rf"^\s*{copy}\s+-\s+client\s", out, re.M), "a copy has a name", out)
+    check(raw(m, f"call {copy} ECHO")[0] == "ok", "the copy works")
+    check(m.run(f"close {copy}") == "close: ok\n", "close by slot")
+    # A handle passed in a message arrives with no name, though glaze's
+    # copy has one (ping says which name it got: none, so no args[0]).
+    out = m.run("call ping PRINT +console named")
+    check("ping: named\n" in out and "PRINT (6): ok" in out and "reply args[0]" not in out, "a passed handle kept its name", out)
+    # A handle that came in a message: the name server's answer.
+    out = m.run("names get shout")
+    f = re.fullmatch(r"names: 'shout' \(pipe\) is in slot (\d+)\n", out)
+    check(f, "names get", out)
+    check(re.search(rf"^\s*{f[1]}\s+-\s+client\s", m.run("handles"), re.M), "a passed handle has a name", out)
+    check(m.run(f"close {f[1]}") == "close: ok\n", "close")
+    check(m.run("close nosuch") == "usage: close <slot|name>\n", "close by a name I don't have")
 
 
 def shm_stat(m):
@@ -802,9 +861,9 @@ def test_shm(m, st):
     check(f, "shm new", out)
     rw = int(f[1])
     out = m.run("handles")
-    check(re.search(rf"^ *{rw}  memory  0x00000004 .* grant WRITE REVOKE$", out, re.M), "the memory handle", out)
+    check(re.search(rf"^ *{rw}  -\s+memory  0x00000004 .* grant WRITE REVOKE$", out, re.M), "the memory handle", out)
     ro = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup {rw} grant"))[1])
-    check(re.search(rf"^ *{ro}  memory  0x00000004 .* grant$", m.run("handles"), re.M), "the read-only copy")
+    check(re.search(rf"^ *{ro}  -\s+memory  0x00000004 .* grant$", m.run("handles"), re.M), "the read-only copy")
     out = m.run(f"run +{ro} hello shm")
     check("hello: shm: 4 pages, read-only, 0 words differ from the pattern\n" in out, "the child's read-only view", out)
     check(re.search(r"killed: page fault at rip=0x[0-9a-f]+ \(protection violation on write at 0x600000000\)", out)
@@ -881,8 +940,8 @@ def test_shm_surfaces(m, st):
     time.sleep(1)  # it maps the object, quietly, and sleeps
     check(m.run("shm revoke") == "shm revoke: took back 1 mapping\n", "revoke")
     out = m.run("handles")
-    check(re.search(rf"^ *{rw}  memory  0x00000004 .* grant WRITE REVOKE$", out, re.M)
-          and re.search(rf"^ *{ro}  memory  0x00000004\s+revoked .* grant$", out, re.M), "the handles after the revoke", out)
+    check(re.search(rf"^ *{rw}  -\s+memory  0x00000004 .* grant WRITE REVOKE$", out, re.M)
+          and re.search(rf"^ *{ro}  -\s+memory  0x00000004\s+revoked .* grant$", out, re.M), "the handles after the revoke", out)
     out = m.run(f"wait {job[1]}", 30)
     check("hello: shm: 4 pages, 0 words differed; my handle is revoked\nhello: shm: map E_DEAD, dup E_DEAD\n" in out
           and "(read of unmapped page at 0x600000000)" in out and out.endswith("was killed by a fault\n"),
@@ -903,7 +962,7 @@ def test_spawn_bad_images(m, st):
     changing anything."""
     before = free_kib(m)
     out = m.run("run /etc/init")
-    check(re.search(r"kiln: task 21 'glaze' could not spawn 'init': .+\n", out) and out.endswith("run: /etc/init: E_INVAL\n"),
+    check(re.search(r"kiln: task \d+ 'glaze' could not spawn 'init': .+\n", out) and out.endswith("run: /etc/init: E_INVAL\n"),
           "a text file was loaded", out)
     m.run("echo KX not really > docs/fake.kx")
     out = m.run("run /docs/fake.kx")
@@ -985,16 +1044,19 @@ def test_restartable(m, st):
 
 
 def test_task_slots(m, st):
-    """Slots 13-34 are for spawned tasks: what init starts has 13-21 (glaze
-    is 21), so 13 more fit, and the next spawn is refused. Killing them
-    frees them all."""
+    """The kernel has MAX_TASKS task slots: slot 0 is idle, then the boot
+    tasks (some not loaded: user mode has no device drivers), then what
+    init starts, so the rest fit, and the next spawn is refused. Killing
+    them frees them all."""
     before = free_kib(m)
-    for j in range(1, 14):
+    last = max(row[0] for row in ps(m).values())
+    free = MAX_TASKS - 1 - last
+    for j in range(1, free + 1):
         out = m.run("start hello forever")
-        check(out.endswith(f"start: job {j}: task {21 + j} 'hello'\n"), f"start {j}", out)
+        check(out.endswith(f"start: job {j}: task {last + j} 'hello'\n"), f"start {j}", out)
     out = m.run("start hello forever")
-    check(out == "start: hello: E_NOSPACE\n", "a 14th spawned task", out)
-    for j in range(1, 14):
+    check(out == "start: hello: E_NOSPACE\n", f"spawned task {free + 1} of {free}", out)
+    for j in range(1, free + 1):
         check("was killed" in m.run(f"kill {j}"), f"kill {j}")
     check(m.run("run hello exit 1").endswith("exited with 1\n"), "spawning after the slots were freed")
     check(free_kib(m) == before, "spawned tasks leaked memory")
@@ -1099,7 +1161,7 @@ def test_names_restart(m, st):
     start = len(m.text())
     out = m.run("names crash")
     check(out.endswith("names crash: E_DEAD\n"), "names crash", out)
-    since(m, start, r"kiln: restarted task 8 'names'")
+    since(m, start, r"kiln: restarted task \d+ 'names'")
     check(m.run("names") == "names: nothing is registered\n", "registrations survived a restart")
     check(ps(m)["shout"][1] == "recv-blocked", "shout died with the name server")
     out = m.run("serve shout pipe filter upper")
@@ -1165,7 +1227,7 @@ def test_edu_restart(m, st):
     check("edu crash: E_DEAD" in out, "the crash call didn't fail with E_DEAD", out)
     m.pos = start  # the kernel's lines may come before or after the prompt
     m.expect(r"kiln: PCI 00:02\.0 released: its driver died \(bus mastering off, MSI off\)", 10)
-    m.expect(r"kiln: restarted task 2 'edu'", 10)
+    m.expect(r"kiln: restarted task \d+ 'edu'", 10)
     m.expect(r"kiln: PCI 00:02\.0 claimed by 'edu'", 10)
     test_edu(m, st)
     after = dma_in_use(m)
@@ -1198,7 +1260,7 @@ def test_rng(m, st):
     check(m.run("rng 32") != m.run("rng 32"), "two reads of 32 bytes were the same")
     for bad in (0, 193):
         check(m.run(f"rng {bad}") == f"rng {bad}: E_INVAL\n", f"rng {bad} not refused")
-    check(raw(m, "call 17 READ =4")[0] == "ok", "READ through call")
+    check(raw(m, "call rng READ =4")[0] == "ok", "READ through call")
 
 
 def test_rng_clients(m, st):
@@ -1212,7 +1274,7 @@ def test_rng_clients(m, st):
     up = re.search(r"^uptime\s+(\d+)\.(\d{3}) s", m.run("stats"), re.M)
     at = int(up[1]) * 1000 + int(up[2]) + 1000  # a second from now: all four started by then
     for i in range(4):
-        out = m.run(f"start +17 hello rng 4 200 {at} {300 + 400 * i}")
+        out = m.run(f"start +rng hello rng 4 200 {at} {300 + 400 * i}")
         f = re.search(r"start: job (\d+): task \d+ 'hello'\n", out)
         check(f, "start hello rng", out)
         jobs.append(f[1])
@@ -1241,7 +1303,7 @@ def test_rng_restart(m, st):
     out = m.run("rng crash", timeout=15)
     check("rng crash: E_DEAD" in out, "the crash call didn't fail with E_DEAD", out)
     since(m, start, r"kiln: PCI 00:08\.0 released: its driver died \(bus mastering off, MSI off\)")
-    since(m, start, r"kiln: restarted task 11 'rng'")
+    since(m, start, r"kiln: restarted task \d+ 'rng'")
     since(m, start, r"kiln: PCI 00:08\.0 claimed by 'rng'")
     test_rng(m, st)
 
@@ -1296,7 +1358,7 @@ def test_time(m, st):
         check(m.run(f"time {text}") == f"time: {why}\n", f"time {text}")
     # Setting it needs the SET right: a copy of glaze's handle without it
     # is refused by the kernel, and reading through it still works.
-    noset = new_handle(m, "dup 18 call")
+    noset = new_handle(m, "dup time call")
     check(raw(m, f"call {noset} SET 5") == ("E_PERM", "ready"), "SET without the right was not refused")
     check(raw(m, f"call {noset} NOW")[0] == "ok", "NOW without SET")
     m.run(f"close {noset}")
@@ -1323,7 +1385,7 @@ def test_time_restart(m, st):
     start = len(m.text())
     out = m.run("time crash")
     check(out.endswith("time: E_DEAD\n"), "the crash call didn't fail with E_DEAD", out)
-    since(m, start, r"kiln: restarted task 20 'time'")
+    since(m, start, r"kiln: restarted task \d+ 'time'")
     secs, src = time_now(m)
     check(src == "from the CMOS clock" and abs(secs - time.time()) < 5, "after a restart", f"{secs}, {src}")
 
@@ -1352,29 +1414,68 @@ def test_help(m, st):
         check(re.search(rf"^\s+{cmd}\b", out, re.M), f"help does not list '{cmd}'", out)
 
 
+def tids_in(ranges):
+    """The task numbers in a boot log list like "1-4, 11"."""
+    tids = set()
+    for part in ranges.split(", "):
+        a, _, b = part.partition("-")
+        tids.update(range(int(a), int(b or a) + 1))
+    return tids
+
+
+def check_task_layout(m, rows):
+    """The boot tasks are tasks 1, 2, ... in the boot manifest's order, and
+    init's services follow in /etc/init's order; the boot log's "started
+    tasks" lines name every boot task's number once, and each task they
+    list is one of its line's."""
+    check(sorted(BOOT_PRIVILEGES) == sorted(BOOT_TASKS), "the manifest's privileges", BOOT_PRIVILEGES)
+    for i, name in enumerate(BOOT_TASKS):
+        if name in rows:
+            check(rows[name][0] == i + 1, f"boot task '{name}' is task {rows[name][0]}, expected {i + 1}")
+            check(rows[name][5] == BOOT_PRIVILEGES[name], f"boot task '{name}' has privileges {rows[name][5]}, the manifest {BOOT_PRIVILEGES[name]}")
+    for i, name in enumerate(INIT_SERVICES):
+        check(name in rows and rows[name][0] == len(BOOT_TASKS) + 1 + i,
+              f"'{name}' is not task {len(BOOT_TASKS) + 1 + i}: {rows.get(name)}")
+        want = "---s" if name in INIT_SPAWNERS else "----"
+        check(rows[name][5] == want, f"'{name}' has privileges {rows[name][5]}, expected {want}")
+    check(rows["idle"][5] == "----", f"idle has privileges {rows['idle'][5]}")
+    lines = re.findall(r"kiln: started tasks ([\d, -]+?)((?: '\w+' at 0x[0-9a-f]+)*)\n", m.text())
+    check(len(lines) == 2, "two lines of boot tasks", lines)
+    listed = []
+    for ranges, names in lines:
+        tids = tids_in(ranges)
+        listed += sorted(tids)
+        for name in re.findall(r"'(\w+)'", names):
+            check(rows[name][0] in tids, f"'{name}' (task {rows[name][0]}) is on the line for tasks {ranges}")
+    check(sorted(listed) == list(range(1, len(BOOT_TASKS) + 1)), f"the boot log lists tasks {listed}")
+
+
 def test_ps(m, st):
     rows = ps(m)
+    check_task_layout(m, rows)
     expect = {
         "idle": (0, "ready"),
         # The boot tasks: drivers and servers, and init.
-        "console": (1, "recv-blocked"),
-        "names": (8, "recv-blocked"),
-        "init": (9, "sleeping"),
-        "diskfs": (10, "recv-blocked"),
-        "rng": (11, "recv-blocked"),
-        "vblk": (12, "recv-blocked"),
+        "console": "recv-blocked",
+        "names": "recv-blocked",
+        "init": "sleeping",
+        "diskfs": "recv-blocked",
+        "rng": "recv-blocked",
+        "vblk": "recv-blocked",
         # Spawned by init, from the initial ramdisk, as /etc/init lists them.
-        "ping": (13, "recv-blocked"),
-        "upper": (14, "recv-blocked"),
-        "wc": (17, "recv-blocked"),
-        "wasm": (18, "recv-blocked"),
-        "shout": (19, "recv-blocked"),
-        "time": (20, "recv-blocked"),
-        "glaze": (21, "running"),
+        "ping": "recv-blocked",
+        "upper": "recv-blocked",
+        "wc": "recv-blocked",
+        "wasm": "recv-blocked",
+        "shout": "recv-blocked",
+        "time": "recv-blocked",
+        "glaze": "running",
     }
-    for name, (tid, state) in expect.items():
+    check(rows["idle"][:2] == (0, "ready"), f"idle is {rows['idle'][:2]}")
+    del expect["idle"]
+    for name, state in expect.items():
         check(name in rows, f"ps has no '{name}' row: {rows}")
-        check(rows[name][:2] == (tid, state), f"ps '{name}' is {rows[name][:2]}, expected {(tid, state)}")
+        check(rows[name][1] == state, f"ps '{name}' is {rows[name][1]}, expected {state}")
         check(rows[name][3] == 0, f"'{name}' already restarted {rows[name][3]} times")
     st.glaze_pages = rows["glaze"][2]
 
@@ -1417,7 +1518,7 @@ def in_glaze(st, addr):
 
 
 def expect_new_glaze_base(m, st, why, restart):
-    f = m.expect(r"kiln: restarted task 21 'glaze' at 0x([0-9a-f]+)\s")
+    f = m.expect(r"kiln: restarted task \d+ 'glaze' at 0x([0-9a-f]+)\s")
     m.expect(rf"\[glaze restarted by the kernel, restart #{restart}\]")
     m.expect(re.escape(PROMPT))
     base = int(f[1], 16)
@@ -1427,43 +1528,45 @@ def expect_new_glaze_base(m, st, why, restart):
 
 
 def test_handles(m, st):
-    """glaze boots holding exactly the handles the boot manifest gives it."""
+    """glaze boots holding exactly the handles /etc/init gives it, each with
+    the name glaze finds it by."""
     out = m.run("handles")
     rows = {}
     for line in out.splitlines():
-        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s+(\d+)\s*(.*)$", line)
+        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s+(\d+)\s*(.*)$", line)
         if f:
-            rows[int(f[1])] = (f[2], f[3], f[4], f[5], int(f[6]), f[7].split())
+            check(f[2] not in rows, f"two handles are called {f[2]!r}", out)
+            rows[f[2]] = (f[3], f[4], f[5], f[6], int(f[7]), f[8].split())
     # An endpoint's epoch counts its owner's restarts (0 for a driver that
     # isn't running: user mode, tools/um_test.py, has no devices).
     restarts = collections.defaultdict(int, {name: row[3] for name, row in ps(m).items()})
     want = {
-        1: ("client", "'glaze'", "console", "ready", restarts["console"], ["call", "grant", "trace", "POWER"]),
-        2: ("client", "'glaze'", "ping", "idle", restarts["ping"], ["send", "call", "grant", "trace"]),
-        3: ("owner", "0x00000000", "glaze", "-", restarts["glaze"], ["recv", "mint"]),
+        "console": ("client", "'glaze'", "console", "ready", restarts["console"], ["call", "grant", "trace", "POWER"]),
+        "ping": ("client", "'glaze'", "ping", "idle", restarts["ping"], ["send", "call", "grant", "trace"]),
+        "self": ("owner", "0x00000000", "glaze", "-", restarts["glaze"], ["recv", "mint"]),
     }
-    for slot, name in ((4, "upper"), (5, "rev"), (6, "grep"), (7, "wc")):
-        want[slot] = ("client", "'glaze'", "pipe", "idle", restarts[name], ["call", "grant", "trace", "WIRE"])
-    want[8] = ("client", "'glaze'", "wasm", getattr(st, "wasm_state", "empty"), restarts["wasm"], ["call", "grant", "trace"])
-    want[9] = ("client", "'glaze'", "edu", "ready", restarts["edu"], ["call", "trace"])
-    want[10] = ("client", "'glaze'", "usb", "ready", restarts["xhci"], ["call", "trace"])
-    want[11] = ("client", "'glaze'", "acpi", "ready", restarts["acpi"], ["call", "trace", "POWER"])
+    for name in ("upper", "rev", "grep", "wc"):
+        want[name] = ("client", "'glaze'", "pipe", "idle", restarts[name], ["call", "grant", "trace", "WIRE"])
+    want["wasm"] = ("client", "'glaze'", "wasm", getattr(st, "wasm_state", "empty"), restarts["wasm"], ["call", "grant", "trace"])
+    want["edu"] = ("client", "'glaze'", "edu", "ready", restarts["edu"], ["call", "trace"])
+    want["usb"] = ("client", "'glaze'", "usb", "ready", restarts["xhci"], ["call", "trace"])
+    want["acpi"] = ("client", "'glaze'", "acpi", "ready", restarts["acpi"], ["call", "trace", "POWER"])
     # The root directory: its badge is the root's inode number, 1.
-    want[12] = ("client", "0x00000001", "fs", "ready", restarts["fs"], ["call", "grant", "trace", "WRITE"])
+    want["fs"] = ("client", "0x00000001", "fs", "ready", restarts["fs"], ["call", "grant", "trace", "WRITE"])
     # The ramdisk, read-only.
-    want[13] = ("client", "'glaze'", "block", "ready", restarts["ramdisk"], ["call", "trace"])
+    want["block"] = ("client", "'glaze'", "block", "ready", restarts["ramdisk"], ["call", "trace"])
     # The NVMe disk, through a protocol that has no way to write.
-    want[14] = ("client", "'glaze'", "disk", "ready", restarts["nvme"], ["call", "trace"])
+    want["disk"] = ("client", "'glaze'", "disk", "ready", restarts["nvme"], ["call", "trace"])
     # The name server: glaze may register, and pass what it looks up on.
-    want[15] = ("client", "'glaze'", "names", "ready", restarts["names"], ["call", "grant", "trace", "REGISTER"])
+    want["names"] = ("client", "'glaze'", "names", "ready", restarts["names"], ["call", "grant", "trace", "REGISTER"])
     # The disk volume's root directory (/disk).
-    want[16] = ("client", "0x00000001", "fs", "ready", restarts["diskfs"], ["call", "grant", "trace", "WRITE"])
+    want["diskfs"] = ("client", "0x00000001", "fs", "ready", restarts["diskfs"], ["call", "grant", "trace", "WRITE"])
     # The virtio entropy driver.
-    want[17] = ("client", "'glaze'", "rng", "ready", restarts["rng"], ["call", "grant", "trace"])
+    want["rng"] = ("client", "'glaze'", "rng", "ready", restarts["rng"], ["call", "grant", "trace"])
     # The time service, which glaze may set.
-    want[18] = ("client", "'glaze'", "time", "ready", restarts["time"], ["call", "grant", "trace", "SET"])
+    want["time"] = ("client", "'glaze'", "time", "ready", restarts["time"], ["call", "grant", "trace", "SET"])
     # The virtio disk, as the NVMe one.
-    want[19] = ("client", "'glaze'", "disk", "ready", restarts["vblk"], ["call", "trace"])
+    want["vblk"] = ("client", "'glaze'", "disk", "ready", restarts["vblk"], ["call", "trace"])
     check(rows == want, f"glaze's handles are {rows}, expected {want}", out)
 
 
@@ -1591,29 +1694,31 @@ def test_protocols(m, st):
     steps = [
         # The console's protocol has no label 99. If the console had seen it,
         # it would have answered E_INVAL.
-        ("call 1 99", "E_PROTOCOL", "ready"),
-        ("call 2 END", "E_PROTOCOL", "idle"),  # END while idle
-        ("send 2 BEGIN", "E_PROTOCOL", "idle"),  # BEGIN must be a call
-        ("call 2 BEGIN", "ok", "session"),
-        ("call 2 BEGIN", "E_PROTOCOL", "session"),
-        ("call 2 ECHO", "ok", "session"),
-        ("call 2 END", "ok", "idle"),
+        ("call console 99", "E_PROTOCOL", "ready"),
+        ("call ping END", "E_PROTOCOL", "idle"),  # END while idle
+        ("send ping BEGIN", "E_PROTOCOL", "idle"),  # BEGIN must be a call
+        ("call ping BEGIN", "ok", "session"),
+        ("call ping BEGIN", "E_PROTOCOL", "session"),
+        ("call ping ECHO", "ok", "session"),
+        ("call ping END", "ok", "idle"),
         # A call that times out after the server took it leaves the state
         # unknown: only rules for any state (ECHO, DROP, RESET) match.
-        ("call 2 BEGIN", "ok", "session"),
-        ("call 2 DROP 50", "E_TIMEOUT", "uncertain"),
-        ("call 2 END", "E_PROTOCOL", "uncertain"),
-        ("call 2 BEGIN", "E_PROTOCOL", "uncertain"),
-        ("call 2 ECHO", "ok", "uncertain"),
-        ("call 2 RESET", "ok", "idle"),
-        ("call 2 BEGIN", "ok", "session"),
-        ("call 2 END", "ok", "idle"),
-        ("call 3 1", "E_BADHANDLE", "-"),  # an owner handle can't call
+        ("call ping BEGIN", "ok", "session"),
+        ("call ping DROP 50", "E_TIMEOUT", "uncertain"),
+        ("call ping END", "E_PROTOCOL", "uncertain"),
+        ("call ping BEGIN", "E_PROTOCOL", "uncertain"),
+        ("call ping ECHO", "ok", "uncertain"),
+        ("call ping RESET", "ok", "idle"),
+        ("call ping BEGIN", "ok", "session"),
+        ("call ping END", "ok", "idle"),
+        ("call self 1", "E_BADHANDLE", "-"),  # an owner handle can't call
         ("call 31 1", None, None),
+        ("call nosuch 1", None, None),
     ]
     for cmd, want_res, want_state in steps:
         if want_res is None:
-            check("no handle in slot 31" in m.run(cmd), f"{cmd!r} found a handle")
+            out = m.run(cmd)
+            check(out in ("call: no handle in slot 31\n", "call: no handle 'nosuch'\n"), f"{cmd!r} found a handle", out)
             continue
         res, state = raw(m, cmd)
         check((res, state) == (want_res, want_state), f"{cmd!r}: {res}, state {state}; expected {want_res}, state {want_state}")
@@ -1632,16 +1737,16 @@ def handle_rows(m):
     out = m.run("handles")
     rows = {}
     for line in out.splitlines():
-        f = re.match(r"\s*(\d+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s+(\d+)\s*(.*)$", line)
+        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\w+)\s+('[^']*'|0x[0-9a-f]+)\s+(\w+)\s+(\S+)\s+(\d+)\s*(.*)$", line)
         if f:
-            rows[int(f[1])] = (f[2], f[3], f[4], f[7].split())
+            rows[int(f[1])] = (f[3], f[4], f[5], f[8].split())
     return rows
 
 
 def test_handle_passing(m, st):
     # A copy of the console handle without POWER can't power off: the
     # kernel refuses (E_PERM) and the console never hears of it.
-    nopower = new_handle(m, "dup 1 call grant")
+    nopower = new_handle(m, "dup console call grant")
     check(raw(m, f"call {nopower} POWEROFF") == ("E_PERM", "ready"), "poweroff without POWER was not refused")
     # Rights only shrink: asking for POWER back gives a copy without it.
     again = new_handle(m, f"dup {nopower} call grant POWER")
@@ -1649,24 +1754,24 @@ def test_handle_passing(m, st):
     m.run(f"close {again}")
 
     # glaze passes ping the POWER-less console handle; ping writes through it.
-    out = m.run(f"call 2 PRINT +{nopower} hello from ping")
+    out = m.run(f"call ping PRINT +{nopower} hello from ping")
     check(re.search(r"^ping: hello from ping$", out, re.M), "ping did not write through the passed handle", out)
     check(": ok (0x0)" in out, "PRINT failed", out)
     check(nopower in handle_rows(m), "passing a handle took it away from glaze")
 
     # Passing needs GRANT on the handle passed, and only client handles pass.
-    nogrant = new_handle(m, "dup 1 call")
-    out = m.run(f"call 2 PRINT +{nogrant} should not appear")
+    nogrant = new_handle(m, "dup console call")
+    out = m.run(f"call ping PRINT +{nogrant} should not appear")
     check(": E_PERM" in out and "ping: should" not in out, "a handle without GRANT was passed", out)
-    check(raw(m, "call 2 PRINT +3 owner")[0] == "E_BADHANDLE", "an owner handle was passed")
-    check(raw(m, "call 2 PRINT +31 empty")[0] == "E_BADHANDLE", "an empty slot was passed")
+    check(raw(m, "call ping PRINT +self owner")[0] == "E_BADHANDLE", "an owner handle was passed")
+    check(raw(m, "call ping PRINT +31 empty")[0] == "E_BADHANDLE", "an empty slot was passed")
 
     # Fill ping's table, two passed handles at a time. Each call also needs a
     # slot for its reply handle, so with 46 free slots (48, less slot 0 and
     # ping's own endpoint) 22 calls fit and the 23rd fails as a whole.
     kept = 0
     for i in range(30):
-        out = m.run("call 2 KEEP +2 +2")
+        out = m.run("call ping KEEP +ping +ping")
         if ": E_NOSPACE" in out:
             break
         f = re.search(r"reply args\[0\] = (\d+)", out)
@@ -1674,13 +1779,13 @@ def test_handle_passing(m, st):
         kept += 2
     check(kept == 44, f"ping's table took {kept} passed handles before E_NOSPACE, expected 44")
     # Nothing was half-passed: one handle (two slots with the reply) still fits.
-    out = m.run("call 2 KEEP +2")
+    out = m.run("call ping KEEP +ping")
     check("reply args[0] = 45" in out, "a failed message left a handle behind", out)
-    out = m.run("call 2 FREE")
+    out = m.run("call ping FREE")
     check("reply args[0] = 45" in out, "FREE", out)
 
     # Minting: the owner of glaze's endpoint makes a badged client handle.
-    visitor = new_handle(m, "mint 3 visitor call")
+    visitor = new_handle(m, "mint self visitor call")
     check(handle_rows(m)[visitor] == ("client", "'visitor'", "glaze", ["call"]), f"minted {handle_rows(m)[visitor]}")
     for cmd, err in (("mint 3 1 recv", "E_INVAL"), ("mint 1 x call", "E_BADHANDLE"),
                      (f"mint 3 {1 << 63} call", "E_INVAL"), (f"dup 3 call", "E_BADHANDLE")):
@@ -1738,7 +1843,7 @@ def test_tickless(m, st):
 def test_crash_restarts_glaze(m, st):
     m.type("crash kernel\r")
     m.expect(r"reading kernel memory at 0xffffffff80000000")
-    m.expect(r"kiln: task 21 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
+    m.expect(r"kiln: task \d+ 'glaze' killed: page fault .*\(protection violation on read at 0xffffffff80000000\)")
     expect_new_glaze_base(m, st, "after a crash", 1)
     check("isolation is broken" not in m.text(), "user mode read kernel memory")
     rows = ps(m)
@@ -1770,7 +1875,7 @@ def test_exit_restarts_glaze(m, st):
 def test_nx_stack(m, st):
     m.type("crash nx\r")
     m.expect(r"jumping to code on the stack at 0x7fff")
-    m.expect(r"kiln: task 21 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
+    m.expect(r"kiln: task \d+ 'glaze' killed: page fault at rip=0x7fff[0-9a-f]+ \(instruction fetch from non-executable page")
     expect_new_glaze_base(m, st, "after an NX fault", 3)
     check("NX is not enforced" not in m.text(), "user code ran from the stack")
 
@@ -1779,7 +1884,7 @@ def test_wx_text(m, st):
     m.type("crash wx\r")
     f = m.expect(r"writing to my own code at 0x([0-9a-f]+)\.\.\.")
     check(in_glaze(st, int(f[1], 16)), f"glaze's code at {f[1]} is outside its image at {st.glaze_base:#x}")
-    m.expect(rf"kiln: task 21 'glaze' killed: page fault .*\(protection violation on write at 0x{f[1]}\)")
+    m.expect(rf"kiln: task \d+ 'glaze' killed: page fault .*\(protection violation on write at 0x{f[1]}\)")
     expect_new_glaze_base(m, st, "after a W^X fault", 4)
     check("text is writable" not in m.text(), "user code wrote to its own text")
 
@@ -1790,7 +1895,7 @@ def nx_image_data(m, st, kind, what, restart):
     m.type(f"crash {kind}\r")
     f = m.expect(rf"jumping to {what} data at 0x([0-9a-f]+)\.\.\.")
     check(in_glaze(st, int(f[1], 16)), f"glaze's {what} data at {f[1]} is outside its image at {st.glaze_base:#x}")
-    m.expect(rf"kiln: task 21 'glaze' killed: page fault at rip=0x{f[1]} \(instruction fetch from non-executable page")
+    m.expect(rf"kiln: task \d+ 'glaze' killed: page fault at rip=0x{f[1]} \(instruction fetch from non-executable page")
     expect_new_glaze_base(m, st, f"after an NX fault in {what} data", restart)
     check("it is executable" not in m.text(), f"user code ran from {what} data")
 
@@ -1807,7 +1912,7 @@ def test_int80_is_gone(m, st):
     # Every system call so far went through `syscall`; the old `int 0x80`
     # gate must no longer be reachable from user mode (#GP, error = vector*8+2).
     m.type("crash int80\r")
-    f = m.expect(r"kiln: task 21 'glaze' killed: general protection fault at rip=0x([0-9a-f]+) \(error code 0x402\)")
+    f = m.expect(r"kiln: task \d+ 'glaze' killed: general protection fault at rip=0x([0-9a-f]+) \(error code 0x402\)")
     check(in_glaze(st, int(f[1], 16)), f"the fault at rip={f[1]} is outside glaze's image at {st.glaze_base:#x}")
     expect_new_glaze_base(m, st, "after int 0x80", 7)
     check("int 0x80 still works" not in m.text(), "int 0x80 still enters the kernel")
@@ -1834,19 +1939,19 @@ def test_no_leak_across_restarts(m, st):
 def test_ping_restart(m, st):
     """A server crash doesn't cut its clients off: the endpoint survives."""
     free = free_kib(m)
-    check(raw(m, "call 2 BEGIN") == ("ok", "session"), "BEGIN")
+    check(raw(m, "call ping BEGIN") == ("ok", "session"), "BEGIN")
     # glaze was waiting for the reply when ping died: E_DEAD, and since ping
     # took the call, glaze can't know whether it acted on it.
-    out = m.run("call 2 CRASH")
-    check("kiln: task 13 'ping' killed: page fault" in out, "ping did not crash", out)
+    out = m.run("call ping CRASH")
+    check(re.search(r"kiln: task \d+ 'ping' killed: page fault", out), "ping did not crash", out)
     f = re.search(r": (\w+) \(0x[0-9a-f]+\), state now (\S+)", out)
     check(f and (f[1], f[2]) == ("E_DEAD", "uncertain"), "a call to a crashing server", out)
     # The same handle reaches the new instance (a call made before the
     # restart finishes waits for it).
-    check(raw(m, "call 2 ECHO") == ("ok", "uncertain"), "ECHO after the restart")
-    check("kiln: restarted task 13 'ping'" in m.text(), "ping was not restarted")
-    check(raw(m, "call 2 END")[0] == "E_PROTOCOL", "END from the uncertain state")
-    check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET after the restart")
+    check(raw(m, "call ping ECHO") == ("ok", "uncertain"), "ECHO after the restart")
+    check(re.search(r"kiln: restarted task \d+ 'ping'", m.text()), "ping was not restarted")
+    check(raw(m, "call ping END")[0] == "E_PROTOCOL", "END from the uncertain state")
+    check(raw(m, "call ping RESET") == ("ok", "idle"), "RESET after the restart")
     out = m.run("ping 1000", timeout=60)
     check("1000 round trips" in out, "ping failed after the ping server restarted", out)
     rows = ps(m)
@@ -1869,30 +1974,30 @@ def test_replay(m, st):
         check(f, f"no result for {cmd!r}", out)
         return out, (f[1], f[2])
 
-    check(raw(m, "call 2 BEGIN") == ("ok", "session"), "BEGIN")
+    check(raw(m, "call ping BEGIN") == ("ok", "session"), "BEGIN")
     # FLAKY =1: the first instance dies holding the call, the new one gets it
     # again (with the console handle passed along) and answers. glaze just
     # sees the answer, and its handle is still in a known state.
-    out, res = call("call 2 FLAKY =1 +1")
+    out, res = call("call ping FLAKY =1 +1")
     check(out.count("killed: page fault") == 1, "ping should crash once", out)
-    check("died in a call from task 21; replaying it" in out, "no replay", out)
+    check(f"died in a call from task {ps(m)['glaze'][0]}; replaying it" in out, "no replay", out)
     check(res == ("ok", "session"), f"a replayed call: {res}", out)
     check("reply args[0] = 1" in out, "the server should see one replay", out)
     check(ps(m)["ping"][3] == r0 + 1, "ping restarts after one replay")
     # FLAKY =2 kills the replay too: one replay only, then E_DEAD.
-    out, res = call("call 2 FLAKY =2")
+    out, res = call("call ping FLAKY =2")
     check(out.count("killed: page fault") == 2, "ping should crash twice", out)
     check(out.count("replaying it") == 1, "a call is replayed at most once", out)
     check(res == ("E_DEAD", "uncertain"), f"a call out of replays: {res}", out)
     # CRASH isn't replayable: E_DEAD at once.
-    check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET")
-    out, res = call("call 2 CRASH")
+    check(raw(m, "call ping RESET") == ("ok", "idle"), "RESET")
+    out, res = call("call ping CRASH")
     check("replaying" not in out and res == ("E_DEAD", "uncertain"), f"CRASH: {res}", out)
-    check(raw(m, "call 2 ECHO") == ("ok", "uncertain"), "ECHO after the restarts")
+    check(raw(m, "call ping ECHO") == ("ok", "uncertain"), "ECHO after the restarts")
     rows = ps(m)
     check(rows["ping"][3] == r0 + 4, f"ping: {rows['ping']}")
     check(rows["console"][3] == 0, f"the console restarted: {rows['console']}")
-    check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET at the end")
+    check(raw(m, "call ping RESET") == ("ok", "idle"), "RESET at the end")
     test_handles(m, st)
     after = free_kib(m)
     check(after == free, f"free memory {after} KiB after the replays, {free} KiB before")
@@ -1944,14 +2049,14 @@ def test_trace(m, st):
     check(evs[0] == ("glaze", "call", "ping BEGIN  [idle -> session]"), f"BEGIN: {evs}", out)
 
     # A missing protocol right.
-    slot = new_handle(m, "dup 1 call")
+    slot = new_handle(m, "dup console call")
     out = m.run(f"trace call {slot} REBOOT")
     check(re.search(r"glaze\s+REJECT\s+console REBOOT: E_PERM", out), "REBOOT without POWER", out)
 
     # Tracing needs R_TRACE: the copy above doesn't have it.
     out = m.run(f"trace on {slot}")
     check(f"trace on {slot}: E_PERM" in out, "traced without R_TRACE", out)
-    traceable = new_handle(m, "dup 1 call trace")
+    traceable = new_handle(m, "dup console call trace")
     out = m.run(f"trace off {traceable}")
     check(f"trace off {traceable}: ok" in out, "a copy with R_TRACE may trace", out)
     for h in (slot, traceable):
@@ -1973,7 +2078,7 @@ def test_trace(m, st):
           f"FLAKY: {evs}", out)
     check(evs[2][2] == "FLAKY from glaze to the restarted ping" and evs[3][2] == "FLAKY from glaze (replay 1)"
           and evs[4][2].startswith("FLAKY -> ok =1 to glaze"), f"FLAKY: {evs}", out)
-    check(raw(m, "call 2 RESET") == ("ok", "idle"), "RESET")
+    check(raw(m, "call ping RESET") == ("ok", "idle"), "RESET")
 
     # Tracing off: nothing is recorded.
     m.run("ping 5")
@@ -1992,7 +2097,7 @@ def test_trace(m, st):
 
     # A reply to a caller that gave up, and a keyboard interrupt.
     m.run("trace on console")
-    m.run("call 1 READ 20")
+    m.run("call console READ 20")
     m.run("x")  # the key ends the read glaze gave up on
     m.run("trace off")
     out = m.run("trace show")
@@ -2043,20 +2148,20 @@ def test_pipelines(m, st):
         check(msg in out, f"{cmd!r} should say {msg!r}", out)
 
     # The kernel enforces the stream's order, and only WIRE may connect.
-    check(raw(m, "call 4 DATA") == ("E_PROTOCOL", "idle"), "DATA before OPEN")
+    check(raw(m, "call upper DATA") == ("E_PROTOCOL", "idle"), "DATA before OPEN")
     # END let go of the downstream, so OPEN finds the filter unconnected.
-    check(raw(m, "call 4 OPEN") == ("E_INVAL", "idle"), "OPEN after the pipelines ended")
-    nowire = new_handle(m, "dup 5 call grant")
-    check(raw(m, f"call {nowire} CONNECT +1") == ("E_PERM", "idle"), "CONNECT without WIRE")
+    check(raw(m, "call upper OPEN") == ("E_INVAL", "idle"), "OPEN after the pipelines ended")
+    nowire = new_handle(m, "dup rev call grant")
+    check(raw(m, f"call {nowire} CONNECT +console") == ("E_PERM", "idle"), "CONNECT without WIRE")
     m.run(f"close {nowire}")
 
     # An error downstream comes back up: upper writes to an endpoint whose
     # protocol takes nothing, so its DATA call fails with that error.
-    sink = new_handle(m, "mint 3 sink call grant")
-    check(raw(m, f"call 4 CONNECT +{sink}") == ("ok", "idle"), "CONNECT to a sink")
-    check(raw(m, "call 4 OPEN") == ("ok", "streaming"), "OPEN")
-    check(raw(m, "call 4 DATA hi") == ("E_PROTOCOL", "streaming"), "the downstream error did not come back")
-    check(raw(m, "call 4 END") == ("ok", "idle"), "END")
+    sink = new_handle(m, "mint self sink call grant")
+    check(raw(m, f"call upper CONNECT +{sink}") == ("ok", "idle"), "CONNECT to a sink")
+    check(raw(m, "call upper OPEN") == ("ok", "streaming"), "OPEN")
+    check(raw(m, "call upper DATA hi") == ("E_PROTOCOL", "streaming"), "the downstream error did not come back")
+    check(raw(m, "call upper END") == ("ok", "idle"), "END")
     m.run(f"close {sink}")
 
     # The trace shows the chain: wiring from the end, OPEN and END passed on,
@@ -2173,11 +2278,11 @@ def test_wasm(m, st):
     # The kernel enforces the protocol: chunks only between BEGIN and RUN.
     # (The oversized upload above was refused part way, still loading.)
     # A refused RUN is an error reply, which leaves the state as it was.
-    check(raw(m, "call 8 RUN") == ("E_INVAL", "loading"), "RUN of the refused upload")
-    check(raw(m, "call 8 BEGIN") == ("ok", "loading"), "BEGIN")
-    check(raw(m, "call 8 RUN") == ("E_INVAL", "loading"), "RUN of an empty module")
+    check(raw(m, "call wasm RUN") == ("E_INVAL", "loading"), "RUN of the refused upload")
+    check(raw(m, "call wasm BEGIN") == ("ok", "loading"), "BEGIN")
+    check(raw(m, "call wasm RUN") == ("E_INVAL", "loading"), "RUN of an empty module")
     m.run("wasm run hello")
-    check(raw(m, "call 8 CHUNK") == ("E_PROTOCOL", "loaded"), "CHUNK after RUN, without BEGIN")
+    check(raw(m, "call wasm CHUNK") == ("E_PROTOCOL", "loaded"), "CHUNK after RUN, without BEGIN")
 
     # The trace shows the upload and the run.
     out = m.run("trace wasm run fib 3")
@@ -2247,7 +2352,7 @@ def fs_crash(m):
     start = len(m.text())
     out = m.run("fs crash")
     check("fs crash: E_DEAD" in out, "fs crash", out)
-    since(m, start, r"kiln: restarted task 6 'fs'")
+    since(m, start, r"kiln: restarted task \d+ 'fs'")
     return since(m, start, r"fs: mounted: replayed (\d+) chunks in \d+ us: (.*)\n")
 
 
@@ -2340,7 +2445,7 @@ def test_fs_confinement(m, st):
     out = m.run("cat ../a.txt")
     check(out == "cat: ../a.txt: E_INVAL\n", "no way up from a directory handle", out)
     m.run("cd /")
-    out = m.run("dup 12 call grant")
+    out = m.run("dup fs call grant")
     f = re.fullmatch(r"dup: new handle in slot (\d+)\n", out)
     check(f, "dup", out)
     ro = int(f[1])
@@ -2352,7 +2457,7 @@ def test_fs_confinement(m, st):
     m.run("cd docs")  # opened through the read-only handle: read-only too
     out = m.run("echo y >> a.txt")
     check(out == ">: a.txt: E_PERM\n", "a handle opened through a read-only one could write", out)
-    out = m.run("call 12 APPEND")
+    out = m.run("call fs APPEND")
     check("E_INVAL" in out, "APPEND to a directory", out)
     m.run("cd /")
     m.run(f"close {ro}")
@@ -2430,7 +2535,7 @@ def test_fs_cleaning(m, st):
     # writable to be read into, and hold what is asked. Through a handle to
     # a file longer than the memory, so only the range check can refuse.
     m.run("fs fill docs/r 20")
-    out = m.run("call 12 OPEN =0 docs/r")
+    out = m.run("call fs OPEN =0 docs/r")
     f = re.search(r"reply handle in slot (\d+)\n", out)
     check(f, "OPEN gave no handle", out)
     fh = int(f[1])
@@ -2454,16 +2559,16 @@ def test_fs_ramdisk(m, st):
     kernel checks the right). When the ramdisk dies, the fs server, which
     holds its storage, gives it to the new one: nothing is lost, and a
     later fs restart finds it all."""
-    out = m.run("call 13 WRITE =0")
+    out = m.run("call block WRITE =0")
     check("E_PERM" in out, "glaze wrote the ramdisk", out)
     for label in ("STORAGE", "ADOPT"):
-        out = m.run(f"call 13 {label}")
+        out = m.run(f"call block {label}")
         check("E_PERM" in out, f"glaze could {label} the ramdisk's storage", out)
-    out = m.run("call 13 READ =0")
-    check("call 13 READ (2): ok" in out, "glaze can't read the ramdisk", out)
+    out = m.run("call block READ =0")
+    check("call block READ (2): ok" in out, "glaze can't read the ramdisk", out)
     start = len(m.text())
-    m.run("call 13 CRASH")
-    since(m, start, r"kiln: restarted task 5 'ramdisk'")
+    m.run("call block CRASH")
+    since(m, start, r"kiln: restarted task \d+ 'ramdisk'")
     out = m.run("ls docs")
     since(m, start, r"fs: the ramdisk restarted; gave it back its storage \(4096 KiB, nothing lost\)")
     check("a.txt" in out and "loud" in out, "ls after the ramdisk restart", out)
@@ -2711,6 +2816,7 @@ TESTS = [
     test_fs_trace,
     test_spawn,
     test_spawn_confined,
+    test_handle_names,
     test_shm,
     test_shm_surfaces,
     test_spawn_bad_images,

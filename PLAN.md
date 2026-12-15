@@ -20,7 +20,16 @@ optional.
   touched about 30 such places. Programs look services up by name, or init
   passes a small table of name-to-handle at spawn instead of fixed slots.
   The boot tasks come from a manifest the build generates, not constants in
-  `task.rs`. The tests match tasks by name, not number.
+  `task.rs`. The tests match tasks by name, not number. *Done:* every handle a task starts
+  with has a name of up to 8 bytes (`self`, `console`, `time`, ...), which
+  it finds it by (`handle_find`, system call 41); the boot manifest names
+  a boot task's, its spawner a spawned task's (`/etc/init` says
+  `time=time/call,...`), and handles made or passed at run time have none.
+  The boot tasks are one table, `kernel/src/boot.rs`, checked as the
+  kernel builds (a Rust table rather than a generated file: the compiler
+  checks it). glaze takes a handle's name wherever it takes a slot. The
+  tests find tasks and handles by name, and check the task layout against
+  the manifest and `/etc/init`.
 - **R2. A module per protocol, with a typed client.** The `PROTO_*` tables
   all sit in `abi/src/lib.rs`, and each request and reply is open-coded by
   every client (glaze's fs calls, its `time` command). Instead,
@@ -132,8 +141,11 @@ virtio-net isn't needed for the GUI; it can go before or after.
 13. **Compositor / display server.** Owns virtio-gpu and the input server.
     Clients draw into shared surfaces and send damage; it composes,
     flushes, and routes input to the focused window.
-14. **Toolkit.** Font rendering (from the DejaVu font already used by the
-    console), basic widgets, and an event loop on top of step 6.
+14. **Toolkit.** Our own, not a port: font rendering (from the DejaVu
+    font already used by the console; a rasteriser crate such as
+    `fontdue` only with the user's OK to download it), basic widgets
+    (window, button, text field, a text grid for the terminal), and an
+    event loop on top of step 6.
 15. **A terminal running glaze**, the first real app.
 
 ## Later, optional

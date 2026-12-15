@@ -49,6 +49,7 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_MEM_UNMAP => crate::shm::unmap(task::current(), a),
         SYS_MEM_REVOKE => cap::mem_revoke(task::current(), a),
         SYS_HANDLE_INFO => handle_info(a, b),
+        SYS_HANDLE_FIND => cap::find(task::current(), a),
         SYS_TRACE => trace_ctl(a, b),
         SYS_TRACE_READ => trace_read(a, b, c),
         SYS_POWER => power(a),
@@ -391,7 +392,7 @@ fn reply(r: u64, uptr: u64) -> u64 {
 /// replayed.
 fn reply_handle(caller: usize, ep: u16) -> Handle {
     let t = &task::k().tasks[caller];
-    Handle { kind: Kind::Reply, rights: 0, object: caller as u16, badge: t.call_seq, state: t.replays, via: ep }
+    Handle { kind: Kind::Reply, rights: 0, object: caller as u16, badge: t.call_seq, state: t.replays, via: ep, name: 0 }
 }
 
 // Trace events (built only when the endpoint is traced).
@@ -604,6 +605,7 @@ fn handle_info(h: u64, uptr: u64) -> u64 {
         object: hd.object as u64,
         protocol,
         state: hd.state as u64,
+        name: hd.name,
         epoch: if matches!(hd.kind, Kind::Owner | Kind::Client) {
             cap::endpoint(hd.object as usize).epoch as u64
         } else {
@@ -703,6 +705,10 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
         restarts: t.restarts,
         user_pages: t.user_pages,
         base: t.base,
+        privileges: t.driver as u64 * PRIV_DRIVER
+            | t.pci as u64 * PRIV_PCI
+            | t.acpi as u64 * PRIV_ACPI
+            | t.may_spawn as u64 * PRIV_SPAWN,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
@@ -823,7 +829,7 @@ fn spawn(uptr: u64) -> u64 {
     match task::spawn_task(cur, &a, img) {
         Ok(tid) => {
             let serial = task::k().tasks[tid].handle_serial;
-            cap::put(cur, Handle { kind: Kind::Task, rights: 0, object: tid as u16, badge: serial, state: 0, via: 0 })
+            cap::put(cur, Handle { kind: Kind::Task, rights: 0, object: tid as u16, badge: serial, state: 0, via: 0, name: 0 })
         }
         Err(e) => e,
     }

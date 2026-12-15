@@ -3,25 +3,26 @@
 #
 # The servers only glaze talks to: each gets its own endpoint and nothing
 # else, and the kernel restarts it if it crashes.
-ping     ping      ping     restart private 1=self
-upper    pipe      filter   restart private 1=self  upper
-rev      pipe      filter   restart private 1=self  rev
-grep     pipe      filter   restart private 1=self  grep
-wc       pipe      filter   restart private 1=self  wc
-wasm     wasm      wasm     restart private 1=self
+ping     ping      ping     restart private self=self
+upper    pipe      filter   restart private self=self  upper
+rev      pipe      filter   restart private self=self  rev
+grep     pipe      filter   restart private self=self  grep
+wc       pipe      filter   restart private self=self  wc
+wasm     wasm      wasm     restart private self=self
 # A service anyone can look up.
 shout    pipe      filter   upper
 # The time of day, from the CMOS clock at boot. Private: only glaze, which
 # may SET it, has a handle.
-time     time      time     restart private 1=self
+time     time      time     restart private self=self
 # The shell: the operator's handles, from init's (@...) and to the servers
-# above. It may spawn tasks, and its console handle may reboot and power off.
+# above, each named for what glaze finds it by. It may spawn tasks, and its
+# console handle may reboot and power off.
 glaze    glaze     glaze    restart private spawn
-         1=@console/call,grant,trace,POWER  2=ping/send,call,grant,trace  3=self
-         4=upper/call,grant,trace,WIRE  5=rev/call,grant,trace,WIRE
-         6=grep/call,grant,trace,WIRE  7=wc/call,grant,trace,WIRE
-         8=wasm/call,grant,trace  9=@edu/call,trace  10=@usb/call,trace
-         11=@acpi/call,trace,POWER  12=@fs/call,grant,trace,WRITE
-         13=@block/call,trace  14=@disk/call,trace
-         15=@names/call,grant,trace,REGISTER  16=@diskfs/call,grant,trace,WRITE
-         17=@rng/call,grant,trace  18=time/call,grant,trace,SET  19=@vblk/call,trace
+         console=@console/call,grant,trace,POWER  ping=ping/send,call,grant,trace  self=self
+         upper=upper/call,grant,trace,WIRE  rev=rev/call,grant,trace,WIRE
+         grep=grep/call,grant,trace,WIRE  wc=wc/call,grant,trace,WIRE
+         wasm=wasm/call,grant,trace  edu=@edu/call,trace  usb=@usb/call,trace
+         acpi=@acpi/call,trace,POWER  fs=@fs/call,grant,trace,WRITE
+         block=@block/call,trace  disk=@disk/call,trace
+         names=@names/call,grant,trace,REGISTER  diskfs=@diskfs/call,grant,trace,WRITE
+         rng=@rng/call,grant,trace  time=time/call,grant,trace,SET  vblk=@vblk/call,trace

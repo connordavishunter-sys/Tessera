@@ -82,7 +82,7 @@ fn main() {
     let mut clock = Clock::boot();
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) || r == 0 {
             continue;
         }

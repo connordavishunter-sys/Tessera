@@ -8,8 +8,21 @@ use crate::*;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-static OUTPUT: AtomicU64 = AtomicU64::new(H_CONSOLE);
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
 static OUTPUT_ERR: AtomicU64 = AtomicU64::new(0);
+/// My handle called `console` (0: none), found before `main`.
+static CONSOLE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn start(h: u64) {
+    CONSOLE.store(h, Ordering::Relaxed);
+    OUTPUT.store(h, Ordering::Relaxed);
+}
+
+/// My console handle (`console`): input, and where `print!` goes unless
+/// `set_output` says otherwise.
+pub fn handle() -> u64 {
+    CONSOLE.load(Ordering::Relaxed)
+}
 
 /// Send `print!` output through handle `h` from now on. Returns the
 /// handle it went to before.
@@ -30,11 +43,11 @@ pub fn output_error() -> u64 {
 
 fn simple(label: u64) -> u64 {
     let mut m = Message::new(label);
-    call(H_CONSOLE, &mut m)
+    call(handle(), &mut m)
 }
 
 pub fn write(bytes: &[u8]) {
-    write_to(H_CONSOLE, bytes);
+    write_to(handle(), bytes);
 }
 
 /// Write through console handle `h` (for a task that was passed one).
@@ -55,7 +68,7 @@ pub fn write_to(h: u64, bytes: &[u8]) -> u64 {
 pub fn read(buf: &mut [u8]) -> usize {
     let mut m = Message::new(CON_READ);
     m.args[0] = buf.len() as u64;
-    if is_err(call(H_CONSOLE, &mut m)) || is_err(m.label) {
+    if is_err(call(handle(), &mut m)) || is_err(m.label) {
         return 0;
     }
     let b = m.bytes();
@@ -78,7 +91,7 @@ pub fn poweroff() -> u64 {
 }
 fn power_call(label: u64) -> u64 {
     let mut m = Message::new(label);
-    let r = call(H_CONSOLE, &mut m);
+    let r = call(handle(), &mut m);
     if is_err(r) { r } else { m.label }
 }
 
@@ -95,13 +108,13 @@ impl Writer {
     }
     /// Writes to the console whatever the output is (for echoing input).
     pub fn console() -> Self {
-        Writer { h: H_CONSOLE, m: Message::new(CON_WRITE) }
+        Writer { h: handle(), m: Message::new(CON_WRITE) }
     }
     pub fn flush(&mut self) {
         if self.m.len > 0 {
             let r = call(self.h, &mut self.m);
             let r = if is_err(r) { r } else { self.m.label };
-            if is_err(r) && self.h != H_CONSOLE {
+            if is_err(r) && self.h != handle() {
                 let _ = OUTPUT_ERR.compare_exchange(0, r, Ordering::Relaxed, Ordering::Relaxed);
             }
             self.m = Message::new(CON_WRITE);

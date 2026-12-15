@@ -7,10 +7,13 @@
 //! - `crash`: fault;
 //! - `sleep <ms>`: sleep, then end;
 //! - `forever`: sleep until killed; `spin`: run until killed;
-//! - `handles`: list the handles it was given;
+//! - `handles`: list the handles it was given (slot, name, kind and
+//!   protocol);
+//! - `find <name>`: say which slot its handle called name is in;
 //! - `power`: try to reboot through its console handle (it has no right to);
 //! - `spawn`: try to spawn a task (it has no right to);
-//! - `shm [write|unmap]`: map the memory object in slot `H_ARG_NAMES + 1`,
+//! - `shm [write|unmap]`: map the memory object glaze passed first
+//!   (`arg1`),
 //!   check glaze's pattern in it, then write to it (with `write`: a mark in
 //!   the second word of each page; without: anywhere, which faults if the
 //!   handle lacks `R_MEM_WRITE`; with `unmap`: unmap it and read it, which
@@ -47,7 +50,7 @@
 //!   `try_reserve` (refused), then with `vec!` (which panics);
 //! - anything else: echo it.
 //!
-//! What it prints goes to the console handle in slot `H_ARG_CONSOLE`.
+//! What it prints goes to its handle called `console`.
 #![no_std]
 #![no_main]
 
@@ -56,12 +59,11 @@ use ulib::*;
 ulib::entry!(main);
 
 fn main() {
-    console::set_output(H_ARG_CONSOLE);
     // My output may be a pipe (`run hello | upper`): it takes text only in
     // a session of my own, which joins the stream my spawner opened.
     let mut hi = HandleInfo::default();
-    if handle_info(H_ARG_CONSOLE, &mut hi) == 0 && hi.protocol.starts_with(b"pipe\0") {
-        simple(H_ARG_CONSOLE, PIPE_OPEN, &[]);
+    if handle_info(console::handle(), &mut hi) == 0 && hi.protocol.starts_with(b"pipe\0") {
+        simple(console::handle(), PIPE_OPEN, &[]);
     }
     let mut buf = [0u8; ARGS_MAX];
     let args = task_args(&mut buf);
@@ -111,6 +113,15 @@ fn main() {
             rng(h, n, at, num(words.next()));
         }
         Some("handles") => handles(),
+        Some("find") => {
+            let name = words.next().unwrap_or("");
+            let r = syscall(SYS_HANDLE_FIND, handle_name(name), 0);
+            if is_err(r) {
+                println!("hello: find '{}': {}", name, err_name(r));
+            } else {
+                println!("hello: find '{}': slot {}", name, r);
+            }
+        }
         Some("shm") => shm(words),
         Some("hoard") => {
             let mut hs = [0u64; 2 * MEM_OBJECTS];
@@ -130,7 +141,7 @@ fn main() {
         }
         Some("power") => {
             let mut m = Message::new(CON_REBOOT);
-            let r = call(H_ARG_CONSOLE, &mut m);
+            let r = call(console::handle(), &mut m);
             println!("hello: reboot through my console handle: {}", err_name(r));
         }
         Some("spawn") => {
@@ -251,7 +262,8 @@ fn handles() {
         }
         let n = hi.protocol.iter().position(|&c| c == 0).unwrap_or(16);
         let proto = core::str::from_utf8(&hi.protocol[..n]).unwrap_or("?");
-        print!(" {}={} {}", h, handle_kind_name(hi.kind), proto);
+        let name = if hi.name == 0 { "-" } else { handle_name_str(&hi.name) };
+        print!(" {}:{}={} {}", h, name, handle_kind_name(hi.kind), proto);
     }
     println!();
 }
@@ -259,7 +271,7 @@ fn handles() {
 fn lookup(name: &str, text: &str) {
     let mut m = Message::new(NAMES_LOOKUP);
     m.set_bytes(name.as_bytes());
-    let r = call(H_ARG_NAMES, &mut m);
+    let r = call(handle("names"), &mut m);
     let r = if is_err(r) { r } else { m.label };
     if is_err(r) {
         println!("hello: lookup '{}': {}", name, err_name(r));
@@ -274,7 +286,7 @@ fn lookup(name: &str, text: &str) {
     let r = if pipe {
         // Wire it to my console, then stream the line through it.
         let mut m = Message::new(PIPE_CONNECT);
-        m.handles[0] = H_ARG_CONSOLE as u32;
+        m.handles[0] = console::handle() as u32;
         let r = call(h, &mut m);
         let mut r = if is_err(r) { r } else { m.label };
         if !is_err(r) {
@@ -306,7 +318,7 @@ fn simple(h: u64, label: u64, data: &[u8]) -> u64 {
 
 fn shm<'a>(mut words: impl Iterator<Item = &'a str>) {
     let how = words.next();
-    let h = H_ARG_NAMES + 1;
+    let h = handle("arg1");
     let mut hi = HandleInfo::default();
     if handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_MEMORY {
         return println!("hello: shm: no memory handle in slot {}", h);

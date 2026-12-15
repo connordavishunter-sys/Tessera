@@ -38,15 +38,19 @@ fn on_disk() -> bool {
     ON_DISK.load(Relaxed)
 }
 
-/// The disk fs's drivers, the one it prefers first: each handle, and what
-/// its disk is called.
-const DISKS: [(u64, &str); 2] = [(H_FS_VBLK, "virtio disk"), (H_FS_BLOCK, "NVMe disk")];
-/// Which of `DISKS` the device is (the fs server's is `H_FS_BLOCK`).
+/// The disk fs's drivers, the one it prefers first: each handle's name,
+/// and what its disk is called.
+const DISKS: [(&str, &str); 2] = [("vblk", "virtio disk"), ("nvme", "NVMe disk")];
+/// The handles to `DISKS`, and the fs server's to the ramdisk (`block`),
+/// found when it starts.
+static DISK_HANDLES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static RAMDISK: AtomicU64 = AtomicU64::new(0);
+/// Which of `DISKS` the device is.
 static DISK: AtomicU64 = AtomicU64::new(1);
 
 /// The device's handle.
 fn dev_handle() -> u64 {
-    if on_disk() { DISKS[DISK.load(Relaxed) as usize].0 } else { H_FS_BLOCK }
+    if on_disk() { DISK_HANDLES[DISK.load(Relaxed) as usize].load(Relaxed) } else { RAMDISK.load(Relaxed) }
 }
 
 fn disk_name() -> &'static str {
@@ -309,10 +313,13 @@ struct Fs {
 }
 
 fn main() {
-    console::set_output(H_FS_CONSOLE);
     let mut ti = TaskInfo::default();
     task_info(TASK_SELF, &mut ti);
     ON_DISK.store(ti.name.starts_with(b"diskfs"), Relaxed);
+    RAMDISK.store(handle("block"), Relaxed);
+    for (h, (name, _)) in DISK_HANDLES.iter().zip(DISKS) {
+        h.store(handle(name), Relaxed);
+    }
     let pages = core::mem::size_of::<Volume>().div_ceil(4096) as u64;
     let va = mem_alloc(pages);
     if is_err(va) {
@@ -327,7 +334,7 @@ fn main() {
     fs.mount();
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }
@@ -519,7 +526,7 @@ impl Fs {
                     vol.truncate(&mut d, target, 0)?;
                 }
                 let rights = R_CALL | R_GRANT | if rw { R_FS_WRITE } else { 0 };
-                let h = handle_mint(H_SERVICE, rights, target as u64);
+                let h = handle_mint(service(), rights, target as u64);
                 if is_err(h) {
                     return Err(h);
                 }

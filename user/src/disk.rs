@@ -521,7 +521,7 @@ fn lend(lent: &mut [Lent; MAX_LENT], badge: u64, h: u64) -> u64 {
     blocks
 }
 
-/// Print the one line at boot, then serve `PROTO_DISK` on `H_SERVICE` for
+/// Print the one line at boot, then serve `PROTO_DISK` on `service()` for
 /// good.
 pub fn serve<D: Device>(mut state: State<D>) -> ! {
     let mut line = Line::new();
@@ -531,7 +531,7 @@ pub fn serve<D: Device>(mut state: State<D>) -> ! {
     let mut lent = [Lent::NONE; MAX_LENT];
     let mut m = Message::new(0);
     loop {
-        let r = recv(H_SERVICE, &mut m);
+        let r = recv(service(), &mut m);
         if is_err(r) {
             continue;
         }

@@ -10,29 +10,12 @@ use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, AR
 
 pub const MAX_TASKS: usize = 35;
 
-// Where the boot tasks go in the task table. Only the kernel knows these:
-// tasks reach each other through handles, never by task id.
-// The boot tasks are the drivers and servers, and init, which starts the
-// rest (glaze among them) from the initial ramdisk.
-pub const TID_CONSOLE: usize = 1;
-pub const TID_EDU: usize = 2;
-pub const TID_XHCI: usize = 3;
-pub const TID_ACPI: usize = 4;
-pub const TID_RAMDISK: usize = 5;
-pub const TID_FS: usize = 6;
-pub const TID_NVME: usize = 7;
-pub const TID_NAMES: usize = 8;
-pub const TID_INIT: usize = 9;
-/// The disk fs: the fs program again, with its volume on the disk's kiln
-/// partition.
-pub const TID_DISKFS: usize = 10;
-/// The virtio entropy driver.
-pub const TID_RNG: usize = 11;
-/// The virtio block driver.
-pub const TID_VBLK: usize = 12;
+// The boot tasks are tasks 1 to `boot::BOOT_TASKS`, in the order the boot
+// manifest (boot.rs) lists them. Only the kernel knows the numbers: tasks
+// reach each other through handles, never by task id.
 /// Slots from here on are for spawned tasks. (A boot task's slot is never
 /// given to one, even if it couldn't be restarted: its endpoints name it.)
-pub const FIRST_SPAWNED: usize = 13;
+pub const FIRST_SPAWNED: usize = crate::boot::BOOT_TASKS + 1;
 /// `Task::target` when the task waits on nobody in particular.
 pub const NOBODY: u64 = u64::MAX;
 const KSTACK_SIZE: usize = arch::KSTACK_SIZE;
@@ -515,7 +498,7 @@ pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64
             0 => Handle::FREE,
             h => {
                 let hd = k().tasks[parent].handles[h as usize];
-                Handle { state: 0, rights: hd.rights & !a.strip[i], ..hd }
+                Handle { state: 0, rights: hd.rights & !a.strip[i], name: a.names[i], ..hd }
             }
         };
         k().tasks[tid].spawn_handles[i] = given;
@@ -583,65 +566,46 @@ pub fn init(bi: &BootInfo) {
     k().fb = (bi.fb.size != 0).then_some(bi.fb);
     k().initrd = initrd(bi);
     spawn_idle();
-    // The console: a driver (the framebuffer, the PS/2 keyboard).
-    load_task(TID_CONSOLE, "console", module(bi, "console"), true, false, true);
-    // They are announced a few to a line (`ps` has the details).
-    // Those kiln.kconfig turns off aren't loaded (or looked for): calls to
+    // The boot tasks, a line of the boot log at a time (`ps` has the
+    // details). Those that are off aren't loaded (or looked for): calls to
     // their endpoints get E_DEAD.
-    // The drivers for PCI and ACPI devices run only on a real (or emulated)
-    // machine: user mode (arch/um) has none of those devices.
-    use abi::config as c;
-    let (prog_acpi, prog_edu, prog_nvme, prog_rng, prog_vblk, prog_xhci) = match arch::BARE_METAL {
-        true => (c::PROG_ACPI, c::PROG_EDU, c::PROG_NVME, c::PROG_RNG, c::PROG_VBLK, c::PROG_XHCI),
-        false => (false, false, false, false, false, false),
-    };
-    // The edu driver: PCI only, no I/O ports or ISA IRQs.
-    if prog_edu {
-        load_task(TID_EDU, "edu", module(bi, "edu"), false, true, true);
+    use crate::boot::BOOT;
+    for line in 1..=2 {
+        for (i, b) in BOOT.iter().enumerate().filter(|(_, b)| b.line == line && b.on) {
+            let tid = i + 1;
+            k().tasks[tid].acpi = b.acpi;
+            k().tasks[tid].may_spawn = b.spawn;
+            load_task(tid, b.name, module(bi, b.program), b.driver, b.pci, true);
+        }
+        announce(line);
     }
-    // The USB driver: PCI only; it types into the console through IPC.
-    if prog_xhci {
-        load_task(TID_XHCI, "xhci", module(bi, "xhci"), false, true, true);
-    }
-    if prog_acpi {
-        k().tasks[TID_ACPI].acpi = true;
-        load_task(TID_ACPI, "acpi", module(bi, "acpi"), false, false, true);
-    }
-    // The virtio entropy driver: PCI only.
-    if prog_rng {
-        load_task(TID_RNG, "rng", module(bi, "rng"), false, true, true);
-    }
-    announce("1-4, 11", &[TID_CONSOLE, TID_EDU, TID_XHCI, TID_ACPI, TID_RNG]);
-    // The file system: a ramdisk holding the bytes, and the fs server,
-    // which keeps its log there. Neither is a driver.
-    load_task(TID_RAMDISK, "ramdisk", module(bi, "ramdisk"), false, false, true);
-    load_task(TID_FS, "fs", module(bi, "fs"), false, false, true);
-    // The disk drivers: PCI only.
-    if prog_nvme {
-        load_task(TID_NVME, "nvme", module(bi, "nvme"), false, true, true);
-    }
-    if prog_vblk {
-        load_task(TID_VBLK, "vblk", module(bi, "vblk"), false, true, true);
-    }
-    // The name server, and init, which starts the services the initial
-    // ramdisk lists, glaze among them (so it may spawn tasks, and may let
-    // what it starts spawn).
-    load_task(TID_NAMES, "names", module(bi, "names"), false, false, true);
-    k().tasks[TID_INIT].may_spawn = true;
-    load_task(TID_INIT, "init", module(bi, "init"), false, false, true);
-    // The disk fs: the same program as the fs server, on the kiln
-    // partition of a disk one of the drivers has.
-    if prog_nvme || prog_vblk {
-        load_task(TID_DISKFS, "diskfs", module(bi, "fs"), false, false, true);
-    }
-    announce("5-10, 12", &[TID_RAMDISK, TID_FS, TID_NVME, TID_NAMES, TID_INIT, TID_DISKFS, TID_VBLK]);
 }
 
-/// One line for boot tasks `tids` (those loaded), called `which`: the boot
-/// log must fit a small screen.
-fn announce(which: &str, tids: &[usize]) {
-    kinfo_print!("kiln: started tasks {}", which);
-    for &tid in tids.iter().filter(|&&t| k().tasks[t].state != State::Free) {
+/// The boot log line for the boot tasks on line `line`: their numbers (all
+/// of them, as ranges), then the name and base of each one loaded.
+fn announce(line: u8) {
+    use crate::boot::BOOT;
+    let on_line = |tid: usize| tid >= 1 && tid <= BOOT.len() && BOOT[tid - 1].line == line;
+    kinfo_print!("kiln: started tasks ");
+    let mut first = true;
+    let mut tid = 1;
+    while tid <= BOOT.len() {
+        if !on_line(tid) {
+            tid += 1;
+            continue;
+        }
+        let mut last = tid;
+        while on_line(last + 1) {
+            last += 1;
+        }
+        kinfo_print!("{}{}", if first { "" } else { ", " }, tid);
+        if last > tid {
+            kinfo_print!("-{}", last);
+        }
+        first = false;
+        tid = last + 1;
+    }
+    for tid in (1..=BOOT.len()).filter(|&t| on_line(t) && k().tasks[t].state != State::Free) {
         kinfo_print!(" '{}' at {:#x}", name(tid), k().tasks[tid].base);
     }
     kinfo!();
