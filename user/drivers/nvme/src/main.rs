@@ -6,7 +6,7 @@
 //! It writes nowhere else, three times over: `ulib_disk` writes only the
 //! kiln partition, through the PART labels, which are refused past its end;
 //! every command goes through `submit`, which refuses anything
-//! `abi::nvme::allowed` doesn't let through (Identify, the number of queues,
+//! `hw::nvme::allowed` doesn't let through (Identify, the number of queues,
 //! creating and deleting I/O queues, Read, and Write inside the partition's
 //! blocks, which it is given as the only writable range); and the one place
 //! that builds a Write is `transfer`. A disk without a kiln partition is
@@ -18,8 +18,8 @@
 #![no_std]
 #![no_main]
 
-use abi::nvme::*;
-use abi::pci::*;
+use hw::nvme::*;
+use hw::pci::*;
 use core::fmt::Write;
 use core::sync::atomic::{Ordering, fence};
 use ulib_disk::{Device, Disk, Line, NO_DEVICE, Page, Range, Size, State, serve, until};

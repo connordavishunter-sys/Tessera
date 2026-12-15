@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use abi::pci::*;
+use hw::pci::*;
 use core::fmt::Write;
 use ulib::*;
 

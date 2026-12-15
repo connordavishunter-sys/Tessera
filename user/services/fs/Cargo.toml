@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [dependencies]
+storage.workspace = true
 abi.workspace = true
 ulib.workspace = true
 

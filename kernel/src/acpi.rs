@@ -1,12 +1,12 @@
 //! The static ACPI tables the kernel uses, found from the RSDP the loader
 //! passes: the MADT (I/O APICs and ISA IRQ routing), the FADT (PM timer,
 //! reset register, PM1 control), the MCFG (PCI configuration space, for
-//! later) and the HPET table (logged only). The parsing is `abi::acpi`'s;
+//! later) and the HPET table (logged only). The parsing is `hw::acpi`'s;
 //! this module only reads the tables from physical memory and keeps what
 //! they say. Nothing here runs AML: that is for a user-space server.
 
 use crate::KCell;
-use abi::acpi::{self, Fadt, Madt, Mcfg};
+use hw::acpi::{self, Fadt, Madt, Mcfg};
 use abi::PHYS_MAP_SIZE;
 use crate::arch::PHYS_OFFSET;
 
@@ -116,7 +116,7 @@ pub fn init(rsdp_pa: u64) {
 }
 
 fn log(a: &Acpi) {
-    use abi::acpi::{Polarity, Trigger};
+    use hw::acpi::{Polarity, Trigger};
     match &a.madt {
         Some(m) => {
             kinfo_print!("kiln: ACPI MADT: {} CPUs", m.cpus);

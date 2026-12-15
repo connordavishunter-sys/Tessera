@@ -1,12 +1,11 @@
 //! Host side of KX, the kiln executable format: writing images, converting
 //! static position-independent ELF executables to KX (`elf2kx`), and
 //! describing images (`kxinfo`). The format itself, and the validation the
-//! kernel runs, are in `abi::kx`; everything written here is checked by it.
+//! kernel runs, are in `format`; everything written here is checked by it.
 
-use abi::kx::{self, Error as KxError};
+use crate::format::{self as kx, Error as KxError};
+use crate::format::*;
 
-/// The format itself, re-exported so tools and tests need one name.
-pub use abi::kx::*;
 use std::fmt::Write as _;
 
 // ---------------------------------------------------------------------------

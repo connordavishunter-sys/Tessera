@@ -74,6 +74,11 @@ optional.
   `lib/`: the file-system format (`fs.rs`), `kx`, the calendar (`time`),
   `heap`, `gpt`, and the device register layouts (`nvme`, `virtio`, `pci`,
   `acpi`). A file-system change then no longer looks like an ABI change.
+  *Done:* `lib/kx`, `lib/storage` (fs and gpt), `lib/calendar`, `lib/heap`
+  and `lib/hw` (pci, nvme, virtio, acpi, clock), each with its host tests.
+  `abi` keeps what system calls and protocols carry, including `PciInfo`
+  and the fs protocol's `Stat`; `hw::pci` and `storage::fs` re-export it.
+  `tools/kx` is now the `kx-tools` package (its binaries keep their names).
 - **R6. The test harness as a package.** `tools/qemu_test.py` is 2,860
   lines. `tools/ktest/` gets a QEMU-session module, a file per area (boot,
   IPC, fs, drivers, time, wasm) and one assertion helper (no more passing

@@ -1,0 +1,8 @@
+[package]
+name = "storage"
+version = "0.1.0"
+edition = "2024"
+description = "kiln's on-disk formats: the file system and GPT"
+
+[dependencies]
+abi = { path = "../../abi" }

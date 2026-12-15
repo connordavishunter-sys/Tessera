@@ -7,7 +7,7 @@
 //! device also interrupts, and the report counts those interrupts.
 //!
 //! It writes only the kiln data partition: `ulib_disk` asks for nothing
-//! else, and `transfer` refuses any request `abi::virtio::blk_allowed`
+//! else, and `transfer` refuses any request `hw::virtio::blk_allowed`
 //! doesn't let through (reads, the serial number, a flush, and writes
 //! inside the partition's sectors). A write is followed by a flush when
 //! the device has a write cache, so it is on the medium when the reply
@@ -15,8 +15,8 @@
 #![no_std]
 #![no_main]
 
-use abi::pci::{DmaBuf, ShowBdf};
-use abi::virtio::*;
+use hw::pci::{DmaBuf, ShowBdf};
+use hw::virtio::*;
 use core::fmt::Write;
 use ulib_disk::{self as disk, Disk, Line, NO_DEVICE, Page, Range, Size, serve, until};
 use ulib_virtio::{Buf, Device, Queue, find};

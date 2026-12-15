@@ -1,8 +1,8 @@
-//! abi::acpi on static tables copied from a real machine (tests/acpi/: a
+//! hw::acpi on static tables copied from a real machine (tests/acpi/: a
 //! Lenovo laptop with an i9-13900H; the values below are what Linux logs for
 //! it), plus damaged and hand-built tables.
 
-use abi::acpi::*;
+use hw::acpi::*;
 
 fn table(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/acpi/{name}", env!("CARGO_MANIFEST_DIR"));

@@ -1,10 +1,10 @@
-//! abi::pci: BAR decoding, the capability walk and MSI-X, on the
+//! hw::pci: BAR decoding, the capability walk and MSI-X, on the
 //! configuration space of the development laptop's xHCI controller
 //! (tests/pci/: Intel 8086:51ed at 00:14.0, as Linux left it) and NVMe
 //! drive (Samsung 144d:a80a; only the first 256 bytes, so no serial number
 //! from the extended capabilities), and on made-up devices.
 
-use abi::pci::*;
+use hw::pci::*;
 
 fn config(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/pci/{name}", env!("CARGO_MANIFEST_DIR"));

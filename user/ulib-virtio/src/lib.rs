@@ -1,6 +1,6 @@
 //! virtio drivers' common part: finding a modern virtio PCI device, setting
 //! it up (reset, feature negotiation, its interrupt) and its split
-//! virtqueues. The layouts and the arithmetic are `abi::virtio`.
+//! virtqueues. The layouts and the arithmetic are `hw::virtio`.
 //!
 //! A driver:
 //! 1. `find(TYPE_...)` for the device, then `Device::open`: claims it, maps
@@ -13,7 +13,7 @@
 //!    memory), `Queue::notify`, and on its interrupt `Queue::take` what the
 //!    device has finished.
 //!
-//! The rings are in memory from `dma_alloc`, kept by `abi::virtio::Ring`
+//! The rings are in memory from `dma_alloc`, kept by `hw::virtio::Ring`
 //! with volatile accesses; x86 doesn't reorder stores with stores or loads
 //! with loads, so compiler fences keep the order the spec asks for
 //! (descriptors, then the ring entry, then the index), and a full fence
@@ -21,9 +21,9 @@
 #![no_std]
 
 use ulib::*;
-use abi::pci::*;
-use abi::virtio::*;
-pub use abi::virtio::{Buf, Ring};
+use hw::pci::*;
+use hw::virtio::*;
+pub use hw::virtio::{Buf, Ring};
 use core::sync::atomic::{Ordering, fence};
 
 fn rd8(a: u64) -> u8 {
@@ -286,7 +286,7 @@ impl Device {
     }
 }
 
-/// A split virtqueue: its rings (`abi::virtio::Ring`), and where to
+/// A split virtqueue: its rings (`hw::virtio::Ring`), and where to
 /// notify the device.
 pub struct Queue {
     pub index: u16,

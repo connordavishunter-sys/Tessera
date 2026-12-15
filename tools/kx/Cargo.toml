@@ -1,8 +1,10 @@
 [package]
-name = "kx"
+name = "kx-tools"
 version = "0.1.0"
 edition = "2024"
-description = "Host tools for KX, the kiln executable format: elf2kx and kxinfo"
+description = "Host tools: elf2kx and kxinfo (KX images, lib/kx) and mkvol (file-system volumes, lib/storage)"
 
 [dependencies]
-abi = { path = "../../abi" }
+kx = { workspace = true, features = ["std"] }
+storage.workspace = true
+abi.workspace = true

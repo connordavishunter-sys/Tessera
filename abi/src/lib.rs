@@ -9,16 +9,8 @@
 pub mod config {
     include!(concat!(env!("OUT_DIR"), "/config.rs"));
 }
-pub mod acpi;
-pub mod pci;
-pub mod clock;
-pub mod time;
-pub mod kx;
 pub mod fs;
-pub mod gpt;
-pub mod heap;
-pub mod nvme;
-pub mod virtio;
+pub mod pci;
 pub mod proto;
 
 pub use proto::{
@@ -550,7 +542,7 @@ pub struct SysInfo {
     pub mem_objects: u64,
     pub mem_pages: u64,
     /// What the CMOS real-time clock said at boot, in seconds since 1970
-    /// (`time::rtc_secs`), and the uptime in ns when it said it (0: no
+    /// (`calendar::rtc_secs`), and the uptime in ns when it said it (0: no
     /// clock). The time service counts on from there.
     pub rtc_secs: i64,
     pub rtc_ns: u64,

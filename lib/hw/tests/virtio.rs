@@ -1,8 +1,8 @@
-//! abi::virtio: the device types behind PCI IDs, the capability walk (on a
+//! hw::virtio: the device types behind PCI IDs, the capability walk (on a
 //! configuration space laid out as QEMU's virtio-rng-pci has it), feature
 //! negotiation, split ring layouts and index arithmetic.
 
-use abi::virtio::*;
+use hw::virtio::*;
 
 /// A configuration space with the capability list QEMU gives a modern
 /// virtio PCI device: MSI-X at 0x98, then vendor-specific capabilities at

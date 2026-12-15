@@ -1,4 +1,4 @@
-//! The global allocator: `abi::heap` over `mem_alloc`, so every program can
+//! The global allocator: `heap` (the crate) over `mem_alloc`, so every program can
 //! use `alloc` (`ulib::alloc::vec::Vec`, `Box`, `String`, `BTreeMap`...).
 //!
 //! The heap takes memory from the kernel 64 KiB or more at a time, and
@@ -13,8 +13,8 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
-use abi::heap::Heap;
-pub use abi::heap::Stats;
+use ::heap::Heap;
+pub use ::heap::Stats;
 
 struct Global(UnsafeCell<Heap>);
 

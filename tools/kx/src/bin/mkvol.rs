@@ -1,4 +1,4 @@
-//! mkvol: build a kiln file system volume (abi::fs) from host files, as
+//! mkvol: build a kiln file system volume (storage::fs) from host files, as
 //! the initial ramdisk the loader hands the kernel.
 //!
 //!   mkvol -o initrd.img [--size BYTES] <host-file>=</path/in/volume>...
@@ -10,7 +10,7 @@
 //! (the free segments); the ramdisk starts zeroed, so it holds the same
 //! volume.
 
-use abi::fs::{BLOCK, Block, Disk, KIND_DIR, KIND_FILE, ROOT, Volume};
+use storage::fs::{BLOCK, Block, Disk, KIND_DIR, KIND_FILE, ROOT, Volume};
 use std::alloc::{Layout, alloc_zeroed};
 
 struct MemDisk(Vec<Block>);

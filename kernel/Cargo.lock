@@ -10,6 +10,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "calendar"
+version = "0.1.0"
+
+[[package]]
+name = "hw"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "kconfig"
 version = "0.1.0"
 
@@ -18,8 +29,15 @@ name = "kiln"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "calendar",
+ "hw",
+ "kx",
  "libc",
 ]
+
+[[package]]
+name = "kx"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

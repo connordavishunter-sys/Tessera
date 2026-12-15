@@ -1,6 +1,6 @@
-//! abi::clock: the TSC frequency from CPUID leaves 0x15 and 0x16.
+//! hw::clock: the TSC frequency from CPUID leaves 0x15 and 0x16.
 
-use abi::clock::{TscSource, tsc_hz_from_cpuid};
+use hw::clock::{TscSource, tsc_hz_from_cpuid};
 
 #[test]
 fn crystal_and_ratio() {

@@ -1,10 +1,10 @@
-//! abi::heap: the allocator ulib makes global, against memory from a pretend
+//! heap: the allocator ulib makes global, against memory from a pretend
 //! system: classes and alignment, page runs that split and join again, a
 //! system that hands out chunks with gaps between them (other users of
 //! `mem_alloc`) or runs out, and thousands of random allocations checked
 //! against each other's contents.
 
-use abi::heap::*;
+use ::heap::*;
 
 /// Page-aligned memory the heap grows into: `grow` hands out the next
 /// pages, leaving `gap` pages between chunks, until `limit` pages are gone.

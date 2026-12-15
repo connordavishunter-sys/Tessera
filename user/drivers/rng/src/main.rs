@@ -13,8 +13,8 @@
 #![no_std]
 #![no_main]
 
-use abi::pci::{DmaBuf, ShowBdf};
-use abi::virtio::{TYPE_RNG, UsedElem};
+use hw::pci::{DmaBuf, ShowBdf};
+use hw::virtio::{TYPE_RNG, UsedElem};
 use core::fmt::Write;
 use ulib_virtio::{Buf, Device, Queue, find};
 use ulib::*;

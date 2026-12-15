@@ -1,4 +1,4 @@
-//! Tests for KX: the validator in `abi::kx` (one case per check, and a fuzz
+//! Tests for KX: the validator in `kx` (one case per check, and a fuzz
 //! test), and `elf2kx` on kiln's real programs (built by `make kx`).
 
 use kx::{Error, Image, Manifest, ProtocolDef, SegmentData, Table};

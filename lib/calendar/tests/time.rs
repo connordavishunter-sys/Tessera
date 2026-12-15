@@ -1,9 +1,9 @@
-//! abi::time: seconds since 1970 to dates (BC and AD) and back, and the
+//! calendar: seconds since 1970 to dates (BC and AD) and back, and the
 //! CMOS clock's registers. Expected values from Python's datetime, shifted
 //! by whole 400-year cycles (146097 days, a whole number of weeks) where
 //! the year is past its range.
 
-use abi::time::*;
+use calendar::*;
 
 fn show(t: i64) -> String {
     Date(t).to_string()

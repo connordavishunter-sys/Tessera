@@ -9,5 +9,7 @@ test = false
 doctest = false
 
 [dependencies]
+storage.workspace = true
+hw.workspace = true
 abi.workspace = true
 ulib.workspace = true

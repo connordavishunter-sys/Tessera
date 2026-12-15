@@ -1,4 +1,4 @@
-//! The fs server: the kiln file system (`abi::fs`), served over `proto::fs::PROTOCOL`,
+//! The fs server: the kiln file system (`storage::fs`), served over `proto::fs::PROTOCOL`,
 //! with its log on the ramdisk (`proto::block::PROTOCOL`). The same program runs a
 //! second time as `diskfs`, with its log on a disk's kiln data partition
 //! (a disk driver's `proto::disk::PROTOCOL` PART labels), where it survives a
@@ -25,7 +25,7 @@
 #![no_std]
 #![no_main]
 
-use abi::fs::{self, BLOCK, Block, Disk, Info, Volume, KIND_DIR, KIND_FILE, PIECE};
+use storage::fs::{self, BLOCK, Block, Disk, Info, Volume, KIND_DIR, KIND_FILE, PIECE};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use ulib::*;
 

@@ -2,7 +2,7 @@
 //! ramdisk) and holds the files it was given; and the ABI's spawn and name
 //! server helpers.
 
-use abi::fs::*;
+use storage::fs::*;
 use std::alloc::{Layout, alloc_zeroed};
 use std::process::Command;
 

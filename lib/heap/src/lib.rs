@@ -21,6 +21,7 @@
 //!
 //! Pages carved into small blocks stay with their class. Nothing goes back
 //! to the kernel: a task's memory is freed when it ends.
+#![no_std]
 
 use core::ptr::null_mut;
 

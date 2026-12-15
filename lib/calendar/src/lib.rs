@@ -8,6 +8,7 @@
 //! people write them: 1 BC is followed by 1 AD, with no year 0 between
 //! (astronomical year 0 is 1 BC, -1 is 2 BC, and so on). Leap seconds are
 //! left out, as in Unix time.
+#![no_std]
 
 use core::fmt;
 

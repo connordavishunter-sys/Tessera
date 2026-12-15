@@ -15,11 +15,16 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "hw",
  "ulib",
 ]
 
 [[package]]
 name = "build-support"
+version = "0.1.0"
+
+[[package]]
+name = "calendar"
 version = "0.1.0"
 
 [[package]]
@@ -37,6 +42,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "hw",
  "ulib",
 ]
 
@@ -55,6 +61,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "storage",
  "ulib",
 ]
 
@@ -64,8 +71,13 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "hw",
  "ulib",
 ]
+
+[[package]]
+name = "heap"
+version = "0.1.0"
 
 [[package]]
 name = "hello"
@@ -74,6 +86,14 @@ dependencies = [
  "abi",
  "build-support",
  "ulib",
+]
+
+[[package]]
+name = "hw"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "storage",
 ]
 
 [[package]]
@@ -93,7 +113,16 @@ version = "0.1.0"
 name = "kx"
 version = "0.1.0"
 dependencies = [
+ "kx",
+]
+
+[[package]]
+name = "kx-tools"
+version = "0.1.0"
+dependencies = [
  "abi",
+ "kx",
+ "storage",
 ]
 
 [[package]]
@@ -111,6 +140,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "hw",
  "ulib",
  "ulib-disk",
 ]
@@ -139,8 +169,16 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "hw",
  "ulib",
  "ulib-virtio",
+]
+
+[[package]]
+name = "storage"
+version = "0.1.0"
+dependencies = [
+ "abi",
 ]
 
 [[package]]
@@ -149,6 +187,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "calendar",
  "ulib",
 ]
 
@@ -157,6 +196,8 @@ name = "ulib"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "heap",
+ "hw",
 ]
 
 [[package]]
@@ -164,6 +205,8 @@ name = "ulib-disk"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "hw",
+ "storage",
  "ulib",
 ]
 
@@ -172,6 +215,7 @@ name = "ulib-virtio"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "hw",
  "ulib",
 ]
 
@@ -181,6 +225,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "hw",
  "ulib",
  "ulib-disk",
  "ulib-virtio",
@@ -201,5 +246,6 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "hw",
  "ulib",
 ]

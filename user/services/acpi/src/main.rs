@@ -706,13 +706,13 @@ fn check(out: &mut Line) -> bool {
         want(out, format_args!("port {:#x}", port), port_io(port, 1, false, 0), E_PERM);
     }
     // A device a driver claimed: its registers (BAR) and its configuration.
-    let mut info = abi::pci::PciInfo::default();
+    let mut info = hw::pci::PciInfo::default();
     let mut i = 0;
     while pci_info(i, &mut info) == 0 {
         if info.owner != 0 {
             let r = pci_addr_config(info.bdf, 4, 2, true, 0); // command: would stop the device
             want(out, format_args!("{:04x}:{:04x}'s config", info.vendor, info.device), r, E_PERM);
-            if let Some(b) = info.bars.iter().find(|b| b.kind == abi::pci::BAR_MEM && b.size != 0) {
+            if let Some(b) = info.bars.iter().find(|b| b.kind == hw::pci::BAR_MEM && b.size != 0) {
                 want(out, format_args!("its BAR"), phys_map(b.base, 4096), E_PERM);
             }
             break;

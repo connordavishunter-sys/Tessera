@@ -3,7 +3,7 @@
 use crate::*;
 
 pub(crate) fn pci<'a>(mut parts: impl Iterator<Item = &'a str>) {
-    use abi::pci::*;
+    use hw::pci::*;
     if parts.next() == Some("claim") {
         let n = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         println!("pci claim {}: {}", n, err_name(pci_claim(n)));

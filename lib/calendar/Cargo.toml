@@ -1,0 +1,7 @@
+[package]
+name = "calendar"
+version = "0.1.0"
+edition = "2024"
+description = "Seconds since 1970 to dates and back, BC and AD; the CMOS clock's registers"
+
+[dependencies]

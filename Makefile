@@ -146,7 +146,7 @@ FORCE:
 # The user programs are static position-independent executables, which
 # elf2kx (tools/kx) converts to the KX images the loader hands the kernel.
 kx-tools:
-	cargo build --release -p kx
+	cargo build --release -p kx-tools
 
 user: kx-tools
 	cargo build --release --workspace

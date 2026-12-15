@@ -13,7 +13,7 @@
 
 use crate::acpi;
 use crate::arch::{self, inb, outb, outl, outw};
-use abi::acpi::{GAS_IO, GAS_MEMORY, GAS_PCI_CONFIG};
+use hw::acpi::{GAS_IO, GAS_MEMORY, GAS_PCI_CONFIG};
 
 /// Give a reset method this long to take effect before trying the next.
 const SETTLE_MS: u64 = 100;

@@ -536,7 +536,7 @@ fn pci_msi(cur: usize, index: usize, h: u64) -> u64 {
 
 fn dma_alloc(cur: usize, pages: u64, uptr: u64) -> u64 {
     // Check the destination first, so a bad pointer doesn't leak pages.
-    if !mm::user_range_ok(cur_pml4(), uptr, size_of::<abi::pci::DmaBuf>() as u64, true) {
+    if !mm::user_range_ok(cur_pml4(), uptr, size_of::<hw::pci::DmaBuf>() as u64, true) {
         return E_FAULT;
     }
     match crate::pci::dma_alloc(cur, pages) {

@@ -5,6 +5,12 @@ edition = "2024"
 
 [dependencies]
 abi = { path = "../abi" }
+kx = { path = "../lib/kx" }
+hw = { path = "../lib/hw" }
+
+# The CMOS clock is read only on a PC (arch/x86_64).
+[target.'cfg(target_os = "none")'.dependencies]
+calendar = { path = "../lib/calendar" }
 
 # User mode (arch/um) is a Linux program: libc for its system calls.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1,7 +1,7 @@
-//! abi::fs: the log-structured volume, on an in-memory disk that can "crash"
+//! storage::fs: the log-structured volume, on an in-memory disk that can "crash"
 //! (stop taking writes) after any number of blocks, and be corrupted.
 
-use abi::fs::*;
+use storage::fs::*;
 use abi::{E_EXIST, E_FULL, E_INVAL, E_NOENT, E_NOTEMPTY};
 use std::alloc::{Layout, alloc_zeroed};
 

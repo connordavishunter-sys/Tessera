@@ -272,7 +272,7 @@ pub fn now_ns() -> u64 {
 }
 
 /// The `index`th PCI device, or E_INVAL past the last one. Anyone may ask.
-pub fn pci_info(index: u64, info: &mut abi::pci::PciInfo) -> u64 {
+pub fn pci_info(index: u64, info: &mut hw::pci::PciInfo) -> u64 {
     syscall(SYS_PCI_INFO, index, info as *mut _ as u64)
 }
 
@@ -304,7 +304,7 @@ pub fn pci_msi(index: u64, h: u64) -> u64 {
 }
 
 /// `pages` of zeroed, physically contiguous memory a device can reach.
-pub fn dma_alloc(pages: u64, buf: &mut abi::pci::DmaBuf) -> u64 {
+pub fn dma_alloc(pages: u64, buf: &mut hw::pci::DmaBuf) -> u64 {
     syscall(SYS_DMA_ALLOC, pages, buf as *mut _ as u64)
 }
 

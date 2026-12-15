@@ -448,8 +448,8 @@ struct IoApic {
     inputs: u32,
 }
 
-static IOAPICS: KCell<([Option<IoApic>; abi::acpi::MAX_IOAPICS], usize)> =
-    KCell::new(([None; abi::acpi::MAX_IOAPICS], 0));
+static IOAPICS: KCell<([Option<IoApic>; hw::acpi::MAX_IOAPICS], usize)> =
+    KCell::new(([None; hw::acpi::MAX_IOAPICS], 0));
 
 fn ioapic_read(io: &IoApic, reg: u32) -> u32 {
     unsafe {
@@ -507,8 +507,8 @@ static LEVEL: KCell<u16> = KCell::new(0);
 /// stays raised until its driver has serviced the device, so the kernel
 /// masks it when it fires (`irq_mask`) and the driver lets it through
 /// again with `irq_done` once it has.
-fn ioapic_route(irq: u8, r: abi::acpi::IsaRoute) -> bool {
-    use abi::acpi::{Polarity, Trigger};
+fn ioapic_route(irq: u8, r: hw::acpi::IsaRoute) -> bool {
+    use hw::acpi::{Polarity, Trigger};
     let Some(io) = ioapic_for(r.gsi) else { return false };
     let low = if r.polarity == Polarity::Low { 1 << 13 } else { 0 };
     let level = if r.trigger == Trigger::Level { 1 << 15 } else { 0 };
@@ -531,7 +531,7 @@ pub fn irq_enable(irq: u8) -> bool {
     if ioapic_mode() {
         let Some(madt) = crate::acpi::madt() else { return false };
         let r = madt.isa_route(irq);
-        return r.trigger == abi::acpi::Trigger::Edge && ioapic_route(irq, r);
+        return r.trigger == hw::acpi::Trigger::Edge && ioapic_route(irq, r);
     }
     *PIC_MASK.get() &= !(1 << irq);
     pic_write_mask();
@@ -647,7 +647,7 @@ fn init_apic() {
 // ---------------------------------------------------------------------------
 
 static LAPIC_BASE: KCell<u64> = KCell::new(0);
-use abi::clock::TscSource;
+use hw::clock::TscSource;
 
 const LAPIC_EOI: u64 = 0xB0;
 const LAPIC_LVT_TIMER: u64 = 0x320;
@@ -717,7 +717,7 @@ fn timer_stop() {
     lapic_write(LAPIC_TIMER_INIT, 0);
 }
 
-/// The TSC frequency the CPU reports, if it does (see `abi::clock`).
+/// The TSC frequency the CPU reports, if it does (see `hw::clock`).
 fn tsc_hz_from_cpuid() -> Option<(u64, TscSource)> {
     use core::arch::x86_64::__cpuid;
     #[allow(unused_unsafe)]
@@ -725,7 +725,7 @@ fn tsc_hz_from_cpuid() -> Option<(u64, TscSource)> {
         let max = __cpuid(0).eax;
         let l15 = (max >= 0x15).then(|| __cpuid(0x15)).map(|r| [r.eax, r.ebx, r.ecx]);
         let l16 = (max >= 0x16).then(|| __cpuid(0x16).eax);
-        abi::clock::tsc_hz_from_cpuid(l15, l16)
+        hw::clock::tsc_hz_from_cpuid(l15, l16)
     }
 }
 
@@ -862,7 +862,7 @@ fn cmos(reg: u8) -> u8 {
 /// second, for under 2 ms); false if it never does (no clock reads 0xFF).
 fn rtc_settled() -> bool {
     let start = now_ns();
-    while cmos(abi::time::RTC_STATUS_A) & abi::time::RTC_UPDATING != 0 {
+    while cmos(calendar::RTC_STATUS_A) & calendar::RTC_UPDATING != 0 {
         if now_ns() - start > 10_000_000 {
             return false;
         }
@@ -878,12 +878,12 @@ fn init_rtc() {
         if !rtc_settled() {
             return;
         }
-        let a = abi::time::RTC_REGS.map(cmos);
+        let a = calendar::RTC_REGS.map(cmos);
         if !rtc_settled() {
             return;
         }
-        if a == abi::time::RTC_REGS.map(cmos) {
-            if let Some(secs) = abi::time::rtc_secs(a, cmos(abi::time::RTC_STATUS_B)) {
+        if a == calendar::RTC_REGS.map(cmos) {
+            if let Some(secs) = calendar::rtc_secs(a, cmos(calendar::RTC_STATUS_B)) {
                 *WALL.get() = (secs, now_ns().max(1));
             }
             return;

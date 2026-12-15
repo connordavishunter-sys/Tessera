@@ -17,7 +17,7 @@
 
 use crate::arch::{self, inl, outl};
 use crate::{KCell, acpi, mm, task};
-use abi::pci::*;
+use hw::pci::*;
 use abi::*;
 
 pub const MAX_DEVICES: usize = 64;

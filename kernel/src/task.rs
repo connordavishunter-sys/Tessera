@@ -5,7 +5,6 @@ use crate::arch::{self, TrapFrame};
 use crate::mm::{self, PAGE, PTE_U, PTE_W};
 use crate::cap::{self, Handle};
 use crate::trace;
-use abi::kx;
 use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, KLOG_IRQ, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
 pub const MAX_TASKS: usize = 35;

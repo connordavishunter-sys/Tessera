@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [dependencies]
+hw.workspace = true
 abi.workspace = true
 ulib.workspace = true
 ulib-disk.workspace = true

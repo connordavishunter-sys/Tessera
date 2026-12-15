@@ -226,7 +226,7 @@ pub mod time {
         call_in(h, &mut m, MS)?;
         Ok(Text::of(&m))
     }
-    /// Seconds since 1970 of a date (`abi::time::parse`); `E_INVAL` with
+    /// Seconds since 1970 of a date (the `calendar` crate's `parse`); `E_INVAL` with
     /// why if it isn't one.
     pub fn parse(h: u64, date: &str) -> Result<i64> {
         let mut m = request(PARSE, &[], date.as_bytes());

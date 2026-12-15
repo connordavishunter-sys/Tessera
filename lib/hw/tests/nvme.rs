@@ -1,8 +1,8 @@
-//! abi::nvme (command encoding, the whitelist and its one writable range, completions,
-//! Identify parsing) and abi::gpt (against a table made by sfdisk).
+//! hw::nvme (command encoding, the whitelist and its one writable range, completions,
+//! Identify parsing) and storage::gpt (against a table made by sfdisk).
 
-use abi::gpt::{self, Error, Header, Partition};
-use abi::nvme::*;
+use storage::gpt::{self, Error, Header, Partition};
+use hw::nvme::*;
 
 #[test]
 fn cap_and_doorbells() {

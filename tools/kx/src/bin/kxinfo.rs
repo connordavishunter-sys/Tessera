@@ -22,7 +22,7 @@ fn main() {
                 continue;
             }
         };
-        match abi::kx::validate(&bytes) {
+        match kx::validate(&bytes) {
             Ok(k) => print!("{}", kx::describe(&k)),
             Err(e) => {
                 eprintln!("kxinfo: {f}: {}", kx::error_text(e));

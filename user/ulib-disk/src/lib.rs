@@ -10,13 +10,13 @@
 //! blocks, as a `Range` the device is handed with every write. The only
 //! labels that write (the PART ones) address the partition and are refused
 //! past its end, and each device checks the range again where it builds the
-//! command (`abi::nvme::allowed`, `abi::virtio::blk_allowed`). A disk
+//! command (`hw::nvme::allowed`, `hw::virtio::blk_allowed`). A disk
 //! without a kiln partition is never written.
 #![no_std]
 
 use ulib::*;
 use abi::fs::PIECE;
-use abi::gpt::{self, Header, Partition};
+use storage::gpt::{self, Header, Partition};
 use core::fmt::Write;
 
 
@@ -400,7 +400,7 @@ pub fn report<D: Device>(state: &State<D>, mut n: usize, out: &mut Line) -> bool
             if *bdf == NO_DEVICE {
                 let _ = write!(out, "{}: {}", D::NAME, D::NONE);
             } else {
-                let _ = write!(out, "{}: {} {}: FAILED: {}", D::NAME, abi::pci::ShowBdf(*bdf), D::KIND, f.0);
+                let _ = write!(out, "{}: {} {}: FAILED: {}", D::NAME, hw::pci::ShowBdf(*bdf), D::KIND, f.0);
                 if f.1 != 0 {
                     let _ = write!(out, " ({:#x})", f.1);
                 }

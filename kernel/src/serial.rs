@@ -41,6 +41,7 @@ pub fn take_grown() -> bool {
 }
 
 /// Write the log to the UART again (for a panic).
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // the bare-metal panic handler's
 pub fn reclaim() {
     *RECLAIMED.get() = true;
 }

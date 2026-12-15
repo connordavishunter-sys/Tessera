@@ -333,15 +333,15 @@ main suite. `boot_test.py` boots copies of the ESP that have been changed:
 - `reboot`: the kernel resets through the FADT's reset register (QEMU's:
   0xF to port 0xCF9), and QEMU, run with `-no-reboot`, exits.
 
-The ACPI parsers (`abi::acpi`) also have host tests, on the MADT, FADT, MCFG
-and HPET copied from the development laptop (`tools/kx/tests/acpi/`), and
+The ACPI parsers (`hw::acpi`) also have host tests, on the MADT, FADT, MCFG
+and HPET copied from the development laptop (`lib/hw/tests/acpi/`), and
 on damaged tables: every truncation, bad checksums, entries running past the
 end. The main suite's `boot` test checks what the kernel reads from QEMU's
 tables, and `boot_log_on_screen` that the console starts by reprinting the
 kernel's log.
 
-The PCI decoding (`abi::pci`) has host tests on the development laptop's
-xHCI and NVMe configuration space (`tools/kx/tests/pci/`; the NVMe's
+The PCI decoding (`hw::pci`) has host tests on the development laptop's
+xHCI and NVMe configuration space (`lib/hw/tests/pci/`; the NVMe's
 first 256 bytes only, so no serial number from its extended capabilities)
 and on made-up BARs, MSI-X tables and broken capability lists (loops,
 pointers into the header, a device that reads all ones). The NVMe drive's
@@ -350,7 +350,7 @@ checks are the ones a driver would get read-only. In QEMU, `pci`, `edu` and `edu
 list, the edu driver's self-test, and that a driver's death turns its
 device's bus mastering and MSI off and returns its MSI slot and DMA pages.
 
-The heap (`abi::heap`) has host tests (`tools/kx/tests/heap.rs`) on memory
+The heap (the `heap` crate) has host tests (`lib/heap/tests/heap.rs`) on memory
 from a pretend system: size classes and alignment, small blocks carved in
 order and reused, page runs split from the end and joined again from
 either side, chunks that touch joining and chunks with something else's
@@ -363,7 +363,7 @@ reuses the memory. In QEMU, `heap` runs `hello heap` twice in one task
 back) and checks that the kernel gets it all back when the task ends,
 and that running out panics and ends the task with status 101.
 
-The virtio layouts (`abi::virtio`) have host tests (`tools/kx/tests/virtio.rs`):
+The virtio layouts (`hw::virtio`) have host tests (`lib/hw/tests/virtio.rs`):
 device types from modern and transitional PCI IDs, the capability walk on a
 configuration space laid out like QEMU's (the first capability of a type
 wins, one naming BAR 6 or too short is skipped, a looping list ends), each
@@ -371,7 +371,7 @@ queue's notify address and the window's end, feature negotiation (only
 VERSION_1 and what the driver asks for, never the ring features the library
 doesn't do; a legacy-only device or one that needs an IOMMU refused), ring
 layouts and their alignment for every size, and index wrap-around. The ring
-bookkeeping (`abi::virtio::Ring`) runs against a pretend device in host
+bookkeeping (`hw::virtio::Ring`) runs against a pretend device in host
 memory: 9000 rounds of batches completed in reverse (past 2^16, so the
 indexes wrap), chains of several descriptors with the right flags, every
 descriptor coming back to the free list, and a device that misbehaves (an
@@ -387,7 +387,7 @@ at once, and the 800 replies are all different and none zero (each came
 from its own buffer); `rng_restart` crashes the driver, and the restarted one resets the device,
 sets its queue up again and passes all of that again.
 
-`abi::time`'s host tests check every day from 3000 BC to 3000 AD against a
+The `calendar` crate's host tests check every day from 3000 BC to 3000 AD against a
 calendar counted one day at a time (date, weekday, leap days), known dates
 (1 January 1 AD was a Monday; 1 BC, a leap year, came just before it, with no
 year 0), the first and last second an i64 holds (292277022658 BC and
@@ -429,9 +429,9 @@ the console's ports, a device the edu driver claimed, another IRQ and a heap
 past its limit. `poweroff` checks that power-off went through the ACPI
 server, not the kernel's QEMU-only fallback.
 
-The file system's volume code (`abi::fs`) has host tests on a disk in
+The file system's volume code (`storage::fs`) has host tests on a disk in
 memory that can lose power after any number of 4 KiB block writes, so a
-run of blocks can stop part way (`tools/kx/tests/fs.rs`). The main one runs
+run of blocks can stop part way (`lib/storage/tests/fs.rs`). The main one runs
 a workload on a 1.25 MiB volume that checkpoints and cleans by itself,
 crashes it at every one of its block writes in turn (over a thousand
 points), and remounts: each time, exactly the operations that had returned
@@ -463,8 +463,8 @@ but not write the ramdisk or take its storage, that the volume outlives a
 ramdisk restart (the fs server gives it back its storage) and then an fs
 restart too, and the trace of a file write (no messages to the ramdisk).
 
-The NVMe driver's command building and GPT parsing (`abi::nvme`,
-`abi::gpt`) have host tests (`tools/kx/tests/nvme.rs`): command and
+The NVMe driver's command building and GPT parsing (`hw::nvme`,
+`storage::gpt`) have host tests (`lib/hw/tests/nvme.rs`): command and
 completion encoding, Identify data, and the whitelist, which is tried
 against every opcode on both queues (only Identify, the number of queues,
 creating and deleting I/O queues, Read, and Write get through, so Flush,
@@ -475,10 +475,10 @@ range (its first and last block, never one before or after, nor a run
 straddling either edge or wrapping past the end of the address space), only
 on its namespace, and never at all without a range. A test also checks
 that the kiln data type's GUID reads as sfdisk writes it. The GPT tests use a table made by sfdisk
-(`tools/kx/tests/gpt/`): partitions, names, GUIDs, and the free space
+(`lib/hw/tests/gpt/`): partitions, names, GUIDs, and the free space
 between and after them as `sfdisk -F` gives it, and both checksums
-refusing damage. The virtio block device's whitelist (`abi::virtio::blk_allowed`,
-`tools/kx/tests/virtio.rs`) is tried the same way: reads of whole sectors,
+refusing damage. The virtio block device's whitelist (`hw::virtio::blk_allowed`,
+`lib/hw/tests/virtio.rs`) is tried the same way: reads of whole sectors,
 the serial number and a flush get through, every other request type
 (discard, write zeroes, secure erase...) doesn't, and a write only of whole
 sectors wholly inside the range, never past either edge or wrapping.
@@ -665,18 +665,22 @@ timeout. The full serial output goes to `build/test-serial.log`.
 ## Layout
 
 ```
-abi/     shared #[repr(C)] types: BootInfo, Message, syscall numbers
+abi/     the contract: what the loader, the kernel and the programs must agree on (#[repr(C)])
+  src/lib.rs      BootInfo, Message, syscall numbers, errors, rights, SysInfo
   src/proto/      the protocols, one module each: labels, rights, rules, reply encodings
-  src/kx.rs       KX, the kiln executable format: encodings, SHA-256, validation
-  src/virtio.rs   virtio 1.x over PCI: device types, capabilities, features, split rings, and
-                  the block device's requests with their whitelist (tested on the host)
-  src/clock.rs    the TSC frequency from CPUID leaves 0x15/0x16 (tested on the host)
-  src/time.rs     dates BC and AD for any i64 of seconds, and the CMOS clock's registers (tested on the host)
-  src/acpi.rs     parsers for the RSDP, XSDT, MADT, FADT, MCFG and HPET (tested on the host)
-  src/pci.rs      BAR decoding, the capability walk, class names (tested on the host)
-  src/fs.rs       the file system's volume: a log of chunks, checkpoints, roll-forward, cleaning (tested on the host)
-  src/nvme.rs     NVMe registers, commands and the whitelist with its one writable range (tested on the host)
-  src/gpt.rs      the GUID partition table (tested on the host)
+  src/pci.rs      what the PCI calls carry: PciInfo, Bar, DmaBuf
+  src/fs.rs       what the fs protocol carries: Stat, node kinds, the root, pieces
+lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the kernel and programs
+  kx/             KX, the kiln executable format: encodings, SHA-256, validation; with
+                  the std feature, writing images and elf2kx
+  storage/        on-disk formats: the file system's volume (fs.rs: a log of chunks,
+                  checkpoints, roll-forward, cleaning) and the GUID partition table (gpt.rs)
+  calendar/       dates BC and AD for any i64 of seconds, and the CMOS clock's registers
+  heap/           the allocator ulib makes global
+  hw/             device and firmware layouts: pci.rs (BARs, the capability walk, class
+                  names), nvme.rs and virtio.rs (registers, commands, split rings, the
+                  whitelists), acpi.rs (RSDP, XSDT, MADT, FADT, MCFG, HPET), clock.rs (the
+                  TSC frequency from CPUID leaves 0x15/0x16)
 boot/    BOOTX64.EFI: hand-written UEFI bindings (uefi.rs), ESP file reading (fs.rs),
          kernel ELF checks and loading (elf.rs), page tables (paging.rs)
 kernel/  the microkernel
@@ -698,7 +702,7 @@ kernel/  the microkernel
     um/ports.rs     port I/O, emulated: the UART, QEMU's debug exit, power-off
     um/uart.rs      a 16550 on the terminal (raw mode; Ctrl-A X quits)
     um/power.rs     reset (exec itself again) and power-off (exit)
-  src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by abi::acpi)
+  src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by hw::acpi)
   src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
   src/firmware.rs the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
   src/mm.rs       frame allocator, per-task page tables, user pointer checks, image copies of restartable tasks
@@ -710,13 +714,13 @@ kernel/  the microkernel
   src/trace.rs    the IPC trace ring
   src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
   src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
-Cargo.toml   the workspace: the user crates and the host tools (abi, tools/kx, tools/config),
+Cargo.toml   the workspace: the user crates, lib/ and the host tools (abi, tools/kx, tools/config),
              one lock file and one target/; the kernel and loader build in their own folders
 user/        user space, a crate per program
   ulib/          the runtime every program links: system calls, IPC, the entry point and
                  panic handler (lib.rs); console.rs, print! and the console client;
                  proto.rs, a typed client for each protocol; heap.rs, the global allocator
-                 (abi::heap on mem_alloc); arch/x86_64.rs, the syscall instruction, rdtsc,
+                 (the heap crate on mem_alloc); arch/x86_64.rs, the syscall instruction, rdtsc,
                  port I/O, the C memory functions
   ulib-virtio/   virtio devices: finding one, setting it up, its split virtqueues
   ulib-disk/     what whole-disk drivers share: the GPT, the kiln partition, lent buffers,
@@ -732,7 +736,7 @@ user/        user space, a crate per program
     vblk/        the virtio block device, on ulib-virtio and ulib-disk
   services/      the boot programs that serve the rest
     ramdisk/     memory as a block device (4 MiB by default), its storage shared with fs
-    fs/          the fs server: abi::fs over the fs protocol, its log on the ramdisk; also
+    fs/          the fs server: storage::fs over the fs protocol, its log on the ramdisk; also
                  the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
     names/       the name server
     init/        starts the services /etc/init lists (from /disk/bin if there, else the
@@ -757,7 +761,7 @@ tools/genfont.py   renders the 8x16 console font from DejaVu Sans Mono
 tools/wat2wasm.py  assembles WebAssembly text (stdlib Python): --samples, --check, --base64
 tools/boot_test.py boots altered ESPs (missing or corrupt files)
 tools/um_test.py   the tests for user mode: boot, ps, power-off, and the shared tests of qemu_test.py
-tools/kx/          host tools: elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk), and the tests
+tools/kx/          host tools (kx-tools): elf2kx (ELF to KX), kxinfo, mkvol (the initial ramdisk)
 tools/config/      the configuration's core (kiln.kconfig, .config, abi::config) and the terminal menu (kconfig)
 tools/xconfig/     the configuration in a window (egui), with make's targets
 kiln.kconfig       the build options (see Configuration)
@@ -790,7 +794,7 @@ build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
 programs in `INITRD_BIN` (Makefile; the configuration picks them) to `/bin` and the files
-under `initrd/` to the same paths, with `abi::fs` itself, so the volume is
+under `initrd/` to the same paths, with `storage::fs` itself, so the volume is
 exactly what the fs server mounts. To change a program, replace its `.kx`
 file (or rebuild `initrd.img`); neither the loader nor the kernel needs
 rebuilding.
@@ -1224,7 +1228,7 @@ restart loses them (whoever registered must again); a name whose endpoint
 has died is dropped the next time anyone asks.
 
 **The heap.** Programs can use `alloc` (`Vec`, `Box`, `String`,
-`BTreeMap`...): ulib's global allocator (`ulib::heap`) is `abi::heap` over
+`BTreeMap`...): ulib's global allocator (`ulib::heap`) is the `heap` crate over
 `mem_alloc`, the system call that grows a task's memory (zeroed pages from
 `0x4_0000_0000`, up to `HEAP_MAX`, 64 MiB). Requests up to 2 KiB,
 alignment included, come from eight power-of-two size classes, each a free
@@ -1380,7 +1384,7 @@ for the MSI, and has it copy a page from memory into the device and back out
 by DMA.
 
 **virtio.** `ulib-virtio` is the part every virtio driver shares, on
-`abi::virtio`'s layouts. It drives modern virtio 1.x PCI devices (and
+`hw::virtio`'s layouts. It drives modern virtio 1.x PCI devices (and
 transitional ones, through their modern side): it finds the device's
 vendor-specific capabilities (the common configuration, where to notify,
 the device's own configuration), maps the BARs they point into, resets the
@@ -1390,7 +1394,7 @@ the device's configuration changes and every queue share. Its queues are
 split virtqueues of up to 256 entries in DMA memory: a driver submits a
 chain of buffers, notifies, and on the interrupt takes back the chains the
 device has used, with how many bytes it wrote. The bookkeeping is
-`abi::virtio::Ring`, so the host tests run it too. It keeps the free
+`hw::virtio::Ring`, so the host tests run it too. It keeps the free
 descriptors as a list, knows which chains the device holds (a used entry
 naming any other is skipped and counted), and keeps the order the spec asks
 for with compiler fences (x86 doesn't reorder stores with stores) and a
@@ -1571,12 +1575,12 @@ one partition, the first of kiln's own type (`gpt::KILN_DATA`, a GUID made
 for kiln), and nothing else, three times over: the only labels that write
 (`disk::PART_WRITE`) address that partition in 128-byte pieces and refuse
 a piece past its end; every command the driver sends goes through one
-function that refuses anything `abi::nvme::allowed` doesn't let through
+function that refuses anything `hw::nvme::allowed` doesn't let through
 (Identify, the number of queues, creating and deleting its I/O queue,
 Read, and Write with Force Unit Access to blocks wholly inside the
 partition, which the library hands it as the only writable range); and one
 function builds the Write. The virtio driver has the same guard,
-`abi::virtio::blk_allowed`: reads, the serial number, a flush, and writes
+`hw::virtio::blk_allowed`: reads, the serial number, a flush, and writes
 of whole sectors inside the range, nothing else (no discard, no write
 zeroes). On a disk without a kiln partition, such as the
 development laptop's until one is made, nothing is ever written.
@@ -1654,8 +1658,9 @@ segments that never share a page and are read-only, read-execute or
 read-write (never writable and executable), one relocation kind so each
 task can load at its own address, and a SHA-256 of the whole file.
 
-`abi::kx` defines the format and validates images; the kernel's loader
-uses the same code, which never panics and never allocates. `tools/kx`
+The `kx` crate (`lib/kx`) defines the format and validates images; the
+kernel's loader uses the same code, which never panics and never
+allocates. With its `std` feature it also writes images, and `tools/kx`
 converts the position-independent builds of the user programs with
 `elf2kx` and describes images with `kxinfo`. The kernel validates an image
 (hash included) each time it loads it, so a restart can't run a corrupted
@@ -1668,7 +1673,7 @@ from `/etc/init`, and their images carry an empty one.
 vectors, refuses a crafted image for each validation rule, fuzzes the
 validator with 200,000 mutated images, and checks that each converted
 program, loaded at two different bases, gives exactly the memory its ELF
-file gives with its relocations applied. It also checks `abi::clock`'s TSC frequency from CPUID
+file gives with its relocations applied. It also checks `hw::clock`'s TSC frequency from CPUID
 leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 
 ## Limits (by design, to stay small)

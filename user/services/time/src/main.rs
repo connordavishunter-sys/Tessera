@@ -6,14 +6,14 @@
 //! nanosecond. SET (which needs `proto::time::R_SET`) makes it any i64 of seconds
 //! since 1970, 292 billion BC to 292 billion AD; the clock runs on from
 //! there and wraps from the last second to the first. FORMAT shows any
-//! such second as a date (`abi::time::Date`), PARSE reads one.
+//! such second as a date (`calendar::Date`), PARSE reads one.
 //!
 //! What SET said lives only in this task: when it is restarted, it starts
 //! again from the CMOS clock.
 #![no_std]
 #![no_main]
 
-use abi::time::{Date, parse};
+use calendar::{Date, parse};
 use core::fmt::Write;
 use ulib::*;
 use ulib::proto::time::{Now, Source};

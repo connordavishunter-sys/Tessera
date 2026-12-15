@@ -1,0 +1,12 @@
+[package]
+name = "hw"
+version = "0.1.0"
+edition = "2024"
+description = "Device and firmware layouts: PCI, NVMe, virtio, ACPI, the TSC clock"
+
+[dependencies]
+abi = { path = "../../abi" }
+
+# tests/nvme.rs reads GPTs from the NVMe layouts.
+[dev-dependencies]
+storage = { path = "../storage" }
