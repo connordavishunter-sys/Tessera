@@ -312,10 +312,25 @@ pub mod display {
         pub focus: u64,
     }
 
+    /// How a surface is shown: `CREATE`'s flags and margin.
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct Style {
+        pub flags: u32,
+        pub margin: u32,
+    }
+
     /// Show `w` x `h` pixels from memory object `mem` at (`x`, `y`),
     /// notified through `to` when damage is on screen; the surface's id.
     pub fn create(h: u64, mem: u64, to: u64, w: u32, h_px: u32, x: i32, y: i32) -> Result<u64> {
-        let mut m = request(CREATE, &[w as u64, h_px as u64, x as u32 as u64, y as u32 as u64], b"");
+        create_styled(h, mem, to, w, h_px, x, y, Style::default())
+    }
+    /// `create`, transparent or with a margin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_styled(h: u64, mem: u64, to: u64, w: u32, h_px: u32, x: i32, y: i32, style: Style) -> Result<u64> {
+        let mut style_bytes = [0u8; 8];
+        style_bytes[..4].copy_from_slice(&style.flags.to_le_bytes());
+        style_bytes[4..].copy_from_slice(&style.margin.to_le_bytes());
+        let mut m = request(CREATE, &[w as u64, h_px as u64, x as u32 as u64, y as u32 as u64], &style_bytes);
         m.handles[0] = mem as u32;
         m.handles[1] = to as u32;
         call_in(h, &mut m, 5_000)?;
@@ -361,6 +376,7 @@ pub mod display {
         pub h: u32,
         pub x: i32,
         pub y: i32,
+        pub style: Style,
     }
 
     /// How many times the display server behind `h` has been restarted
@@ -375,7 +391,13 @@ pub mod display {
         /// Show `w` x `h` pixels of `mem` at (`x`, `y`), notified through
         /// `to` (see `create`).
         pub fn new(disp: u64, mem: u64, to: u64, w: u32, h: u32, x: i32, y: i32) -> Result<Window> {
-            let mut win = Window { disp, mem, to, id: 0, w, h, x, y };
+            Window::styled(disp, mem, to, w, h, x, y, Style::default())
+        }
+
+        /// `new`, transparent or with a margin.
+        #[allow(clippy::too_many_arguments)]
+        pub fn styled(disp: u64, mem: u64, to: u64, w: u32, h: u32, x: i32, y: i32, style: Style) -> Result<Window> {
+            let mut win = Window { disp, mem, to, id: 0, w, h, x, y, style };
             win.attach()?;
             Ok(win)
         }
@@ -385,7 +407,7 @@ pub mod display {
             // A call that meets the server dying fails: the restarted one
             // takes the next.
             for _ in 0..3 {
-                r = create(self.disp, self.mem, self.to, self.w, self.h, self.x, self.y);
+                r = create_styled(self.disp, self.mem, self.to, self.w, self.h, self.x, self.y, self.style);
                 match r {
                     Ok(id) => {
                         self.id = id;

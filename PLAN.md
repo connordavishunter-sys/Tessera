@@ -39,6 +39,8 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
      for pixel against the host. Done.
   2. windows in the style: transparency in the compositor, so windows
      have rounded corners, a soft shadow and a border; the Clay desktop.
+     Done: the frame is the client's (a transparent surface with a
+     margin the pointer goes through), with a title bar to drag it by.
   3. widgets: label, button, text field, a text grid for the terminal,
      layout, and a keymap from key codes to characters.
 - **G6. A terminal running glaze** (step 15).

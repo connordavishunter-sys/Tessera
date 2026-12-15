@@ -10,11 +10,13 @@
 
 extern crate alloc;
 
+pub mod frame;
 pub mod sample;
 pub mod text;
 pub mod theme;
 
 pub use fontdue;
+pub use frame::Frame;
 pub use text::Font;
 pub use theme::Theme;
 pub use tiny_skia;
@@ -171,15 +173,15 @@ impl Canvas {
         d[3] = mix(d[3], 255);
     }
 
-    /// Copy `r` into `dst` (0x00RRGGBB, `stride` pixels a row), as the
-    /// display server shows it: over black.
+    /// Copy `r` into `dst` (0xAARRGGBB, premultiplied, `stride` pixels a
+    /// row): a surface's pixels (an opaque one's alpha is 0xFF).
     pub fn copy_to(&self, r: Rect, dst: &mut [u32], stride: usize) {
         let r = r.intersect(self.all());
         let (w, data) = (self.w() as usize, self.pixmap.data());
         for y in r.y0 as usize..r.y1 as usize {
             for x in r.x0 as usize..r.x1 as usize {
                 let p = &data[(y * w + x) * 4..(y * w + x) * 4 + 4];
-                dst[y * stride + x] = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+                dst[y * stride + x] = (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
             }
         }
     }

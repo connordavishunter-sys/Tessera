@@ -3,6 +3,10 @@
 //! the clients' surfaces and a pointer that follows the input server's
 //! events, and gives the screen back (`OFF`, or F12).
 //!
+//! A transparent surface (`ALPHA`) is blended over what is below it; one
+//! with a margin keeps its shadow there, and the pointer goes through the
+//! margin to what is below.
+//!
 //! One endpoint, one wait: calls (glaze's ON, OFF, INFO; clients' CREATE,
 //! DAMAGE, MOVE, DESTROY), the input server's notifications (events are
 //! waiting: READ them) and the endpoint's own 60 Hz timer. Nothing is
@@ -34,9 +38,8 @@ use ulib::*;
 
 ulib::entry!(main);
 
-/// The background: a vertical gradient between these (0xRRGGBB).
-const TOP: u32 = 0x1F3A5C;
-const BOTTOM: u32 = 0x0B1422;
+/// The desktop, behind the windows: Clay's (0xRRGGBB).
+const DESKTOP: u32 = 0xE9E4DE;
 /// Frame ticks: 60 a second.
 const FRAME_US: u64 = 16_667;
 /// The key that gives the screen back (HID usage of F12).
@@ -71,13 +74,18 @@ const ARROW: [&[u8]; 17] = [
 const ARROW_W: usize = 11;
 const ARROW_H: usize = ARROW.len();
 
-/// The background's colour on row `y` of `h` (0xRRGGBB).
-fn background(y: usize, h: usize) -> u32 {
-    let mix = |shift: u32| {
-        let (a, b) = ((TOP >> shift & 0xFF) as i64, (BOTTOM >> shift & 0xFF) as i64);
-        (a + (b - a) * y as i64 / (h.max(2) - 1) as i64) as u32
+/// `src` (premultiplied 0xAARRGGBB) over `dst` (0x00RRGGBB): each channel
+/// `s + d * (255 - a) / 255`, rounded (as gfx's canvas blends).
+fn over(src: u32, dst: u32) -> u32 {
+    let a = src >> 24;
+    if a == 255 {
+        return src & 0xFF_FFFF;
+    }
+    let ch = |shift: u32| {
+        let (s, d) = (src >> shift & 0xFF, dst >> shift & 0xFF);
+        (s + (d * (255 - a) + 127) / 255).min(255) << shift
     };
-    mix(16) << 16 | mix(8) << 8 | mix(0)
+    ch(16) | ch(8) | ch(0)
 }
 
 /// A rectangle on the screen, `x0..x1` by `y0..y1`.
@@ -123,6 +131,10 @@ struct Surface {
     y: i64,
     /// Our client handle to its client's endpoint.
     to: u64,
+    /// Its pixels have alpha (`ALPHA`), and the band around the window
+    /// the pointer goes through.
+    alpha: bool,
+    margin: i64,
     /// Damage of its waiting to go out, and damage that went out on this
     /// tick (the client is told once the frame is drawn).
     damaged: bool,
@@ -142,9 +154,10 @@ impl Surface {
         Rect::new(self.x, self.y, self.w, self.h)
     }
 
+    /// Whether the pointer at (x, y) is on the window (not its margin).
     fn contains(&self, (x, y): (usize, usize)) -> bool {
-        let (x, y) = (x as i64, y as i64);
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+        let (x, y, m) = (x as i64, y as i64, self.margin);
+        x >= self.x + m && x < self.x + self.w - m && y >= self.y + m && y < self.y + self.h - m
     }
 
     /// Queue `e`, with the pointer at `p` (screen) made the surface's own.
@@ -177,7 +190,7 @@ const fn ev(kind: u16, code: u16, value: i32) -> Event {
 
 struct Screen {
     fb: *mut u32,
-    /// The composed scene without the pointer (same layout, `w` a row).
+    /// The composed scene without the pointer (0x00RRGGBB, `w` a row).
     back: *mut u32,
     w: usize,
     h: usize,
@@ -202,9 +215,8 @@ impl Screen {
             return;
         }
         for y in r.y0..r.y1 {
-            let p = self.pixel(background(y as usize, self.h));
             let row = unsafe { core::slice::from_raw_parts_mut(self.back.add(y as usize * self.w), self.w) };
-            row[r.x0 as usize..r.x1 as usize].fill(p);
+            row[r.x0 as usize..r.x1 as usize].fill(DESKTOP);
         }
         for s in surfaces.iter().flatten() {
             let c = r.intersect(s.rect());
@@ -215,7 +227,11 @@ impl Screen {
                 let src = unsafe { s.pixels.add(((y - s.y) * s.w + (c.x0 - s.x)) as usize) };
                 let dst = unsafe { self.back.add(y as usize * self.w + c.x0 as usize) };
                 for i in 0..(c.x1 - c.x0) as usize {
-                    unsafe { dst.add(i).write(self.pixel(src.add(i).read_volatile())) };
+                    unsafe {
+                        let p = src.add(i).read_volatile();
+                        let v = if s.alpha { over(p, dst.add(i).read()) } else { p & 0xFF_FFFF };
+                        dst.add(i).write(v);
+                    }
                 }
             }
         }
@@ -228,12 +244,13 @@ impl Screen {
             return;
         }
         for y in r.y0 as usize..r.y1 as usize {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.back.add(y * self.w + r.x0 as usize),
-                    self.fb.add(y * self.stride + r.x0 as usize),
-                    (r.x1 - r.x0) as usize,
-                );
+            let (src, dst, n) = unsafe { (self.back.add(y * self.w + r.x0 as usize), self.fb.add(y * self.stride + r.x0 as usize), (r.x1 - r.x0) as usize) };
+            if self.bgr {
+                unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+            } else {
+                for i in 0..n {
+                    unsafe { dst.add(i).write(self.pixel(src.add(i).read())) };
+                }
             }
         }
     }
@@ -640,7 +657,11 @@ impl Display {
     fn create_with(&mut self, m: &Message, mem: u64, to: u64) -> Result<u64, u64> {
         let (w, h) = (m.args[0] as i64, m.args[1] as i64);
         let (x, y) = (m.args[2] as u32 as i32 as i64, m.args[3] as u32 as i32 as i64);
-        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) || mem == 0 || to == 0 {
+        // The style, if the client gave one: flags, then the margin.
+        let b = m.bytes();
+        let word = |i: usize| b.get(i..i + 4).map_or(0, |v| u32::from_le_bytes(v.try_into().unwrap()));
+        let (flags, margin) = (word(0), word(4) as i64);
+        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) || mem == 0 || to == 0 || flags & !ALPHA != 0 || 2 * margin >= w.min(h) {
             return Err(E_INVAL);
         }
         let mut hi = HandleInfo::default();
@@ -664,6 +685,8 @@ impl Display {
             x,
             y,
             to,
+            alpha: flags & ALPHA != 0,
+            margin,
             damaged: true,
             shown: false,
             queue: [ev(0, 0, 0); QUEUE],

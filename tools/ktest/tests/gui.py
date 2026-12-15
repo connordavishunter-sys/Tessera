@@ -16,7 +16,7 @@ from ktest.tests.drivers import sendkeys
 INFO = (r"display: (?P<on>on|off), (?P<w>\d+)x(?P<h>\d+), pointer at (?P<x>\d+),(?P<y>\d+); (?P<surfaces>\d+) surfaces, focus (?P<focus>\d+); "
         r"(?P<frames>\d+) frames drawn \((?P<composed>\d+) with clients' damage\), "
         r"(?P<events>\d+) input events, (?P<ticks>\d+) ticks \((?P<idle>\d+) idle\)\n")
-TOP, BOTTOM = 0x1F3A5C, 0x0B1422
+DESKTOP = (0xE9, 0xE4, 0xDE)  # Clay's
 
 
 def info(m):
@@ -37,12 +37,8 @@ def wait_info(m, what, cond, timeout=3):
 
 
 def background(y, h):
-    """The background's colour on row `y` (as the server mixes it)."""
-    def mix(s):
-        a, b = TOP >> s & 0xFF, BOTTOM >> s & 0xFF
-        n = (b - a) * y
-        return a + (abs(n) // (h - 1)) * (1 if n >= 0 else -1)  # Rust's division: toward zero
-    return (mix(16), mix(8), mix(0))
+    """The desktop's colour on row `y` (one colour: Clay's)."""
+    return DESKTOP
 
 
 def shot(st):
@@ -61,7 +57,7 @@ def check_pointer(st, x, y, what):
 
 def test_display(m, st):
     """`display on`: the display server takes the screen from the console
-    and draws its background (every row the gradient's colour, no text)
+    and draws its background (every row the desktop's colour, no text)
     and the pointer, in the middle. The tablet puts the pointer where it
     points, the mouse moves it; it is redrawn on the frame tick, and the
     background is put back where it was. F12 gives the screen back: the
@@ -362,56 +358,94 @@ def test_restart(m, st):
     check_screen(m, st, "after the restart")
 
 
-def reference(theme):
-    """gfx's sample scene drawn on the host (tools/gfxref): (w, h, px)."""
+def reference(theme, focused):
+    """The `fonts` window (frame, shadow and all) drawn on the host by
+    tools/gfxref, over the desktop: (w, h, px)."""
     path = f"build/test-sample-{theme}.ppm"
-    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path, theme], check=True)
+    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path, theme] + (["focused"] if focused else []), check=True)
     data = open(path, "rb").read()
     f = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
     w, h, rgb = int(f[1]), int(f[2]), data[f.end():]
     return w, h, lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3])
 
 
-def compare(st, x, y, theme, what):
-    """The window at (x, y) against the host's sample scene in `theme`."""
-    sw, sh, ref = reference(theme)
+# The `fonts` window's content (gfx::sample::W, H) and the margin its
+# shadow is in (gfx::theme's).
+FONTS_W, FONTS_H, MARGIN = 520, 240, 24
+
+
+def compare(st, x, y, theme, focused, what):
+    """The `fonts` window with its frame at (x, y) against the host's."""
+    sw, sh, ref = reference(theme, focused)
     time.sleep(0.2)
     _, _, px = shot(st)
+    x, y = x - MARGIN, y - MARGIN
     bad = [(i, j, px(x + i, y + j), ref(i, j)) for j in range(sh) for i in range(sw) if px(x + i, y + j) != ref(i, j)]
     check(not bad, f"{what}: {len(bad)} of {sw * sh} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
     check(len(set(ref(i, j) for j in range(0, sh, 3) for i in range(0, sw, 3))) > 50, f"{theme}: anti-aliased text, many shades")
-    return sw, sh
+    shadow = ref(sw // 2, sh - MARGIN // 2)
+    check(shadow != DESKTOP and all(a < b for a, b in zip(shadow, DESKTOP)), f"{what}: a shadow below it", shadow)
 
 
 def test_text(m, st):
     """The toolkit's first program, `fonts`: it reads Inter and JetBrains
     Mono from the ramdisk and draws gfx's sample scene (text at several
-    sizes with fontdue, a button and a field with tiny-skia) in a window.
-    Every pixel of it on kiln's screen is what the same code draws on the
-    host, in both themes; and again after a key switches the focused
-    one's theme and it draws everything again (its damage, not a new
-    surface)."""
+    sizes with fontdue, a button and a field with tiny-skia) in a window
+    with a frame: rounded corners, a border, a title bar and a soft
+    shadow, in a transparent surface the display server blends over the
+    desktop. Every pixel of it, shadow included, is what the same code
+    draws and blends on the host: in both themes, with and without the
+    keyboard, after a key switches the focused one's theme (its damage,
+    not a new surface), and after it is dragged by its title bar. A press
+    in the shadow goes through to the desktop."""
     check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
     use_tablet(st)
-    qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": 32767}},
-                                            {"type": "abs", "data": {"axis": "y", "value": 32767}}])
-    jobs = []
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    at(w - 1, h - 1)
+    jobs, ids = [], []
     for theme, (x, y) in (("clay", (60, 40)), ("ember", (640, 420))):
         out = m.run(f"start +display +fs fonts {x} {y} {theme}")
         f = re.search(r"start: job (\d+): task \d+ 'fonts'\n", out)
         check(f, "start fonts", out)
         jobs.append(f[1])
-        f = m.expect(rf"fonts: surface \d+, (\d+)x(\d+) at {x},{y} \({theme}; fonts read in (\d+) ms, drawn in (\d+) ms\)\n", 10)
+        f = m.expect(rf"fonts: surface (\d+), (\d+)x(\d+) at {x},{y} \({theme}; fonts read in (\d+) ms, drawn in (\d+) ms\)\n", 10)
+        ids.append(int(f[1]))
+        check((int(f[2]), int(f[3])) == (FONTS_W, FONTS_H), "the content's size", f[0])
         if theme == "clay":
-            st.info.append(f"toolkit: fonts read in {f[3]} ms, the sample drawn in {f[4]} ms")
-        sw, sh = compare(st, x, y, theme, theme)
-        check((int(f[1]), int(f[2])) == (sw, sh), "the sample's size", f[0])
+            st.info.append(f"toolkit: fonts read in {f[4]} ms, the sample drawn in {f[5]} ms")
+    wait_info(m, "the second focused", lambda i: i["focus"] == ids[1])
+    compare(st, 60, 40, "clay", False, "clay, without the keyboard")
+    compare(st, 640, 420, "ember", True, "ember, with it")
     # The second has the keyboard: a key switches it to Clay.
     start = len(m.text())
     sendkeys(st, "f1")
     since(m, start, r"fonts: theme clay\n", 5)
-    compare(st, 640, 420, "clay", "ember switched to clay")
+    compare(st, 640, 420, "clay", True, "ember switched to clay")
     check(info(m)["surfaces"] == 2, "the same two surfaces", info(m))
+    # A press in the first's shadow: the desktop's, nothing changes.
+    at(60 - MARGIN // 2, 140, btn("left", True))
+    at(60 - MARGIN // 2, 140, btn("left", False))
+    time.sleep(0.1)
+    check(info(m)["focus"] == ids[1], "a press in a shadow focuses nothing", info(m))
+    # Dragged by its title bar, by -20,+340.
+    at(260, 50, btn("left", True))
+    wait_info(m, "the first focused", lambda i: i["focus"] == ids[0])
+    time.sleep(0.1)
+    for i in range(1, 6):
+        at(260 - 4 * i, 50 + 68 * i)
+    at(240, 390, btn("left", False))
+    at(w - 1, h - 1)
+    compare(st, 40, 380, "clay", True, "the first, dragged, with the keyboard")
+    compare(st, 640, 420, "clay", False, "the second, without it")
+    _, _, px = shot(st)
+    check(px(100, 100) == DESKTOP, "the desktop where the first was", px(100, 100))
     for j in jobs:
         check("was killed" in m.run(f"kill {j}"), "kill fonts")
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)

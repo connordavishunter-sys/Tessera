@@ -428,7 +428,7 @@ timer idle and beside two spinning tasks, and checks none was missed or
 off schedule and each came within 2 ms; and a receiver that sleeps
 through the first 100 ms gets those six ticks in one message, the rest on
 time. `display` turns the display server on and checks the screen pixel
-by pixel: the background's gradient on every row and the pointer in the
+by pixel: the desktop's colour on every row and the pointer in the
 middle; the tablet's position and the mouse's motion move it (and the
 background comes back where it was); F12 gives the screen back, and every
 cell the console redraws matches what it was sent; and a display server
@@ -447,10 +447,14 @@ client is killed the other gets the keyboard. `restart` crashes the
 display server under three clients: each shows its surface again where
 it was (one dragged elsewhere, which only it knew), an animated one runs
 on through it, no surface is shown twice, and input reaches the
-surfaces shown again. `text` runs the toolkit's `fonts` program in both
-themes and compares every pixel of its window with what `gfxref` draws
-on the host from the same code; `cargo test -p gfx` checks that drawing
-itself (blending, rounded corners, kerning, where text lands).
+surfaces shown again. `text` runs the toolkit's `fonts` program and
+compares every pixel of its window, frame and shadow included, with what
+`gfxref` draws and blends over the desktop on the host from the same
+code: in both themes, with and without the keyboard, after a key has it
+draw everything again, and after it is dragged by its title bar; and a
+press in a window's shadow goes through to the desktop. `cargo test -p
+gfx` checks the drawing itself (blending, rounded corners, kerning,
+where text lands, the frame and its shadow).
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -1562,8 +1566,8 @@ A subscriber that has died is dropped on the next feed.
 starts idle: the console has the screen. `display on` (glaze) has it take
 the screen, with the console's `SCREEN` call (a right only it holds): the
 console stops drawing but keeps its text, and serial goes on as before.
-The display server then draws a background, the clients' surfaces and a
-pointer, composed in a back buffer in memory and copied to the
+The display server then draws the desktop (Clay's colour), the clients'
+surfaces and a pointer, composed in a back buffer in memory and copied to the
 framebuffer only where something changed, since reading video memory
 back is very slow on real hardware. It waits on one endpoint for calls,
 the input server's notifications and its own 60 Hz frame tick, and draws
@@ -1573,7 +1577,11 @@ put back where it was).
 
 A client shows a surface (`CREATE`): a memory object it draws into
 (pixels 0x00RRGGBB), which the server maps, and a send-only handle to the
-client's own endpoint. New surfaces go on top; up to eight at once. The
+client's own endpoint. New surfaces go on top; up to eight at once. A
+surface may be transparent (`ALPHA`: premultiplied 0xAARRGGBB, blended
+over what is below) and have a margin, a band around the window inside
+it for the window's shadow, which the pointer goes through (as Wayland's
+window geometry). The
 client says what it changed (`DAMAGE`); on the next tick the server
 composes the union of everything damaged (the background, then each
 surface bottom to top), shows it, puts the pointer back on top, and
@@ -1631,8 +1639,15 @@ both under the OFL). `toolkit` (`user/toolkit`) is the kiln side: an
 app's window (a `display::Window`, so it survives a display server
 restart), `present` (the canvas's damage copied into the surface and
 sent), an event loop that waits for frames, input and the restart check,
-and fonts read from the file system. The `fonts` program shows gfx's
-sample scene with it: `start +display +fs fonts <x> <y> [clay|ember]`.
+and fonts read from the file system. Its windows have a frame (`gfx`'s
+`Frame`), drawn by the program, as Wayland's clients draw theirs: a
+transparent surface with a soft shadow in its margin (the body's shape
+moved down and blurred, worked out once for the size), the body with
+10 px rounded corners and a faint border, and a title bar, its title
+dark while the window has the keyboard and muted while not, by which
+the window is dragged (`GRAB`). The program draws in the content area
+below it, and gets its events with positions there. The `fonts` program
+shows gfx's sample scene with it: `start +display +fs fonts <x> <y> [clay|ember]`.
 The same `gfx` builds on the host, where `gfxref` draws that scene too,
 so the tests compare kiln's screen with it pixel for pixel.
 

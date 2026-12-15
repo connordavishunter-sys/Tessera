@@ -4,7 +4,11 @@
 //!
 //! Clients show surfaces: a memory object of pixels (0x00RRGGBB, `width`
 //! to a row) the client draws into, which the server maps and composes,
-//! with the other surfaces and the pointer, on its frame tick. A client
+//! with the other surfaces and the pointer, on its frame tick. A surface
+//! may be transparent (`ALPHA`: 0xAARRGGBB, premultiplied, blended over
+//! what is below) and have a margin: a band around the window, inside
+//! the surface, for its shadow, which the pointer goes through (the
+//! window is the surface less the margin on every side). A client
 //! says what it changed (`DAMAGE`); once the frame showing that is on
 //! screen, the server notifies the client's endpoint (`FRAME_BIT`), so a
 //! client drawing on each notification draws no faster than the screen
@@ -60,6 +64,7 @@ pub const CRASH: u64 = 4;
 /// client's endpoint, for `FRAME_BIT`; `args[0]`, `args[1]` its width and
 /// height, `args[2]`, `args[3]` where its top left corner goes on the
 /// screen (as i32: it may be partly off screen). On top of the others.
+/// `data`, if any: a u32 of flags (`ALPHA`) and a u32 margin, in pixels.
 /// Reply `args[0]`: its id (the server's epoch << 32, then a count).
 /// `E_FULL` with `MAX_SURFACES` already.
 pub const CREATE: u64 = 5;
@@ -82,6 +87,10 @@ pub const READ: u64 = 9;
 /// down on it (left) comes up; the client hears nothing more of the
 /// pointer meanwhile. `E_INVAL` unless the left button is down on it.
 pub const GRAB: u64 = 10;
+
+/// `CREATE`'s flag: the pixels are 0xAARRGGBB, premultiplied by their
+/// alpha, and blended over what is below.
+pub const ALPHA: u32 = 1;
 
 /// The notification a client gets when its damage is on screen.
 pub const FRAME_BIT: u64 = 1;

@@ -1,7 +1,8 @@
 //! The style (PLAN.md, "The GUI"): every colour, size and spacing the
 //! toolkit uses, in one place. "Clay" is light warm paper tones with a
 //! terracotta accent; "Ember" is its dark mode. The one accent marks
-//! focus, the cursor and selections.
+//! focus, the cursor and selections. Windows have rounded corners, a faint
+//! border, a title bar and a soft shadow (`frame`).
 
 use crate::Rgb;
 
@@ -29,6 +30,15 @@ pub struct Theme {
     pub text_px: f32,
     pub heading_px: f32,
     pub mono_px: f32,
+    /// A window's title bar: its height.
+    pub title_h: i32,
+    /// The shadow under a window: the band around it that holds it (the
+    /// surface's margin), how far it is blurred, how far down it falls,
+    /// and how dark it is at most (0-255).
+    pub margin: i32,
+    pub shadow_blur: i32,
+    pub shadow_y: i32,
+    pub shadow_alpha: u32,
 }
 
 pub const CLAY: Theme = Theme {
@@ -46,6 +56,11 @@ pub const CLAY: Theme = Theme {
     text_px: 15.0,
     heading_px: 28.0,
     mono_px: 14.0,
+    title_h: 36,
+    margin: 24,
+    shadow_blur: 10,
+    shadow_y: 4,
+    shadow_alpha: 56,
 };
 
 pub const EMBER: Theme = Theme {
@@ -57,6 +72,7 @@ pub const EMBER: Theme = Theme {
     border: 0x38342F,
     accent: 0xE8743B,
     on_accent: 0x161514,
+    shadow_alpha: 140,
     ..CLAY
 };
 

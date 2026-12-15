@@ -2,7 +2,7 @@
 //! text (with the real fonts). The QEMU tests check kiln draws exactly
 //! what the host does; these check what the host draws is right.
 
-use gfx::{Canvas, Font, Rect, theme};
+use gfx::{Canvas, Font, Frame, Rect, theme};
 
 fn font(name: &str) -> Font {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/fonts/").to_string() + name;
@@ -33,7 +33,8 @@ fn copy_to_is_rgb() {
     cv.fill_rect(Rect::new(1, 1, 1, 1), 0xABCDEF);
     let mut dst = vec![0u32; 4 * 2];
     cv.copy_to(Rect::new(0, 0, 3, 2), &mut dst, 4);
-    assert_eq!(dst, [0x123456, 0x123456, 0x123456, 0, 0x123456, 0xABCDEF, 0x123456, 0], "0xRRGGBB, `stride` a row");
+    let o = 0xFF00_0000;
+    assert_eq!(dst, [o | 0x123456, o | 0x123456, o | 0x123456, 0, o | 0x123456, o | 0xABCDEF, o | 0x123456, 0], "0xAARRGGBB, `stride` a row");
 }
 
 #[test]
@@ -112,4 +113,37 @@ fn themes() {
     assert_eq!(gfx::Theme::by_name("ember").unwrap().desktop, 0x161514);
     assert_eq!(theme::EMBER.radius, theme::CLAY.radius, "Ember changes only colours");
     assert!(gfx::Theme::by_name("nope").is_none());
+}
+
+#[test]
+fn frame() {
+    let t = theme::CLAY;
+    let (bw, bh) = (200, 120);
+    let f = Frame::new(&t, bw, bh);
+    let (w, h) = Frame::size(&t, bw, bh);
+    assert_eq!((w, h), ((bw + 2 * t.margin) as u32, (bh + 2 * t.margin) as u32));
+    let mut cv = Canvas::new(w, h).unwrap();
+    let mut ui = inter();
+    f.draw(&mut cv, &t, &mut ui, "Title", true);
+    let alpha = |x: i32, y: i32| cv.pixmap.data()[((y * w as i32 + x) * 4 + 3) as usize];
+    let m = t.margin;
+    assert_eq!(alpha(0, 0), 0, "the surface's corner: nothing");
+    assert_eq!(cv.get(m + bw / 2, m + bh / 2), t.window, "the body");
+    assert_eq!(alpha(m + bw / 2, m + bh / 2), 255);
+    assert_eq!(cv.get(m + bw / 2, m), t.border, "the border, at the body's top edge");
+    assert_eq!(cv.get(m + bw / 2, m + t.title_h - 1), t.border, "the title bar's separator");
+    assert!(alpha(m, m) < 255, "the body's corner rounded");
+    let (below, above) = (alpha(m + bw / 2, m + bh + 4), alpha(m + bw / 2, m - 4));
+    assert!(below > 0 && below > above, "a shadow, darker below than above: {} {}", below, above);
+    assert!(alpha(m + bw / 2, m + bh + m - 1) < below, "fading out");
+    assert_eq!(f.content(), Rect::new(m, m + t.title_h, bw, bh - t.title_h));
+    // The title: ink in the title bar, the text colour with the keyboard,
+    // muted without.
+    let bar = f.title_bar();
+    let ink = |cv: &Canvas| (bar.y0 + 1..bar.y1 - 1).flat_map(|y| (bar.x0 + 10..bar.x1 - 10).map(move |x| (x, y))).map(|(x, y)| cv.get(x, y)).filter(|&p| p != t.window).collect::<Vec<_>>();
+    let dark = ink(&cv).into_iter().min_by_key(|p| p & 0xFF).unwrap();
+    f.title(&mut cv, &t, &mut ui, "Title", false);
+    let light = ink(&cv).into_iter().min_by_key(|p| p & 0xFF).unwrap();
+    assert_eq!(dark, t.text, "focused: the text colour");
+    assert_eq!(light, t.muted, "unfocused: muted");
 }

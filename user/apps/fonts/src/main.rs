@@ -1,8 +1,8 @@
 //! fonts: the toolkit's first program. `fonts <x> <y> [clay|ember]`, given
 //! the display server (`arg1`) and a directory with `fonts/` in it
 //! (`arg2`, the root): reads Inter and JetBrains Mono, draws gfx's sample
-//! scene (text at several sizes, a button and a field) in a window at
-//! (x, y), and keeps it there until killed, shown again if the display
+//! scene (text at several sizes, a button and a field) in a window, its
+//! frame's corner at (x, y), and keeps it there until killed, shown again if the display
 //! server restarts. A key pressed while it has the keyboard switches the
 //! theme (Clay and Ember) and draws it all again.
 #![no_std]
@@ -27,16 +27,17 @@ fn main() {
     let Some(mut t) = Theme::by_name(name) else { return println!("fonts: no theme {}", name) };
     let start = now_ns();
     let fonts = (toolkit::load_font(handle("arg2"), "fonts/inter.ttf"), toolkit::load_font(handle("arg2"), "fonts/mono.ttf"));
-    let (mut ui, mut mono) = match fonts {
+    let (ui, mut mono) = match fonts {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return println!("fonts: {}", e),
     };
     let loaded = now_ns();
-    let mut app = match App::new(handle("arg1"), sample::W, sample::H, x, y) {
+    let mut app = match App::new(handle("arg1"), t, ui, sample::TITLE, sample::W, sample::H, x, y) {
         Ok(app) => app,
         Err(e) => return println!("fonts: {}", err_name(e)),
     };
-    sample::draw(&mut app.canvas, &mut ui, &mut mono, &t);
+    let area = app.content();
+    sample::draw(&mut app.canvas, area, &mut app.ui, &mut mono, &t);
     let drawn = now_ns();
     if let Err(e) = app.present() {
         return println!("fonts: {}", err_name(e));
@@ -60,7 +61,8 @@ fn main() {
             }
             Event::Input(e) if e.kind == input::KEY && e.value == 1 => {
                 t = if t.name == "clay" { theme::EMBER } else { theme::CLAY };
-                sample::draw(&mut app.canvas, &mut ui, &mut mono, &t);
+                app.set_theme(t);
+                sample::draw(&mut app.canvas, area, &mut app.ui, &mut mono, &t);
                 match app.present() {
                     Ok(()) => println!("fonts: theme {}", t.name),
                     Err(e) => println!("fonts: {}", err_name(e)),

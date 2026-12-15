@@ -1,18 +1,28 @@
 //! The scene the `fonts` program shows, drawn the same way by `gfxref` on
 //! the host, so a test can compare kiln's screen with it pixel for pixel:
 //! a heading, text at several sizes, the terminal's font, and a button and
-//! a field drawn with tiny-skia.
+//! a field drawn with tiny-skia, in a window's content area (`window`
+//! draws the window, frame and all).
 
-use crate::{Canvas, Font, Rect, Theme, iround};
+use crate::{Canvas, Font, Frame, Rect, Theme, iround};
 
-pub const W: u32 = 520;
-pub const H: u32 = 260;
+/// The content's size.
+pub const W: i32 = 520;
+pub const H: i32 = 240;
+pub const TITLE: &str = "Fonts";
 
-pub fn draw(cv: &mut Canvas, ui: &mut Font, mono: &mut Font, t: &Theme) {
-    cv.clear(t.window);
+/// The window: its frame, then the scene in it. The frame is `Frame::new(t,
+/// W, H + t.title_h)`, the canvas its size.
+pub fn window(cv: &mut Canvas, frame: &Frame, ui: &mut Font, mono: &mut Font, t: &Theme, focused: bool) {
+    frame.draw(cv, t, ui, TITLE, focused);
+    draw(cv, frame.content(), ui, mono, t);
+}
+
+/// The scene, in `area` (which has the window's colour already).
+pub fn draw(cv: &mut Canvas, area: Rect, ui: &mut Font, mono: &mut Font, t: &Theme) {
     let g = t.grid;
-    let left = (6 * g) as f32;
-    let mut y = 6 * g + iround(ui.line(t.heading_px).ascent);
+    let left = (area.x0 + 6 * g) as f32;
+    let mut y = area.y0 + 4 * g + iround(ui.line(t.heading_px).ascent);
     ui.draw(cv, t.heading_px, left, y, t.accent, "kiln");
     y += iround(ui.line(t.heading_px).height);
     for s in ["The quick brown fox jumps over the lazy dog.", "Inter for the interface, JetBrains Mono for the terminal."] {
