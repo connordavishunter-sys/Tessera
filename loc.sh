@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Count the project's lines of code: by language and by area.
+# Count the project's lines of code (blank lines not counted): by language
+# and by area.
 #
 # Counts the files git knows about (committed, or new and not ignored), so
 # build output and anything in .gitignore stay out. Binary files and lock
@@ -32,15 +33,15 @@ lang() {
     esac
 }
 
-# Lines, and lines that aren't blank, of one file.
+# The lines of one file that aren't blank.
 count() {
-    awk 'NF { code++ } END { print NR, code + 0 }' "$1"
+    awk 'NF { n++ } END { print n + 0 }' "$1"
 }
 
-declare -A l_lines l_code l_files a_lines a_code a_files
-third_lines=0 third_code=0 third_files=0
-docs_lines=0 docs_code=0 docs_files=0
-total_lines=0 total_code=0 total_files=0
+declare -A l_lines l_files a_lines a_files
+third_lines=0 third_files=0
+docs_lines=0 docs_files=0
+total_lines=0 total_files=0
 per_file=()
 
 while IFS= read -r -d '' f; do
@@ -48,13 +49,13 @@ while IFS= read -r -d '' f; do
     case "$f" in *.lock) continue ;; esac
     lg=$(lang "$f")
     [[ -n "$lg" ]] || continue
-    read -r n c < <(count "$f")
+    n=$(count "$f")
     if [[ "$f" == third_party/* ]]; then
-        third_lines=$((third_lines + n)) third_code=$((third_code + c)) third_files=$((third_files + 1))
+        third_lines=$((third_lines + n)) third_files=$((third_files + 1))
         continue
     fi
     if [[ "$lg" == Docs ]]; then
-        docs_lines=$((docs_lines + n)) docs_code=$((docs_code + c)) docs_files=$((docs_files + 1))
+        docs_lines=$((docs_lines + n)) docs_files=$((docs_files + 1))
         continue
     fi
     area=${f%%/*}
@@ -64,27 +65,27 @@ while IFS= read -r -d '' f; do
         rest=${f#*/}
         area="$area/${rest%%/*}"
     fi
-    l_lines[$lg]=$(( ${l_lines[$lg]:-0} + n )); l_code[$lg]=$(( ${l_code[$lg]:-0} + c )); l_files[$lg]=$(( ${l_files[$lg]:-0} + 1 ))
-    a_lines[$area]=$(( ${a_lines[$area]:-0} + n )); a_code[$area]=$(( ${a_code[$area]:-0} + c )); a_files[$area]=$(( ${a_files[$area]:-0} + 1 ))
-    total_lines=$((total_lines + n)) total_code=$((total_code + c)) total_files=$((total_files + 1))
+    l_lines[$lg]=$(( ${l_lines[$lg]:-0} + n )); l_files[$lg]=$(( ${l_files[$lg]:-0} + 1 ))
+    a_lines[$area]=$(( ${a_lines[$area]:-0} + n )); a_files[$area]=$(( ${a_files[$area]:-0} + 1 ))
+    total_lines=$((total_lines + n)) total_files=$((total_files + 1))
     per_file+=("$n $f")
 done < <(git ls-files -z --cached --others --exclude-standard)
 
 table() {
-    local -n lines=$1 code=$2 files=$3
-    local title=$4
-    printf '\n%-22s %8s %8s %6s\n' "$title" lines "non-blank" files
+    local -n lines=$1 files=$2
+    local title=$3
+    printf '\n%-22s %8s %6s\n' "$title" lines files
     for k in "${!lines[@]}"; do
-        printf '%-22s %8d %8d %6d\n' "$k" "${lines[$k]}" "${code[$k]}" "${files[$k]}"
+        printf '%-22s %8d %6d\n' "$k" "${lines[$k]}" "${files[$k]}"
     done | sort -k2 -rn
 }
 
-echo "kiln: lines of code (files git tracks or would add; build output, docs and third_party/ left out)"
-table l_lines l_code l_files "by language"
-table a_lines a_code a_files "by area"
-printf '\n%-22s %8d %8d %6d\n' "total" "$total_lines" "$total_code" "$total_files"
-printf '%-22s %8d %8d %6d\n' "docs (*.md)" "$docs_lines" "$docs_code" "$docs_files"
-printf '%-22s %8d %8d %6d\n' "third_party/ (uACPI)" "$third_lines" "$third_code" "$third_files"
+echo "kiln: lines of code (no blank lines; files git tracks or would add; build output, docs and third_party/ left out)"
+table l_lines l_files "by language"
+table a_lines a_files "by area"
+printf '\n%-22s %8d %6d\n' "total" "$total_lines" "$total_files"
+printf '%-22s %8d %6d\n' "docs (*.md)" "$docs_lines" "$docs_files"
+printf '%-22s %8d %6d\n' "third_party/ (uACPI)" "$third_lines" "$third_files"
 
 if (( show_files )); then
     echo
