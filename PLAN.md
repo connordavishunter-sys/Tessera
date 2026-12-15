@@ -148,6 +148,18 @@ virtio-net isn't needed for the GUI; it can go before or after.
     event loop on top of step 6.
 15. **A terminal running glaze**, the first real app.
 
+Style: "Clay" by default, light warm paper tones (desktop `#E9E4DE`,
+windows `#FBF9F7`, text `#2A2723`, terracotta accent `#C4572B`), with
+"Ember" as its dark mode (desktop `#161514`, windows `#232120`, text
+`#E9E2DC`, ember accent `#E8743B`). One accent, used for focus, the
+cursor and selections; every colour, radius and spacing in one theme
+file. Windows with ~10 px anti-aliased corners, a soft cached shadow
+and faint 1 px borders; a 4/8 px spacing grid; 150-200 ms eased
+animations (needing step 12's frame tick); logical pixels with a scale
+factor from the start. Fonts: Inter for the interface, JetBrains Mono
+for the terminal (both OFL; downloading them needs the user's OK).
+No live blur on a CPU compositor.
+
 ## Later, optional
 
 SMP is not needed for the GUI: one core composes and flushes a 1080p
