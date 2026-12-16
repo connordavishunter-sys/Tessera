@@ -382,6 +382,47 @@ pub mod display {
     pub fn activate(h: u64, id: u64) -> Result<()> {
         call_in(h, &mut request(ACTIVATE, &[id], b""), 5_000)
     }
+    /// Minimize window `id` (any client's).
+    pub fn minimize(h: u64, id: u64) -> Result<()> {
+        call_in(h, &mut request(MINIMIZE, &[id], b""), 5_000)
+    }
+    /// Make surface `id` a `WINDOW` or a `PANEL`.
+    pub fn set_role(h: u64, id: u64, role: u64) -> Result<()> {
+        call_in(h, &mut request(SET_ROLE, &[id, role], b""), 5_000)
+    }
+    /// Name surface `id` (cut to `TITLE_MAX` bytes, at a character).
+    pub fn set_title(h: u64, id: u64, title: &str) -> Result<()> {
+        call_in(h, &mut request(SET_TITLE, &[id], cut(title, TITLE_MAX).as_bytes()), 5_000)
+    }
+    /// `s`, no longer than `n` bytes, cut at a character.
+    pub fn cut(s: &str, n: usize) -> &str {
+        let mut end = s.len().min(n);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+    /// The windows, bottom to top, into `out`: (id, `LIST_*` flags); how
+    /// many.
+    pub fn list(h: u64, out: &mut [(u64, u32); MAX_SURFACES]) -> Result<usize> {
+        let mut m = request(LIST, &[], b"");
+        call_in(h, &mut m, 5_000)?;
+        let n = (m.args[0] as usize).min(MAX_SURFACES);
+        for (i, e) in out[..n].iter_mut().enumerate() {
+            let d = &m.data[i * LIST_ENTRY..];
+            *e = (u64::from_le_bytes(d[..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()));
+        }
+        Ok(n)
+    }
+    /// Surface `id`'s title, into `out`; its length.
+    pub fn title(h: u64, id: u64, out: &mut [u8; TITLE_MAX]) -> Result<usize> {
+        let mut m = request(TITLE, &[id], b"");
+        call_in(h, &mut m, 5_000)?;
+        let b = m.bytes();
+        let n = b.len().min(TITLE_MAX);
+        out[..n].copy_from_slice(&b[..n]);
+        Ok(n)
+    }
 
     /// A surface that outlives the display server: it remembers its memory,
     /// size and place, and when the server has been restarted (a call says
@@ -397,6 +438,11 @@ pub mod display {
         pub x: i32,
         pub y: i32,
         pub style: Style,
+        /// Its role (`set_role`) and title (`set_title`), given again
+        /// when it is shown again.
+        role: u64,
+        title: [u8; TITLE_MAX],
+        title_len: usize,
     }
 
     /// How many times the display server behind `h` has been restarted
@@ -417,7 +463,7 @@ pub mod display {
         /// `new`, transparent or with a margin.
         #[allow(clippy::too_many_arguments)]
         pub fn styled(disp: u64, mem: u64, to: u64, w: u32, h: u32, x: i32, y: i32, style: Style) -> Result<Window> {
-            let mut win = Window { disp, mem, to, id: 0, w, h, x, y, style };
+            let mut win = Window { disp, mem, to, id: 0, w, h, x, y, style, role: WINDOW, title: [0; TITLE_MAX], title_len: 0 };
             win.attach()?;
             Ok(win)
         }
@@ -431,6 +477,13 @@ pub mod display {
                 match r {
                     Ok(id) => {
                         self.id = id;
+                        if self.role != WINDOW {
+                            set_role(self.disp, id, self.role)?;
+                        }
+                        if self.title_len > 0 {
+                            let t = core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("");
+                            set_title(self.disp, id, t)?;
+                        }
                         return Ok(());
                     }
                     Err(ref e) if e.code == E_DEAD => sleep(10),
@@ -491,6 +544,18 @@ pub mod display {
         }
         pub fn set_state(&mut self, state: u64) -> Result<()> {
             self.again(|s| set_state(s.disp, s.id, state))
+        }
+        /// Make it a `PANEL` (or a `WINDOW` again).
+        pub fn set_role(&mut self, role: u64) -> Result<()> {
+            self.role = role;
+            self.again(|s| set_role(s.disp, s.id, role))
+        }
+        /// Name it.
+        pub fn set_title(&mut self, title: &str) -> Result<()> {
+            let t = cut(title, TITLE_MAX);
+            self.title[..t.len()].copy_from_slice(t.as_bytes());
+            self.title_len = t.len();
+            self.again(|s| set_title(s.disp, s.id, t))
         }
         pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
             self.again(|s| move_to(s.disp, s.id, x, y))?;

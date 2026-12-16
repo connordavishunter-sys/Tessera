@@ -378,15 +378,15 @@ def reference(theme, focused, size=None, maximized=False):
 FONTS_W, FONTS_H, MARGIN, TITLE_H = 520, 240, 24, 36
 
 
-def compare(st, x, y, theme, focused, what, size=None, maximized=False):
+def compare(st, x, y, theme, focused, what, size=None, maximized=False, above=None):
     """The `fonts` window with its frame at (x, y) against the host's (what
-    of it is on screen, but for the bottom right pixel: the pointer waits
-    there)."""
+    of it is on screen above row `above`, but for the bottom right pixel:
+    the pointer waits there)."""
     sw, sh, ref = reference(theme, focused, size, maximized)
     time.sleep(0.2)
     w, h, px = shot(st)
     x, y = x - MARGIN, y - MARGIN
-    seen = [(i, j) for j in range(max(0, -y), min(sh, h - y)) for i in range(max(0, -x), min(sw, w - x)) if (x + i, y + j) != (w - 1, h - 1)]
+    seen = [(i, j) for j in range(max(0, -y), min(sh, (above or h) - y)) for i in range(max(0, -x), min(sw, w - x)) if (x + i, y + j) != (w - 1, h - 1)]
     bad = [(i, j, px(x + i, y + j), ref(i, j)) for i, j in seen if px(x + i, y + j) != ref(i, j)]
     check(not bad, f"{what}: {len(bad)} of {len(seen)} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
     check(len(set(ref(i, j) for j in range(0, sh, 3) for i in range(0, sw, 3))) > 50, f"{theme}: anti-aliased text, many shades")
@@ -568,3 +568,159 @@ def test_controls(m, st):
     check(re.fullmatch(r"wait: task \d+ 'fonts' exited with 0\n", out), "fonts ended by itself", out)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the controls")
+
+
+# The shell's taskbar (gfx::taskbar): its height, the clock's room, and a
+# button's widest, its padding and the gap between buttons.
+BAR_H, CLOCK_W, BUTTON_W, BAR_PAD, BAR_GAP = 48, 80, 200, 8, 4
+
+
+def bar_button(w, h, n, i):
+    """The middle of button i of n on the taskbar."""
+    bw = min(BUTTON_W, (w - 2 * BAR_PAD - CLOCK_W - (n - 1) * BAR_GAP) // n)
+    return BAR_PAD + i * (bw + BAR_GAP) + bw // 2, h - BAR_H // 2
+
+
+def compare_bar(st, what, *buttons):
+    """The taskbar against the host's, with these buttons ("<title>:f"
+    focused, ":m" minimized, ":-"), but for the clock."""
+    path = "build/test-sample-taskbar.ppm"
+    w, h, px = shot(st)
+    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path, "taskbar", str(w), *buttons], check=True)
+    data = open(path, "rb").read()
+    f = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    rw, rgb = int(f[1]), data[f.end():]
+    check(rw == w, "the reference as wide as the screen", rw)
+    ref = lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3])
+    seen = [(x, y) for y in range(BAR_H) for x in range(w - CLOCK_W)]
+    bad = [(x, y, px(x, h - BAR_H + y), ref(x, y)) for x, y in seen if px(x, h - BAR_H + y) != ref(x, y)]
+    check(not bad, f"the taskbar, {what}: {len(bad)} of {len(seen)} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
+
+
+def test_taskbar(m, st):
+    """The shell (`shell`): a taskbar along the bottom of the screen, a
+    panel the display server keeps above the windows and never gives the
+    keyboard. It has a button for each window, with the window's title, in
+    the order they came, every pixel as the host draws it, and a clock.
+    A click on a window's button shows it and gives it the keyboard, or
+    minimizes it if it had it. A maximized window leaves the taskbar's band
+    free: killed, the taskbar goes and the window grows over its band;
+    started again, it finds the windows and the window shrinks back. A
+    restarted display server gets the panel, and the windows' titles,
+    again."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        at(w - 1, h - 1)  # on the clock, out of the way
+
+    def start_shell():
+        start = len(m.text())
+        out = m.run("start +display +fs +time shell")
+        job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+        check(job, "start shell", out)
+        since(m, start, rf"shell: taskbar {w}x{BAR_H} at 0,{h - BAR_H}\n", 10)
+        return job[1], start
+
+    def start_fonts(x, y):
+        start = len(m.text())
+        out = m.run(f"start +display +fs fonts {x} {y} clay")
+        job = re.search(r"start: job (\d+): task \d+ 'fonts'\n", out)
+        check(job, "start fonts", out)
+        sid = int(m.expect(rf"fonts: surface (\d+), 520x240 at {x},{y} \(clay; [^)]*\)\n", 10)[1])
+        return job[1], sid, start
+
+    at(w - 1, h - 1)
+    shell, start = start_shell()
+    since(m, start, r"shell: no windows\n")
+    wait_info(m, "the taskbar, not focused", lambda i: i["surfaces"] == 1 and i["focus"] == 0)
+    time.sleep(0.2)
+    compare_bar(st, "no windows")
+    _, _, px = shot(st)
+    check(any(px(x, y)[0] < 0x80 for x in range(w - CLOCK_W, w - 1) for y in range(h - BAR_H, h)), "the clock drawn")
+    # A window: its button, focused.
+    fonts1, sid1, start = start_fonts(60, 40)
+    since(m, start, r"shell: 'Fonts' focused\n", 5)
+    time.sleep(0.2)
+    compare_bar(st, "a window", "Fonts:f")
+    check(m.run("display list") == f"display: surface {sid1} 'Fonts' focused\n", "display list")
+    # Its button minimizes it, then shows it again.
+    start = len(m.text())
+    click(*bar_button(w, h, 1, 0))
+    since(m, start, r"shell: 'Fonts' minimized\n", 5)
+    wait_info(m, "nothing focused", lambda i: i["focus"] == 0)
+    time.sleep(0.2)
+    compare_bar(st, "minimized", "Fonts:m")
+    start = len(m.text())
+    click(*bar_button(w, h, 1, 0))
+    since(m, start, r"shell: 'Fonts' focused\n", 5)
+    wait_info(m, "it focused again", lambda i: i["focus"] == sid1)
+    compare(st, 60, 40, "clay", True, "shown again by the taskbar")
+    # A second window, reaching down behind the taskbar; the first's
+    # button raises the first.
+    fonts2, sid2, start = start_fonts(300, h - 150)
+    since(m, start, r"shell: 'Fonts', 'Fonts' focused\n", 5)
+    time.sleep(0.2)
+    compare_bar(st, "a new window behind it", "Fonts:-", "Fonts:f")
+    start = len(m.text())
+    click(*bar_button(w, h, 2, 0))
+    since(m, start, r"shell: 'Fonts' focused, 'Fonts'\n", 5)
+    wait_info(m, "the first focused", lambda i: i["focus"] == sid1)
+    time.sleep(0.2)
+    compare_bar(st, "two windows", "Fonts:f", "Fonts:-")
+    # Clicking the taskbar itself takes the keyboard from no one.
+    click(w // 2, h - BAR_H // 2)
+    time.sleep(0.1)
+    check(info(m)["focus"] == sid1, "the first still focused")
+    # Maximized: all but the taskbar's band, which stays on top.
+    start = len(m.text())
+    x, y = control(60, 520, 2)
+    click(x, 40 + y)
+    since(m, start, rf"fonts: {w}x{h - BAR_H - TITLE_H} at 0,0, maximized\n", 5)
+    compare(st, 0, 0, "clay", True, "maximized above the taskbar", (w, h - BAR_H - TITLE_H), True, h - BAR_H)
+    compare_bar(st, "over a maximized window", "Fonts:f", "Fonts:-")
+    # The shell killed: the window grows over the band; back, it shrinks.
+    start = len(m.text())
+    check("was killed" in m.run(f"kill {shell}"), "kill the shell")
+    since(m, start, rf"fonts: {w}x{h - TITLE_H} at 0,0, maximized\n", 5)
+    shell, start = start_shell()
+    since(m, start, r"shell: 'Fonts' focused, 'Fonts'\n", 5)
+    since(m, start, rf"fonts: {w}x{h - BAR_H - TITLE_H} at 0,0, maximized\n", 5)
+    compare(st, 0, 0, "clay", True, "maximized, the taskbar back", (w, h - BAR_H - TITLE_H), True, h - BAR_H)
+    compare_bar(st, "started again", "Fonts:f", "Fonts:-")
+    # A restarted display server: the panel and the titles shown again.
+    check("was killed" in m.run(f"kill {fonts1}"), "kill the first fonts")
+    start = len(m.text())
+    m.run("display crash")
+    since(m, start, r"kiln: restarted task \d+ 'display'")
+    f = since(m, start, r"shell: shown again as (\d+)\n", 5)
+    since(m, start, r"fonts: shown again as (\d+)", 5)
+    out = wait_until(m, "display list", lambda o: re.fullmatch(r"display: surface \d+ 'Fonts'( focused)?\n", o))
+    time.sleep(0.3)
+    flag = "f" if "focused" in out else "-"
+    compare_bar(st, "after the display server's restart", f"Fonts:{flag}")
+    for j in (fonts2, shell):
+        check("was killed" in m.run(f"kill {j}"), "kill a client")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the taskbar")
+
+
+def wait_until(m, cmd, cond, timeout=3):
+    """Run `cmd` until its output satisfies `cond`; the output."""
+    end = time.monotonic() + timeout
+    while True:
+        out = m.run(cmd)
+        if cond(out):
+            return out
+        check(time.monotonic() < end, f"`{cmd}`", out)
+        time.sleep(0.1)

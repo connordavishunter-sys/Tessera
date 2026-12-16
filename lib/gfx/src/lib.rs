@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod frame;
 pub mod sample;
+pub mod taskbar;
 pub mod text;
 pub mod theme;
 

@@ -73,7 +73,8 @@ You need:
 ```bash
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet), serial log here
-                # the GUI: in glaze, `display on`, then `start +display +fs fonts 80 60`
+                # the GUI: in glaze, `display on`, `start +display +fs +time shell`
+                # (the taskbar), then `start +display +fs fonts 80 60`
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
                 # both give QEMU a virtio disk, build/disk.img, made once and kept:
                 # /disk lives there (rm it for a fresh one; DISK=... for another)
@@ -460,6 +461,13 @@ where text lands, the frame and its shadow, the controls).
 pointer's arrows in the band, the least size kept), maximizes it,
 double-clicks its title bar, minimizes and activates it, and closes it,
 comparing every pixel with what `gfxref` draws at each size.
+`taskbar` starts the shell and checks its taskbar against `gfxref`'s,
+button by button, as windows come, minimize and come back by their
+buttons; that clicking the taskbar takes the keyboard from no window;
+that a maximized window leaves the taskbar's band free, grows over it
+when the shell is killed and shrinks back when it starts again; and that
+the taskbar and the windows' titles come back after the display server
+restarts.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -506,8 +514,8 @@ files, that `..` is refused and a copy of the root without `WRITE` (and
 everything opened through it) can't write, that handles from before an fs
 restart still work after it, that a restart rolls forward exactly the
 chunks since the checkpoint, that 9000 overwrites go round the ramdisk
-many times on checkpoints alone, that a 1 MB file and its copy (twice the
-old limit for all files) go in and out in 256 KiB calls, that deleting
+many times on checkpoints alone, that a 700 KiB file and its copy (more
+than the old limit for all files) go in and out in 256 KiB calls, that deleting
 every other small file leaves segments `fs compact` cleans, that a big
 read refuses a missing, read-only or too small buffer, that glaze can read
 but not write the ramdisk or take its storage, that the volume outlives a
@@ -708,7 +716,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
-| `display [on\|off\|crash\|activate <s>]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `activate <s>` shows surface `s` if minimized, raises it and gives it the keyboard. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart). `start +display +fs fonts <x> <y> [clay\|ember]` shows the toolkit's text and shapes (a window with minimize, maximize and close, resized by its edges) |
+| `display [on\|off\|crash\|activate <s>\|minimize <s>\|list]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `activate <s>` shows surface `s` if minimized, raises it and gives it the keyboard, `minimize <s>` hides it, and `list` lists the windows with their titles. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart). `start +display +fs fonts <x> <y> [clay\|ember]` shows the toolkit's text and shapes (a window with minimize, maximize and close, resized by its edges). `start +display +fs +time shell [clay\|ember]` shows the taskbar |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -1641,6 +1649,26 @@ screen is still hidden: if so, the dead one had it, and the new one takes
 it straight back and draws; the surfaces come back within a second. The
 stacking order and the focus start afresh. Until there is a terminal window (G6) the GUI is
 something to turn on, not where the machine starts.
+
+**The shell.** `shell` (`start +display +fs +time shell`) is the
+desktop's taskbar, a program of its own that can be killed and started
+again. It makes its surface, along the bottom of the screen, a panel
+(`SET_ROLE`, which needs `R_SHOW`): the display server keeps panels above
+the windows, gives them no keyboard (clicking the taskbar leaves the
+focus where it was), and leaves the band a panel covers along the top or
+bottom edge out of the work area, where windows are maximized to;
+when that changes (the shell starts, or dies) maximized windows are asked
+for the new size. Panels hear when the windows change (`WINDOWS`: one
+came or went, or its title, state or focus changed) and list them
+(`LIST`, `TITLE`); the toolkit names each window after its title
+(`SET_TITLE`). The taskbar has a button for each window, in the order
+they came: its title, lit under the pointer, with an accent bar below it
+while the window has the keyboard and muted while it is minimized; a
+click shows the window and gives it the keyboard, or minimizes it if it
+had it already (`ACTIVATE`, `MINIMIZE`). At the right is the clock,
+hours and minutes from the time service. A restarted display server gets
+the panel back, and the windows their titles: `display::Window` gives
+both again with the surface.
 
 **Toolkit.** GUI programs draw with `gfx` (`lib/gfx`): a canvas that is
 a tiny-skia pixmap (anti-aliased shapes: rounded rectangles, outlines),

@@ -251,3 +251,34 @@ fn before_rgb(d: &[u8], w: u32, x: i32, y: i32) -> u32 {
     let i = ((y * w as i32 + x) * 4) as usize;
     (d[i] as u32) << 16 | (d[i + 1] as u32) << 8 | d[i + 2] as u32
 }
+
+#[test]
+fn taskbar() {
+    use gfx::taskbar::{self, BUTTON_W, Button, CLOCK_W, H};
+    let t = gfx::theme::CLAY;
+    // Two buttons: full width, side by side; nothing between them is one.
+    let (a, b) = (taskbar::button_rect(1280, 2, 0), taskbar::button_rect(1280, 2, 1));
+    assert_eq!((a.w(), b.w()), (BUTTON_W, BUTTON_W));
+    assert!(a.x1 < b.x0 && a.y0 > 0 && a.y1 < H);
+    assert_eq!(taskbar::button_at(1280, 2, a.x0 + 5, H / 2), Some(0));
+    assert_eq!(taskbar::button_at(1280, 2, b.x1 - 1, H / 2), Some(1));
+    assert_eq!(taskbar::button_at(1280, 2, a.x1, H / 2), None);
+    assert_eq!(taskbar::button_at(1280, 2, a.x0 + 5, 0), None);
+    // Sixteen on a narrow bar: narrower, all short of the clock.
+    let last = taskbar::button_rect(800, 16, 15);
+    assert!(last.w() < BUTTON_W && last.x1 <= 800 - CLOCK_W, "{:?}", last);
+    // Drawn: the focused one lit, with the accent below its title; the
+    // minimized one's title muted; the top edge a line.
+    let mut ui = inter();
+    let mut cv = Canvas::new(1280, H as u32).unwrap();
+    let bs = [Button { title: "One", focused: true, minimized: false }, Button { title: "Two", focused: false, minimized: true }];
+    taskbar::draw(&mut cv, &t, &mut ui, &bs, None, "12:34");
+    assert_eq!(cv.get(640, 0), t.border);
+    assert_eq!(cv.get(a.x1 - 4, a.y0 + 4), t.border);
+    assert_eq!(cv.get((a.x0 + a.x1) / 2, a.y1 - 2), t.accent);
+    assert_eq!(cv.get(b.x1 - 4, b.y0 + 4), t.window);
+    let darkest = |r: gfx::Rect| (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| cv.get(x, y) & 0xFF).min().unwrap();
+    assert_eq!(darkest(a), t.text & 0xFF, "the focused title in the text colour");
+    assert_eq!(darkest(b), t.muted & 0xFF, "the minimized title muted");
+    assert!(darkest(taskbar::clock_rect(1280)) < 0x80, "the clock drawn");
+}

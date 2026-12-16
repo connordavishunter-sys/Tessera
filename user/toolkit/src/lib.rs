@@ -206,7 +206,9 @@ impl App {
                 let t = &self.theme;
                 let (min_w, min_h) = (self.min.0 as u32, (self.min.1 + t.title_h) as u32);
                 let style = display::Style { flags: display::ALPHA | display::RESIZABLE, margin: t.margin as u32, min_w, min_h };
-                let win = display::Window::styled(self.disp, self.buf.mem, self.to, cw, ch, self.x, self.y, style).map_err(|e| e.code)?;
+                let mut win = display::Window::styled(self.disp, self.buf.mem, self.to, cw, ch, self.x, self.y, style).map_err(|e| e.code)?;
+                // Named, for the taskbar.
+                let _ = win.set_title(&self.title);
                 self.win = Some(win);
                 Ok(())
             }

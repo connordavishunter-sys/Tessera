@@ -4,7 +4,12 @@
 //! with the fonts in third_party/fonts, as kiln does, and
 //! write what the display server shows of it as a binary PPM: the whole
 //! surface, shadow included, blended over the Clay desktop.
+//!
+//! `gfxref <out.ppm> taskbar <w> [<title>:<f|m|->...]`: the shell's
+//! taskbar, `w` wide, in Clay, with a button for each window (`f`: it has
+//! the keyboard, `m`: minimized), no button under the pointer, no clock.
 
+use gfx::taskbar::{self, Button};
 use gfx::{Canvas, Font, Frame, Rect, Theme, sample, theme};
 
 fn font(path: &str) -> Font {
@@ -32,9 +37,22 @@ fn main() {
         eprintln!("usage: gfxref <out.ppm> [clay|ember] [focused|-] [<w> <h> [max]]");
         std::process::exit(2);
     };
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/fonts/");
+    if args.get(2).is_some_and(|a| a == "taskbar") {
+        let w: i32 = args.get(3).expect("taskbar <w>").parse().expect("not a number");
+        let buttons: Vec<Button> = args[4..]
+            .iter()
+            .map(|a| {
+                let (title, how) = a.rsplit_once(':').expect("<title>:<f|m|->");
+                Button { title, focused: how.contains('f'), minimized: how.contains('m') }
+            })
+            .collect();
+        let mut cv = Canvas::new(w as u32, taskbar::H as u32).unwrap();
+        taskbar::draw(&mut cv, &theme::CLAY, &mut font(&format!("{root}Inter-Regular.ttf")), &buttons, None, "");
+        return write(out, &cv);
+    }
     let t = args.get(2).map_or(Some(theme::CLAY), |n| Theme::by_name(n)).expect("no such theme");
     let focused = args.get(3).is_some_and(|a| a == "focused");
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/fonts/");
     let (mut ui, mut mono) = (font(&format!("{root}Inter-Regular.ttf")), font(&format!("{root}JetBrainsMono-Regular.ttf")));
     let num = |i: usize, d: i32| args.get(i).map_or(d, |a| a.parse().expect("not a number"));
     let (cw, ch) = (num(4, sample::W), num(5, sample::H));
@@ -43,7 +61,12 @@ fn main() {
     let (w, h) = Frame::size(&t, cw, ch + t.title_h);
     let mut cv = Canvas::new(w, h).unwrap();
     sample::window(&mut cv, &frame, &mut ui, &mut mono, &t, focused);
-    let (w, h) = (w as usize, h as usize);
+    write(out, &cv);
+}
+
+/// `cv` blended over the Clay desktop, as a binary PPM.
+fn write(out: &str, cv: &Canvas) {
+    let (w, h) = (cv.w() as usize, cv.h() as usize);
     let mut px = vec![0u32; w * h];
     cv.copy_to(Rect::new(0, 0, w as i32, h as i32), &mut px, w);
     let mut ppm = format!("P6\n{} {}\n255\n", w, h).into_bytes();

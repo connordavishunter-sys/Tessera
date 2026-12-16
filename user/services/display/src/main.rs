@@ -28,6 +28,13 @@
 //! (`INPUT_BIT`). A press raises and focuses its surface; a drag (the
 //! client's `GRAB`, or Alt held) moves it.
 //!
+//! Panels (`SET_ROLE`: the shell's taskbar) are kept above the windows and
+//! never get the keyboard; one along the screen's top or bottom edge
+//! takes its band out of the work area, where windows are maximized to,
+//! and maximized windows are asked for the new size whenever that
+//! changes. Panels hear when the windows change (`WINDOWS`), and list
+//! them (`LIST`, `TITLE`).
+//!
 //! A restarted display server that finds the console still hidden (the
 //! dead one had the screen) takes it straight back and draws; otherwise
 //! the console keeps it. Its clients show their surfaces again themselves:
@@ -37,7 +44,7 @@
 #![no_main]
 
 use ulib::proto::{console, display::*, input};
-use ulib::proto::display::{MAX_SURFACES, QUEUE};
+use ulib::proto::display::{LIST_ENTRY, MAX_SURFACES, QUEUE, TITLE_MAX};
 use ulib::proto::input::Event;
 use ulib::*;
 
@@ -208,6 +215,10 @@ struct Surface {
     /// tick (the client is told once the frame is drawn).
     damaged: bool,
     shown: bool,
+    /// `WINDOW` or `PANEL`, and its title (`SET_TITLE`).
+    role: u64,
+    title: [u8; TITLE_MAX],
+    title_len: usize,
     /// Its events not read yet: `queued` of them from `head`, oldest
     /// first; `dropped` since the last READ; `woken`: it has new ones its
     /// client hasn't been told of.
@@ -237,7 +248,7 @@ impl Surface {
             return Some(0);
         }
         let n = RESIZE_BAND;
-        if !self.resizable || self.state != NORMAL || x < b.x0 - n || x >= b.x1 + n || y < b.y0 - n || y >= b.y1 + n {
+        if !self.resizable || self.state != NORMAL || self.role != WINDOW || x < b.x0 - n || x >= b.x1 + n || y < b.y0 - n || y >= b.y1 + n {
             return None;
         }
         // Near a corner (a band's length from it), both edges.
@@ -261,13 +272,13 @@ impl Surface {
 
     /// Queue `e`, with the pointer at `p` (screen) made the surface's own.
     fn push(&mut self, mut e: Event, p: (usize, usize)) {
-        if !matches!(e.kind, input::KEY | FOCUS | LEAVE | PLACED | CONFIGURE) {
+        if !matches!(e.kind, input::KEY | FOCUS | LEAVE | PLACED | CONFIGURE | WINDOWS) {
             (e.x, e.y) = ((p.0 as i64 - self.x) as i32, (p.1 as i64 - self.y) as i32);
         }
         self.woken = true;
         // The pointer's position, and the size asked for: only the latest
         // matters.
-        if (e.kind == POINTER || e.kind == CONFIGURE) && self.queued > 0 {
+        if matches!(e.kind, POINTER | CONFIGURE | WINDOWS) && self.queued > 0 {
             let last = (self.head + self.queued - 1) % QUEUE;
             if self.queue[last].kind == e.kind {
                 self.queue[last] = e;
@@ -429,6 +440,10 @@ struct Display {
     /// Buttons down (bit n-1 for button n), and whether an Alt key is.
     buttons: u32,
     alt: u32,
+    /// The windows changed since panels were last told (`WINDOWS`), and
+    /// the work area maximized windows were last sized to.
+    changed: bool,
+    work: Rect,
 }
 
 const NONE: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
@@ -494,6 +509,12 @@ impl Display {
     /// Tell the clients of surfaces with new events (after each message:
     /// input, a press, a surface's coming and going all queue them).
     fn wake(&mut self) {
+        self.rework();
+        if core::mem::take(&mut self.changed) {
+            for s in self.surfaces.iter_mut().flatten().filter(|s| s.role == PANEL) {
+                s.push(ev(WINDOWS, 0, 0), (0, 0));
+            }
+        }
         let mut i = 0;
         while i < MAX_SURFACES {
             if let Some(s) = self.surfaces[i].as_mut().filter(|s| s.woken) {
@@ -548,39 +569,87 @@ impl Display {
         }
     }
 
-    /// The topmost surface that is shown (0: none).
+    /// The topmost window that is shown (0: none).
     fn top_shown(&self) -> u64 {
-        self.surfaces.iter().flatten().filter(|s| !s.minimized).last().map_or(0, |t| t.id)
+        self.surfaces.iter().flatten().filter(|s| !s.minimized && s.role == WINDOW).last().map_or(0, |t| t.id)
     }
 
-    /// The screen, less what panels keep for themselves: where windows
-    /// are maximized to.
+    /// Whether surface `id` is a window (not a panel).
+    fn is_window(&self, id: u64) -> bool {
+        self.index(id).is_some_and(|i| self.surfaces[i].as_ref().unwrap().role == WINDOW)
+    }
+
+    /// The screen, less what panels keep for themselves (the band each
+    /// covers along the top or bottom edge): where windows are maximized
+    /// to.
     fn work_area(&self) -> Rect {
-        self.screen.as_ref().map_or(NONE, |s| s.all())
+        let Some(sc) = self.screen.as_ref() else { return NONE };
+        let all = sc.all();
+        let mut w = all;
+        for s in self.surfaces.iter().flatten().filter(|s| s.role == PANEL) {
+            let r = s.rect().intersect(all);
+            if r.is_empty() {
+                continue;
+            }
+            if r.y1 == all.y1 {
+                w.y1 = w.y1.min(r.y0);
+            } else if r.y0 == all.y0 {
+                w.y0 = w.y0.max(r.y1);
+            }
+        }
+        if w.is_empty() { all } else { w }
+    }
+
+    /// The work area changed: maximized windows are asked for its size.
+    fn rework(&mut self) {
+        let w = self.work_area();
+        if w == self.work {
+            return;
+        }
+        self.work = w;
+        if w.is_empty() {
+            return;
+        }
+        for s in self.surfaces.iter_mut().flatten().filter(|s| s.role == WINDOW && s.state == MAXIMIZED) {
+            s.target = Some((w, 0));
+            s.push(Event { kind: CONFIGURE, code: 0, value: MAXIMIZED as i32, x: (w.x1 - w.x0) as i32, y: (w.y1 - w.y0) as i32 }, (0, 0));
+        }
     }
 
     /// Give surface `id` (0: none) the keyboard.
     fn set_focus(&mut self, id: u64) {
         if self.focus != id {
+            self.changed = true;
             self.send(self.focus, ev(FOCUS, 0, 0));
             self.focus = id;
             self.send(id, ev(FOCUS, 0, 1));
         }
     }
 
-    /// Put surface `id` on top of the others.
+    /// Put surface `id` on top of the others of its role (the windows
+    /// stay below the panels).
     fn raise(&mut self, id: u64) {
         let Some(i) = self.index(id) else { return };
-        let top = self.surfaces.iter().rposition(|s| s.is_some()).unwrap();
-        if i == top {
-            return;
+        let role = self.surfaces[i].as_ref().unwrap().role;
+        if self.surfaces.get(i + 1).is_none_or(|o| o.as_ref().is_none_or(|o| o.role > role)) {
+            return; // there already
         }
-        let s = self.surfaces[i].take();
-        for j in i..top {
+        self.place(i);
+    }
+
+    /// Move surface `i` to the top of its role's surfaces.
+    fn place(&mut self, i: usize) {
+        let Some(s) = self.surfaces[i].take() else { return };
+        for j in i..MAX_SURFACES - 1 {
             self.surfaces[j] = self.surfaces[j + 1].take();
         }
-        self.dirty = self.dirty.union(s.as_ref().unwrap().rect());
-        self.surfaces[top] = s;
+        // The last slot is free now: those above it move up into it.
+        let at = self.surfaces.iter().position(|o| o.as_ref().is_none_or(|o| o.role > s.role)).unwrap();
+        for j in (at + 1..MAX_SURFACES).rev() {
+            self.surfaces[j] = self.surfaces[j - 1].take();
+        }
+        self.dirty = self.dirty.union(s.rect());
+        self.surfaces[at] = Some(s);
     }
 
     /// The pointer moved: drag, or tell the surface it is over now (and
@@ -613,7 +682,7 @@ impl Display {
             if self.buttons == 0 {
                 let (id, edges) = self.hit();
                 self.raise(id);
-                if id != 0 {
+                if self.is_window(id) {
                     self.set_focus(id);
                 }
                 if edges != 0 {
@@ -627,7 +696,7 @@ impl Display {
                             self.hover = 0;
                         }
                     }
-                } else if code == 1 && self.alt != 0 && id != 0 {
+                } else if code == 1 && self.alt != 0 && self.is_window(id) {
                     self.start_drag(id);
                 } else {
                     self.pressed = id;
@@ -800,6 +869,7 @@ impl Display {
     fn remove(&mut self, i: usize) {
         let Some(s) = self.surfaces[i].take() else { return };
         self.dirty = self.dirty.union(s.rect());
+        self.changed |= s.role == WINDOW;
         mem_unmap(s.pixels as u64);
         handle_close(s.mem);
         handle_close(s.to);
@@ -830,10 +900,11 @@ impl Display {
     fn minimize(&mut self, id: u64) {
         let Some(i) = self.index(id) else { return };
         let s = self.surfaces[i].as_mut().unwrap();
-        if s.minimized {
+        if s.minimized || s.role != WINDOW {
             return;
         }
         s.minimized = true;
+        self.changed = true;
         self.dirty = self.dirty.union(s.rect());
         if self.hover == id {
             self.send(id, ev(LEAVE, 0, 0));
@@ -859,8 +930,12 @@ impl Display {
     fn activate(&mut self, id: u64) -> u64 {
         let Some(i) = self.index(id) else { return E_NOENT };
         let s = self.surfaces[i].as_mut().unwrap();
+        if s.role != WINDOW {
+            return E_INVAL;
+        }
         if s.minimized {
             s.minimized = false;
+            self.changed = true;
             self.dirty = self.dirty.union(s.rect());
         }
         self.raise(id);
@@ -877,6 +952,9 @@ impl Display {
         let work = self.work_area();
         let s = self.surfaces[i].as_mut().unwrap();
         let id = s.id;
+        if s.role != WINDOW {
+            return E_INVAL;
+        }
         let to = match (m.args[1], s.state) {
             (MINIMIZED, _) => {
                 self.minimize(id);
@@ -891,6 +969,7 @@ impl Display {
             _ => return E_INVAL,
         };
         s.state = m.args[1];
+        self.changed = true;
         s.target = Some((to, 0));
         s.push(Event { kind: CONFIGURE, code: 0, value: s.state as i32, x: (to.x1 - to.x0) as i32, y: (to.y1 - to.y0) as i32 }, (0, 0));
         if self.drag.is_some_and(|d| d.0 == id) {
@@ -1034,6 +1113,9 @@ impl Display {
             state: NORMAL,
             restore: NONE,
             minimized: false,
+            role: WINDOW,
+            title: [0; TITLE_MAX],
+            title_len: 0,
             target: None,
             damaged: true,
             shown: false,
@@ -1043,9 +1125,10 @@ impl Display {
             dropped: 0,
             woken: false,
         };
-        self.dirty = self.dirty.union(s.rect());
         self.surfaces[slot] = Some(s);
-        // A new surface has the keyboard.
+        // Below the panels; a new window has the keyboard.
+        self.place(slot);
+        self.changed = true;
         self.set_focus(self.next_id);
         Ok(self.next_id)
     }
@@ -1091,10 +1174,82 @@ impl Display {
             Err(e) => return e,
         };
         let id = self.surfaces[i].as_ref().unwrap().id;
-        if self.buttons & 1 == 0 || self.pressed != id {
+        if self.buttons & 1 == 0 || self.pressed != id || !self.is_window(id) {
             return E_INVAL;
         }
         self.start_drag(id);
+        0
+    }
+
+    /// Make a surface of the caller's a window or a panel.
+    fn set_role(&mut self, m: &Message) -> u64 {
+        let i = match self.find(m.args[0], m.badge) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let role = m.args[1];
+        if role != WINDOW && role != PANEL {
+            return E_INVAL;
+        }
+        let s = self.surfaces[i].as_mut().unwrap();
+        if s.role == role {
+            return 0;
+        }
+        let id = s.id;
+        s.role = role;
+        (s.state, s.minimized, s.target) = (NORMAL, false, None);
+        self.changed = true;
+        self.place(i);
+        if role == PANEL {
+            if self.drag.is_some_and(|d| d.0 == id) {
+                self.drag = None;
+            }
+            if self.resize.is_some_and(|r| r.id == id) {
+                self.resize = None;
+            }
+            if self.focus == id {
+                self.set_focus(0);
+                self.set_focus(self.top_shown());
+            }
+        }
+        0
+    }
+
+    fn set_title(&mut self, m: &Message) -> u64 {
+        let i = match self.find(m.args[0], m.badge) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let s = self.surfaces[i].as_mut().unwrap();
+        let b = m.bytes();
+        let n = b.len().min(TITLE_MAX);
+        s.title[..n].copy_from_slice(&b[..n]);
+        s.title_len = n;
+        self.changed |= s.role == WINDOW;
+        0
+    }
+
+    /// The windows, bottom to top: id and flags.
+    fn list(&self, out: &mut Message) -> u64 {
+        let mut n = 0;
+        for s in self.surfaces.iter().flatten().filter(|s| s.role == WINDOW) {
+            let mut f = 0;
+            if s.minimized {
+                f |= LIST_MINIMIZED;
+            }
+            if s.state == MAXIMIZED {
+                f |= LIST_MAXIMIZED;
+            }
+            if self.focus == s.id {
+                f |= LIST_FOCUSED;
+            }
+            let d = &mut out.data[n * LIST_ENTRY..(n + 1) * LIST_ENTRY];
+            d[..8].copy_from_slice(&s.id.to_le_bytes());
+            d[8..].copy_from_slice(&f.to_le_bytes());
+            n += 1;
+        }
+        out.args[0] = n as u64;
+        out.len = (n * LIST_ENTRY) as u64;
         0
     }
 
@@ -1159,7 +1314,10 @@ fn main() {
         resize: None,
         buttons: 0,
         alt: 0,
+        changed: false,
+        work: NONE,
     };
+    d.work = d.work_area();
     // The endpoint's timer outlives a dead instance: ours starts with ON.
     timer_off(service());
     if had && d.turn_on() != 0 {
@@ -1225,6 +1383,27 @@ fn main() {
             ATTACH => d.attach(&m, &mut out),
             SET_STATE => d.set_state(&m),
             ACTIVATE => d.activate(m.args[0]),
+            SET_ROLE => d.set_role(&m),
+            SET_TITLE => d.set_title(&m),
+            LIST => d.list(&mut out),
+            TITLE => match d.index(m.args[0]) {
+                Some(i) => {
+                    let s = d.surfaces[i].as_ref().unwrap();
+                    out.set_bytes(&s.title[..s.title_len]);
+                    0
+                }
+                None => E_NOENT,
+            },
+            MINIMIZE => {
+                if d.is_window(m.args[0]) {
+                    d.minimize(m.args[0]);
+                    0
+                } else if d.index(m.args[0]).is_some() {
+                    E_INVAL
+                } else {
+                    E_NOENT
+                }
+            }
             _ => E_INVAL, // the kernel lets nothing else through
         };
         reply(r, &out);

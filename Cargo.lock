@@ -312,6 +312,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "shell"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "build-support",
+ "toolkit",
+ "ulib",
+]
+
+[[package]]
 name = "storage"
 version = "0.1.0"
 dependencies = [

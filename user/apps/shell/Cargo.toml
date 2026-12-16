@@ -1,0 +1,19 @@
+[package]
+name = "shell"
+version = "0.1.0"
+edition = "2024"
+description = "The desktop's taskbar: a button for each window, and a clock"
+
+[[bin]]
+name = "shell"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+toolkit.workspace = true
+
+[build-dependencies]
+build-support.workspace = true
