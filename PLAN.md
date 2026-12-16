@@ -43,6 +43,18 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
      margin the pointer goes through), with a title bar to drag it by.
   3. widgets: label, button, text field, a text grid for the terminal,
      layout, and a keymap from key codes to characters.
+- **G5½. A desktop**, before G5's widgets, in three parts:
+  1. window controls: minimize, maximize and close in the title bar, a
+     double click on it to maximize, and resizing by the edges (the
+     server asks for a size, the client hands over a buffer that size,
+     as Wayland's configure and attach), with resize cursors. Done.
+  2. a shell (`shell`, a program of its own, restartable): a taskbar at
+     the bottom (a button for each window, to minimize and restore it;
+     a clock), kept above the windows, and the room it takes left out of
+     maximized windows; the display server tells it what windows there
+     are.
+  3. a start menu (the apps, and power off) and icons on the desktop,
+     double-clicked to start their apps.
 - **G6. A terminal running glaze** (step 15).
 
 Then: virtio-gpu and virtio-input (steps 10 and 11), limits (step 7) as

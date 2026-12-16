@@ -5,13 +5,19 @@
 //! within `App::content`; then `present` shows what changed.
 //!
 //! The window has a frame (`gfx::Frame`): a transparent surface with the
-//! shadow in its margin, a title bar the window is dragged by, whose
-//! title shows whether the window has the keyboard. The app's events come
-//! with positions in its content area.
+//! shadow in its margin, a title bar the window is dragged by (a double
+//! click maximizes it, or puts it back), whose title shows whether the
+//! window has the keyboard, and the controls: minimize, maximize and
+//! close (which the app hears as `Event::Close`). The display server
+//! resizes the window by its edges: the toolkit draws the frame at the new
+//! size in a new buffer, and the app its content (`Event::Resized`), and
+//! the next `present` hands the buffer over. The app's events come with
+//! positions in its content area.
 #![no_std]
 
 pub use gfx;
 
+use gfx::frame::Control;
 use gfx::{Canvas, Font, Frame, Rect, Theme};
 use ulib::alloc::string::String;
 use ulib::alloc::vec;
@@ -26,6 +32,40 @@ pub enum Event {
     Frame,
     /// The display server was restarted, and the window shown again.
     Shown,
+    /// The window has a new size (`App::content`): draw the content again.
+    Resized,
+    /// The close button was pressed.
+    Close,
+}
+
+/// Two presses on the title bar this close (ns, pixels) are a double click.
+const DOUBLE_NS: u64 = 500_000_000;
+const DOUBLE_PX: i32 = 4;
+
+/// A buffer for the window's pixels: a memory object and where it is mapped.
+struct Buffer {
+    mem: u64,
+    px: &'static mut [u32],
+}
+
+impl Buffer {
+    fn new(w: u32, h: u32) -> Result<Buffer, u64> {
+        let mem = mem_create((w as u64 * h as u64 * 4).div_ceil(4096));
+        if is_err(mem) {
+            return Err(mem);
+        }
+        let va = mem_map(mem);
+        if is_err(va) {
+            handle_close(mem);
+            return Err(va);
+        }
+        Ok(Buffer { mem, px: unsafe { core::slice::from_raw_parts_mut(va as *mut u32, (w * h) as usize) } })
+    }
+
+    fn free(self) {
+        mem_unmap(self.px.as_ptr() as u64);
+        handle_close(self.mem);
+    }
 }
 
 pub struct App {
@@ -37,9 +77,14 @@ pub struct App {
     frame: Frame,
     title: String,
     disp: u64,
-    mem: u64,
     to: u64,
-    px: &'static mut [u32],
+    buf: Buffer,
+    /// A buffer at a new size, drawn but not handed over yet.
+    next_buf: Option<Buffer>,
+    /// The content's least size.
+    min: (i32, i32),
+    /// The last press on the title bar: when, and where.
+    last_press: (u64, i32, i32),
     win: Option<display::Window>,
     ep: u64,
     m: Message,
@@ -69,19 +114,16 @@ impl App {
             return Err(ep);
         }
         let to = handle_mint(ep, R_SEND | R_GRANT, 0);
-        let mem = mem_create((w as u64 * h as u64 * 4).div_ceil(4096));
-        let va = if is_err(mem) { mem } else { mem_map(mem) };
-        for r in [to, mem, va] {
-            if is_err(r) {
-                return Err(r);
-            }
+        if is_err(to) {
+            return Err(to);
         }
-        let px = unsafe { core::slice::from_raw_parts_mut(va as *mut u32, (w * h) as usize) };
+        let buf = Buffer::new(w, h)?;
         // Once a second: is it the same display server? (A window waiting
         // for input makes no calls that would say.)
         timer(ep, 1_000_000, 1_000_000);
         let none = input::Event::default();
-        let mut app = App { canvas, ui, theme, focused: false, frame, title: String::from(title), disp, mem, to, px, win: None, ep, m: Message::new(0), evs: [none; input::EVENTS_PER_MSG], next: 0, have: 0, more: false, x, y };
+        let min = (160, 80);
+        let mut app = App { canvas, ui, theme, focused: false, frame, title: String::from(title), disp, to, buf, next_buf: None, min, last_press: (0, 0, 0), win: None, ep, m: Message::new(0), evs: [none; input::EVENTS_PER_MSG], next: 0, have: 0, more: false, x, y };
         app.frame.draw(&mut app.canvas, &app.theme, &mut app.ui, &app.title, false);
         Ok(app)
     }
@@ -89,6 +131,12 @@ impl App {
     /// Where the app draws: the window below its title bar.
     pub fn content(&self) -> Rect {
         self.frame.content()
+    }
+
+    /// The content's least size, when the window is resized (before the
+    /// first `present`).
+    pub fn set_min(&mut self, w: i32, h: i32) {
+        self.min = (w, h);
     }
 
     /// Change the theme: the frame is drawn again (the app draws its
@@ -99,9 +147,23 @@ impl App {
         if (t.margin, t.title_h, t.radius, t.shadow_blur, t.shadow_y, t.shadow_alpha)
             != (old.margin, old.title_h, old.radius, old.shadow_blur, old.shadow_y, old.shadow_alpha)
         {
-            self.frame = Frame::new(&t, b.w(), b.h());
+            let (hover, pressed) = (self.frame.hover, self.frame.pressed);
+            self.frame = Frame::with(&t, b.w(), b.h(), self.frame.maximized);
+            (self.frame.hover, self.frame.pressed) = (hover, pressed);
         }
         self.frame.draw(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
+    }
+
+    /// Take the window away (the program may go on, or end).
+    pub fn close(&mut self) {
+        if let Some(w) = self.win.take() {
+            let _ = w.destroy();
+        }
+    }
+
+    /// Whether the window is maximized.
+    pub fn maximized(&self) -> bool {
+        self.frame.maximized
     }
 
     /// Its surface's id (0 before the first `present`).
@@ -121,13 +183,28 @@ impl App {
     pub fn present(&mut self) -> Result<(), u64> {
         let Some(r) = self.canvas.take_damage() else { return Ok(()) };
         let w = self.canvas.w() as usize;
-        self.canvas.copy_to(r, self.px, w);
+        if let Some(nb) = self.next_buf.take() {
+            // A new size: all of it, in the new buffer, handed over.
+            let all = Rect::new(0, 0, self.canvas.w(), self.canvas.h());
+            self.canvas.copy_to(all, nb.px, w);
+            if let Some(win) = self.win.as_mut()
+                && let Err(e) = win.attach_buffer(nb.mem, self.canvas.w() as u32, self.canvas.h() as u32)
+            {
+                nb.free();
+                return Err(e.code);
+            }
+            core::mem::replace(&mut self.buf, nb).free();
+            return Ok(());
+        }
+        self.canvas.copy_to(r, self.buf.px, w);
         match self.win.as_mut() {
             Some(win) => win.damage(r.x0 as u32, r.y0 as u32, r.w() as u32, r.h() as u32).map_err(|e| e.code),
             None => {
                 let (cw, ch) = (self.canvas.w() as u32, self.canvas.h() as u32);
-                let style = display::Style { flags: display::ALPHA, margin: self.theme.margin as u32 };
-                let win = display::Window::styled(self.disp, self.mem, self.to, cw, ch, self.x, self.y, style).map_err(|e| e.code)?;
+                let t = &self.theme;
+                let (min_w, min_h) = (self.min.0 as u32, (self.min.1 + t.title_h) as u32);
+                let style = display::Style { flags: display::ALPHA | display::RESIZABLE, margin: t.margin as u32, min_w, min_h };
+                let win = display::Window::styled(self.disp, self.buf.mem, self.to, cw, ch, self.x, self.y, style).map_err(|e| e.code)?;
                 self.win = Some(win);
                 Ok(())
             }
@@ -140,7 +217,10 @@ impl App {
             if self.next < self.have {
                 let e = self.evs[self.next];
                 self.next += 1;
-                return Event::Input(self.take(e));
+                match self.take(e) {
+                    Some(ev) => return ev,
+                    None => continue,
+                }
             }
             if self.more && self.read() {
                 return Event::Shown;
@@ -169,25 +249,46 @@ impl App {
         }
     }
 
-    /// What the frame does with an event (the title shows focus, a press
-    /// on the title bar drags), and the event for the app, its position
-    /// in the content area.
-    fn take(&mut self, mut e: input::Event) -> input::Event {
+    /// What the frame does with an event (the title shows focus, the
+    /// controls the pointer, a press on the title bar drags, a size asked
+    /// for is drawn), and what the app hears of it, positions in its
+    /// content area (`None`: nothing).
+    fn take(&mut self, mut e: input::Event) -> Option<Event> {
         if let Some(w) = self.win.as_mut() {
             w.event(&e);
         }
         match e.kind {
+            display::CONFIGURE => {
+                let max = e.value as u64 == display::MAXIMIZED;
+                return self.resize(e.x, e.y, max).then_some(Event::Resized);
+            }
             display::FOCUS => {
                 self.focused = e.value != 0;
-                self.frame.title(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
-                let _ = self.present();
+                self.redraw_title();
             }
-            input::BUTTON if e.code == 1 && e.value != 0 => {
+            display::POINTER => self.hover(self.frame.control_at(e.x, e.y)),
+            display::LEAVE => self.hover(None),
+            input::BUTTON if e.code == 1 => {
                 let bar = self.frame.title_bar();
-                if (bar.x0..bar.x1).contains(&e.x) && (bar.y0..bar.y1).contains(&e.y) {
-                    if let Some(w) = self.win.as_mut() {
-                        let _ = w.grab();
+                let on_bar = (bar.x0..bar.x1).contains(&e.x) && (bar.y0..bar.y1).contains(&e.y);
+                if e.value != 0 {
+                    if let Some(c) = self.frame.control_at(e.x, e.y) {
+                        self.frame.pressed = Some(c);
+                        self.redraw_title();
+                        return None;
                     }
+                    if on_bar {
+                        self.title_press(e.x, e.y);
+                        return None;
+                    }
+                } else if let Some(c) = self.frame.pressed.take() {
+                    self.redraw_title();
+                    if self.frame.hover == Some(c) {
+                        return self.control(c);
+                    }
+                    return None;
+                } else if on_bar {
+                    return None;
                 }
             }
             _ => {}
@@ -196,7 +297,77 @@ impl App {
             let c = self.frame.content();
             (e.x, e.y) = (e.x - c.x0, e.y - c.y0);
         }
-        e
+        Some(Event::Input(e))
+    }
+
+    /// The pointer is over control `c` (or none).
+    fn hover(&mut self, c: Option<Control>) {
+        if self.frame.hover != c {
+            self.frame.hover = c;
+            self.redraw_title();
+        }
+    }
+
+    fn redraw_title(&mut self) {
+        self.frame.title(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
+        let _ = self.present();
+    }
+
+    /// A press on the title bar (not a control): a drag, or the second of
+    /// a double click, which maximizes the window or puts it back.
+    fn title_press(&mut self, x: i32, y: i32) {
+        let t = now_ns();
+        let (t0, x0, y0) = self.last_press;
+        if t.saturating_sub(t0) < DOUBLE_NS && (x - x0).abs() <= DOUBLE_PX && (y - y0).abs() <= DOUBLE_PX {
+            self.last_press = (0, 0, 0);
+            self.toggle_maximized();
+            return;
+        }
+        self.last_press = (t, x, y);
+        if !self.frame.maximized
+            && let Some(w) = self.win.as_mut()
+        {
+            let _ = w.grab();
+        }
+    }
+
+    fn toggle_maximized(&mut self) {
+        let state = if self.frame.maximized { display::NORMAL } else { display::MAXIMIZED };
+        if let Some(w) = self.win.as_mut() {
+            let _ = w.set_state(state);
+        }
+    }
+
+    /// A control was clicked.
+    fn control(&mut self, c: Control) -> Option<Event> {
+        match c {
+            Control::Close => return Some(Event::Close),
+            Control::Maximize => self.toggle_maximized(),
+            Control::Minimize => {
+                self.hover(None);
+                if let Some(w) = self.win.as_mut() {
+                    let _ = w.set_state(display::MINIMIZED);
+                }
+            }
+        }
+        None
+    }
+
+    /// The display server asked for the window `w` x `h` (title bar
+    /// included): the frame at that size, in a new buffer, which the next
+    /// `present` hands over. Whether it could.
+    fn resize(&mut self, w: i32, h: i32, maximized: bool) -> bool {
+        let t = self.theme;
+        let (w, h) = (w.max(self.min.0).min(8192 - 2 * t.margin), h.max(self.min.1 + t.title_h).min(8192 - 2 * t.margin));
+        let (cw, ch) = Frame::size(&t, w, h);
+        let (Some(canvas), Ok(nb)) = (Canvas::new(cw, ch), Buffer::new(cw, ch)) else { return false };
+        if let Some(old) = self.next_buf.replace(nb) {
+            old.free();
+        }
+        self.canvas = canvas;
+        self.frame = Frame::with(&t, w, h, maximized);
+        self.frame.draw(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
+        true
     }
 
     /// Fetch waiting events; whether the window was shown again meanwhile.

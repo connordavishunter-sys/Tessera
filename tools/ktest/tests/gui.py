@@ -358,33 +358,41 @@ def test_restart(m, st):
     check_screen(m, st, "after the restart")
 
 
-def reference(theme, focused):
+def reference(theme, focused, size=None, maximized=False):
     """The `fonts` window (frame, shadow and all) drawn on the host by
-    tools/gfxref, over the desktop: (w, h, px)."""
+    tools/gfxref, over the desktop: (w, h, px). `size`: its content's, if
+    not the sample's."""
     path = f"build/test-sample-{theme}.ppm"
-    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path, theme] + (["focused"] if focused else []), check=True)
+    args = [theme, "focused" if focused else "-"]
+    if size:
+        args += [str(size[0]), str(size[1])] + (["max"] if maximized else [])
+    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path] + args, check=True)
     data = open(path, "rb").read()
     f = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
     w, h, rgb = int(f[1]), int(f[2]), data[f.end():]
     return w, h, lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3])
 
 
-# The `fonts` window's content (gfx::sample::W, H) and the margin its
-# shadow is in (gfx::theme's).
-FONTS_W, FONTS_H, MARGIN = 520, 240, 24
+# The `fonts` window's content (gfx::sample::W, H), the margin its shadow
+# is in and its title bar's height (gfx::theme's).
+FONTS_W, FONTS_H, MARGIN, TITLE_H = 520, 240, 24, 36
 
 
-def compare(st, x, y, theme, focused, what):
-    """The `fonts` window with its frame at (x, y) against the host's."""
-    sw, sh, ref = reference(theme, focused)
+def compare(st, x, y, theme, focused, what, size=None, maximized=False):
+    """The `fonts` window with its frame at (x, y) against the host's (what
+    of it is on screen, but for the bottom right pixel: the pointer waits
+    there)."""
+    sw, sh, ref = reference(theme, focused, size, maximized)
     time.sleep(0.2)
-    _, _, px = shot(st)
+    w, h, px = shot(st)
     x, y = x - MARGIN, y - MARGIN
-    bad = [(i, j, px(x + i, y + j), ref(i, j)) for j in range(sh) for i in range(sw) if px(x + i, y + j) != ref(i, j)]
-    check(not bad, f"{what}: {len(bad)} of {sw * sh} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
+    seen = [(i, j) for j in range(max(0, -y), min(sh, h - y)) for i in range(max(0, -x), min(sw, w - x)) if (x + i, y + j) != (w - 1, h - 1)]
+    bad = [(i, j, px(x + i, y + j), ref(i, j)) for i, j in seen if px(x + i, y + j) != ref(i, j)]
+    check(not bad, f"{what}: {len(bad)} of {len(seen)} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
     check(len(set(ref(i, j) for j in range(0, sh, 3) for i in range(0, sw, 3))) > 50, f"{theme}: anti-aliased text, many shades")
-    shadow = ref(sw // 2, sh - MARGIN // 2)
-    check(shadow != DESKTOP and all(a < b for a, b in zip(shadow, DESKTOP)), f"{what}: a shadow below it", shadow)
+    if not maximized:
+        shadow = ref(sw // 2, sh - MARGIN // 2)
+        check(shadow != DESKTOP and all(a < b for a, b in zip(shadow, DESKTOP)), f"{what}: a shadow below it", shadow)
 
 
 def test_text(m, st):
@@ -451,3 +459,110 @@ def test_text(m, st):
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the text")
+
+
+def control(x, w, n):
+    """The middle of a window's control n (1 close, 2 maximize, 3 minimize),
+    the window's left edge at x and its width w (gfx::frame's layout)."""
+    pad, size, gap = (TITLE_H - 28) // 2, 28, 4
+    return x + w - pad - n * size - (n - 1) * gap + size // 2, pad + size // 2
+
+
+def test_controls(m, st):
+    """A window's controls and its edges. Dragged by the band just outside
+    its edges (where the pointer turns to arrows), the window is resized:
+    the display server asks the program for the new size, which draws it
+    in a new buffer, and places it so the edges not dragged stay put, no
+    smaller than the least size; every pixel of it is what the host draws
+    at that size. Its maximize button makes it fill the screen (square
+    corners, no shadow), and a double click on its title bar puts it back;
+    minimize hides it (the desktop shows, nothing has the keyboard) until
+    `display activate`. Close ends the program."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def drag(x0, y0, x1, y1, expect):
+        start = len(m.text())
+        at(x0, y0, btn("left", True))
+        for k in range(1, 5):
+            at(x0 + (x1 - x0) * k // 4, y0 + (y1 - y0) * k // 4)
+        time.sleep(0.2)
+        at(x1, y1, btn("left", False))
+        f = since(m, start, expect, 5)
+        at(w - 1, h - 1)
+        return f
+
+    def click(x, y):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+
+    at(w - 1, h - 1)
+    out = m.run("start +display +fs fonts 60 40 clay")
+    job = re.search(r"start: job (\d+): task \d+ 'fonts'\n", out)
+    check(job, "start fonts", out)
+    sid = int(m.expect(r"fonts: surface (\d+), 520x240 at 60,40 \(clay; [^)]*\)\n", 10)[1])
+    wait_info(m, "it focused", lambda i: i["focus"] == sid)
+    # The pointer: an arrow on the window, a resize arrow in the band
+    # (white at its hot spot) and an arrow in the shadow beyond it.
+    for (x, y), want, what in (((300, 200), (0, 0, 0), "the window"), ((583, 319), (255, 255, 255), "the band"), ((594, 330), (0, 0, 0), "the shadow")):
+        at(x, y)
+        time.sleep(0.1)
+        check(shot(st)[2](x, y) == want, f"the pointer over {what}: its hot spot", shot(st)[2](x, y))
+    # The close button lights under the pointer.
+    cx, cy = control(60, 520, 1)
+    at(cx, 40 + cy)
+    time.sleep(0.15)
+    check(shot(st)[2](cx - 11, 40 + cy) == (0xC4, 0x57, 0x2B), "close, under the pointer: the accent", shot(st)[2](cx - 11, 40 + cy))
+    # The bottom right corner, by +100,+60.
+    win_h = TITLE_H + 240
+    drag(583, 40 + win_h + 3, 683, 40 + win_h + 63, r"fonts: 620x300 at 60,40\n")
+    compare(st, 60, 40, "clay", True, "resized by its corner", (620, 300))
+    # The left edge, by -40: the right edge stays.
+    drag(56, 200, 16, 200, r"fonts: 660x300 at 20,40\n")
+    compare(st, 20, 40, "clay", True, "resized by its left edge", (660, 300))
+    # The right edge, too far: no narrower than the least (160), then back.
+    drag(683, 200, 60, 200, r"fonts: 160x300 at 20,40\n")
+    drag(183, 200, 543, 200, r"fonts: 520x300 at 20,40\n")
+    # Maximized: all of the screen.
+    start = len(m.text())
+    x, y = control(20, 520, 2)
+    click(x, 40 + y)
+    since(m, start, rf"fonts: {w}x{h - TITLE_H} at 0,0, maximized\n", 5)
+    at(w - 1, h - 1)
+    compare(st, 0, 0, "clay", True, "maximized", (w, h - TITLE_H), True)
+    # A double click on its title bar puts it back.
+    start = len(m.text())
+    for _ in range(2):
+        click(300, 18)
+    since(m, start, r"fonts: 520x300 at 20,40\n", 5)
+    at(w - 1, h - 1)
+    compare(st, 20, 40, "clay", True, "put back", (520, 300))
+    # Minimized: gone, and nothing has the keyboard.
+    x, y = control(20, 520, 3)
+    click(x, 40 + y)
+    at(w - 1, h - 1)
+    wait_info(m, "nothing focused", lambda i: i["focus"] == 0 and i["surfaces"] == 1)
+    time.sleep(0.2)
+    _, _, px = shot(st)
+    check(all(px(x, y) == DESKTOP for x, y in ((40, 60), (300, 200), (530, 330))), "the desktop where it was")
+    check(m.run(f"display activate {sid}") == f"display: surface {sid} activated\n", "display activate")
+    wait_info(m, "it focused again", lambda i: i["focus"] == sid)
+    compare(st, 20, 40, "clay", True, "activated", (520, 300))
+    # Close: the program ends.
+    start = len(m.text())
+    x, y = control(20, 520, 1)
+    click(x, 40 + y)
+    since(m, start, r"fonts: closed\n", 5)
+    at(w - 1, h - 1)
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    out = m.run(f"wait {job[1]}")
+    check(re.fullmatch(r"wait: task \d+ 'fonts' exited with 0\n", out), "fonts ended by itself", out)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the controls")

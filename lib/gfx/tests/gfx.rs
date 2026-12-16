@@ -2,6 +2,7 @@
 //! text (with the real fonts). The QEMU tests check kiln draws exactly
 //! what the host does; these check what the host draws is right.
 
+use gfx::frame::{CONTROL, Control};
 use gfx::{Canvas, Font, Frame, Rect, theme};
 
 fn font(name: &str) -> Font {
@@ -146,4 +147,58 @@ fn frame() {
     let light = ink(&cv).into_iter().min_by_key(|p| p & 0xFF).unwrap();
     assert_eq!(dark, t.text, "focused: the text colour");
     assert_eq!(light, t.muted, "unfocused: muted");
+}
+
+#[test]
+fn controls() {
+    let t = theme::CLAY;
+    let (bw, bh) = (300, 160);
+    let mut f = Frame::new(&t, bw, bh);
+    let (w, h) = Frame::size(&t, bw, bh);
+    let mut cv = Canvas::new(w, h).unwrap();
+    let mut ui = inter();
+    // Right to left: close, maximize, minimize, in the title bar.
+    let (close, max, min) = (f.control_rect(Control::Close), f.control_rect(Control::Maximize), f.control_rect(Control::Minimize));
+    let bar = f.title_bar();
+    assert!(close.x1 < bar.x1 && close.x0 > max.x1 && max.x0 > min.x1, "{:?} {:?} {:?}", min, max, close);
+    for r in [close, max, min] {
+        assert_eq!((r.w(), r.h()), (CONTROL, CONTROL));
+        assert!(r.y0 > bar.y0 && r.y1 < bar.y1);
+    }
+    assert_eq!(f.control_at(close.x0 + 3, close.y0 + 3), Some(Control::Close));
+    assert_eq!(f.control_at(min.x0 - 1, min.y0 + 3), None);
+    // Each has a glyph; none has a background until the pointer is on it.
+    f.draw(&mut cv, &t, &mut ui, "Title", true);
+    for r in [close, max, min] {
+        assert!((r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).any(|(x, y)| cv.get(x, y) == t.text), "a glyph in {:?}", r);
+        assert_eq!(cv.get(r.x0 + 1, r.y0 + 1), t.window);
+    }
+    // Close, under the pointer: the accent, its glyph on_accent.
+    f.hover = Some(Control::Close);
+    f.title(&mut cv, &t, &mut ui, "Title", true);
+    assert_eq!(cv.get(close.x0 + 3, close.y0 + 3), t.accent);
+    assert!((close.y0..close.y1).flat_map(|y| (close.x0..close.x1).map(move |x| (x, y))).any(|(x, y)| cv.get(x, y) == t.on_accent));
+    // Maximize, under it: the border's colour; close is plain again.
+    f.hover = Some(Control::Maximize);
+    f.title(&mut cv, &t, &mut ui, "Title", true);
+    assert_eq!(cv.get(max.x0 + 3, max.y0 + 3), t.border);
+    assert_eq!(cv.get(close.x0 + 3, close.y0 + 3), t.window);
+    // Pressed on close, the pointer on maximize: neither lights.
+    f.pressed = Some(Control::Close);
+    f.title(&mut cv, &t, &mut ui, "Title", true);
+    assert_eq!(cv.get(max.x0 + 3, max.y0 + 3), t.window);
+    // Maximized: square corners, no shadow, the restore glyph.
+    let mut m = Frame::with(&t, bw, bh, true);
+    m.draw(&mut cv, &t, &mut ui, "Title", true);
+    let alpha = |cv: &Canvas, x: i32, y: i32| cv.pixmap.data()[((y * w as i32 + x) * 4 + 3) as usize];
+    let b = m.body;
+    assert_eq!(alpha(&cv, b.x0, b.y0), 255, "a square corner");
+    assert_eq!(alpha(&cv, b.x0 + bw / 2, b.y1 + 4), 0, "no shadow");
+    let r = m.control_rect(Control::Maximize);
+    let normal = Frame::new(&t, bw, bh);
+    let mut cv2 = Canvas::new(w, h).unwrap();
+    normal.draw(&mut cv2, &t, &mut ui, "Title", true);
+    let glyph = |cv: &Canvas| (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| cv.get(x, y)).collect::<Vec<_>>();
+    assert_ne!(glyph(&cv), glyph(&cv2), "restore, not maximize");
+    m.hover = None;
 }

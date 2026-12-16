@@ -5,7 +5,12 @@
 //!
 //! A transparent surface (`ALPHA`) is blended over what is below it; one
 //! with a margin keeps its shadow there, and the pointer goes through the
-//! margin to what is below.
+//! margin to what is below, except for the band just outside a resizable
+//! window (`RESIZABLE`), where the pointer turns to arrows and a drag
+//! resizes it: the client is asked for the new size (`CONFIGURE`) and
+//! answers with a surface that size (`ATTACH`), which is placed so the
+//! edges not dragged stay put. Maximizing asks for the screen's size the
+//! same way; a minimized surface is left out until it is activated.
 //!
 //! One endpoint, one wait: calls (glaze's ON, OFF, INFO; clients' CREATE,
 //! DAMAGE, MOVE, DESTROY), the input server's notifications (events are
@@ -74,6 +79,59 @@ const ARROW: [&[u8]; 17] = [
 const ARROW_W: usize = 11;
 const ARROW_H: usize = ARROW.len();
 
+/// The pointer's shapes: the arrow, and the resize arrows: left-right,
+/// up-down, and the two diagonals (top left to bottom right, top right to
+/// bottom left), drawn around the hot spot out to `RESIZE_R`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cursor {
+    Arrow,
+    Horizontal,
+    Vertical,
+    Down,
+    Up,
+}
+const RESIZE_R: i64 = 11;
+
+impl Cursor {
+    /// The cursor for dragging `edges`.
+    fn of(edges: u16) -> Cursor {
+        let (h, v) = (edges & (LEFT | RIGHT), edges & (TOP | BOTTOM));
+        match (h, v) {
+            (0, 0) => Cursor::Arrow,
+            (_, 0) => Cursor::Horizontal,
+            (0, _) => Cursor::Vertical,
+            _ if (edges & LEFT != 0) == (edges & TOP != 0) => Cursor::Down,
+            _ => Cursor::Up,
+        }
+    }
+
+    /// Whether (u, v) from the hot spot is inside a resize arrow (white):
+    /// a shaft and a head at each end.
+    fn inside(self, u: i64, v: i64) -> bool {
+        let (a, b) = match self {
+            Cursor::Arrow => return false,
+            Cursor::Horizontal => (u, v),
+            Cursor::Vertical => (v, u),
+            // Along and across the diagonal, both twice as fine.
+            Cursor::Down => (u + v, u - v),
+            Cursor::Up => (u - v, u + v),
+        };
+        if matches!(self, Cursor::Horizontal | Cursor::Vertical) {
+            (b.abs() <= 1 && a.abs() <= 6) || ((5..=9).contains(&a.abs()) && b.abs() <= 9 - a.abs())
+        } else {
+            (b.abs() <= 2 && a.abs() <= 10) || ((8..=16).contains(&a.abs()) && b.abs() <= 16 - a.abs())
+        }
+    }
+
+    /// What it covers with its hot spot at p.
+    fn rect(self, (x, y): (usize, usize)) -> Rect {
+        match self {
+            Cursor::Arrow => Rect::new(x as i64, y as i64, ARROW_W as i64, ARROW_H as i64),
+            _ => Rect::new(x as i64 - RESIZE_R, y as i64 - RESIZE_R, 2 * RESIZE_R + 1, 2 * RESIZE_R + 1),
+        }
+    }
+}
+
 /// `src` (premultiplied 0xAARRGGBB) over `dst` (0x00RRGGBB): each channel
 /// `s + d * (255 - a) / 255`, rounded (as gfx's canvas blends).
 fn over(src: u32, dst: u32) -> u32 {
@@ -135,6 +193,17 @@ struct Surface {
     /// the pointer goes through.
     alpha: bool,
     margin: i64,
+    /// Resized by its edges (`RESIZABLE`), no smaller than `min`.
+    resizable: bool,
+    min: (i64, i64),
+    /// `NORMAL` or `MAXIMIZED` (with the window it had before, to put
+    /// back), and whether it is minimized as well.
+    state: u64,
+    restore: Rect,
+    minimized: bool,
+    /// Where the last `CONFIGURE` meant its window to be, and the edges
+    /// that moved: its `ATTACH` is placed there.
+    target: Option<(Rect, u16)>,
     /// Damage of its waiting to go out, and damage that went out on this
     /// tick (the client is told once the frame is drawn).
     damaged: bool,
@@ -154,22 +223,53 @@ impl Surface {
         Rect::new(self.x, self.y, self.w, self.h)
     }
 
-    /// Whether the pointer at (x, y) is on the window (not its margin).
-    fn contains(&self, (x, y): (usize, usize)) -> bool {
-        let (x, y, m) = (x as i64, y as i64, self.margin);
-        x >= self.x + m && x < self.x + self.w - m && y >= self.y + m && y < self.y + self.h - m
+    /// Its window: the surface less the margin.
+    fn body(&self) -> Rect {
+        let m = self.margin;
+        Rect::new(self.x + m, self.y + m, self.w - 2 * m, self.h - 2 * m)
+    }
+
+    /// Whether the pointer at (x, y) is on the window (`Some(0)`: not its
+    /// margin), or in the band that resizes it (the edges it drags).
+    fn hit(&self, (x, y): (usize, usize)) -> Option<u16> {
+        let (x, y, b) = (x as i64, y as i64, self.body());
+        if x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1 {
+            return Some(0);
+        }
+        let n = RESIZE_BAND;
+        if !self.resizable || self.state != NORMAL || x < b.x0 - n || x >= b.x1 + n || y < b.y0 - n || y >= b.y1 + n {
+            return None;
+        }
+        // Near a corner (a band's length from it), both edges.
+        const CORNER: i64 = 16;
+        let (lb, rb, tb, bb) = (x < b.x0, x >= b.x1, y < b.y0, y >= b.y1);
+        let mut edges = 0;
+        if lb || ((tb || bb) && x < b.x0 + CORNER) {
+            edges |= LEFT;
+        }
+        if rb || ((tb || bb) && x >= b.x1 - CORNER) {
+            edges |= RIGHT;
+        }
+        if tb || ((lb || rb) && y < b.y0 + CORNER) {
+            edges |= TOP;
+        }
+        if bb || ((lb || rb) && y >= b.y1 - CORNER) {
+            edges |= BOTTOM;
+        }
+        Some(edges)
     }
 
     /// Queue `e`, with the pointer at `p` (screen) made the surface's own.
     fn push(&mut self, mut e: Event, p: (usize, usize)) {
-        if e.kind != input::KEY && e.kind != FOCUS && e.kind != LEAVE && e.kind != PLACED {
+        if !matches!(e.kind, input::KEY | FOCUS | LEAVE | PLACED | CONFIGURE) {
             (e.x, e.y) = ((p.0 as i64 - self.x) as i32, (p.1 as i64 - self.y) as i32);
         }
         self.woken = true;
-        // The pointer's position: only the latest matters.
-        if e.kind == POINTER && self.queued > 0 {
+        // The pointer's position, and the size asked for: only the latest
+        // matters.
+        if (e.kind == POINTER || e.kind == CONFIGURE) && self.queued > 0 {
             let last = (self.head + self.queued - 1) % QUEUE;
-            if self.queue[last].kind == POINTER {
+            if self.queue[last].kind == e.kind {
                 self.queue[last] = e;
                 return;
             }
@@ -218,7 +318,7 @@ impl Screen {
             let row = unsafe { core::slice::from_raw_parts_mut(self.back.add(y as usize * self.w), self.w) };
             row[r.x0 as usize..r.x1 as usize].fill(DESKTOP);
         }
-        for s in surfaces.iter().flatten() {
+        for s in surfaces.iter().flatten().filter(|s| !s.minimized) {
             let c = r.intersect(s.rect());
             if c.is_empty() {
                 continue;
@@ -255,8 +355,29 @@ impl Screen {
         }
     }
 
-    fn draw_pointer(&mut self, (px, py): (usize, usize)) {
+    fn draw_pointer(&mut self, (px, py): (usize, usize), c: Cursor) {
         let (black, white) = (self.pixel(0), self.pixel(0xFFFFFF));
+        if c != Cursor::Arrow {
+            // White inside, a black outline around it.
+            let r = RESIZE_R;
+            for v in -r..=r {
+                for u in -r..=r {
+                    let (x, y) = (px as i64 + u, py as i64 + v);
+                    if x < 0 || y < 0 || x >= self.w as i64 || y >= self.h as i64 {
+                        continue;
+                    }
+                    let fill = if c.inside(u, v) {
+                        white
+                    } else if (-1..=1).any(|dv| (-1..=1).any(|du| c.inside(u + du, v + dv))) {
+                        black
+                    } else {
+                        continue;
+                    };
+                    unsafe { self.fb.add(y as usize * self.stride + x as usize).write_volatile(fill) };
+                }
+            }
+            return;
+        }
         for (dy, row) in ARROW.iter().enumerate() {
             for (dx, &c) in row.iter().enumerate() {
                 let (x, y) = (px + dx, py + dy);
@@ -270,16 +391,22 @@ impl Screen {
     }
 }
 
-fn pointer_rect((x, y): (usize, usize)) -> Rect {
-    Rect::new(x as i64, y as i64, ARROW_W as i64, ARROW_H as i64)
+/// A resize under way: the surface, the edges it drags, where the pointer
+/// and the window were when it began.
+#[derive(Clone, Copy)]
+struct Resize {
+    id: u64,
+    edges: u16,
+    from: (i64, i64),
+    body: Rect,
 }
 
 struct Display {
     screen: Option<Screen>,
     on: bool,
     pointer: (usize, usize),
-    /// Where the pointer is drawn now, while on.
-    drawn: Option<(usize, usize)>,
+    /// Where the pointer is drawn now, and as what, while on.
+    drawn: Option<((usize, usize), Cursor)>,
     /// The surfaces, bottom to top.
     surfaces: [Option<Surface>; MAX_SURFACES],
     next_id: u64,
@@ -298,6 +425,7 @@ struct Display {
     hover: u64,
     pressed: u64,
     drag: Option<(u64, i64, i64)>,
+    resize: Option<Resize>,
     /// Buttons down (bit n-1 for button n), and whether an Alt key is.
     buttons: u32,
     alt: u32,
@@ -336,7 +464,7 @@ impl Display {
         }
         self.on = false;
         self.drawn = None;
-        (self.hover, self.pressed, self.drag, self.buttons, self.alt) = (0, 0, None, 0, 0);
+        (self.hover, self.pressed, self.drag, self.resize, self.buttons, self.alt) = (0, 0, None, None, 0, 0);
         timer_off(service());
         let _ = input::unsubscribe(handle("input"));
         let _ = console::screen(handle("console"), false);
@@ -397,9 +525,38 @@ impl Display {
         }
     }
 
-    /// The topmost surface under the pointer.
+    /// The topmost surface under the pointer, and the edges a press there
+    /// would resize (0: none, it is on the window).
+    fn hit(&self) -> (u64, u16) {
+        self.surfaces.iter().flatten().rev().filter(|s| !s.minimized).find_map(|s| s.hit(self.pointer).map(|e| (s.id, e))).unwrap_or((0, 0))
+    }
+
+    /// The topmost surface under the pointer (not in a resize band).
     fn under_pointer(&self) -> u64 {
-        self.surfaces.iter().flatten().rev().find(|s| s.contains(self.pointer)).map_or(0, |s| s.id)
+        match self.hit() {
+            (id, 0) => id,
+            _ => 0,
+        }
+    }
+
+    /// The pointer's shape: arrows over a resize band or while resizing.
+    fn cursor(&self) -> Cursor {
+        match self.resize {
+            Some(r) => Cursor::of(r.edges),
+            None if self.drag.is_none() && self.pressed == 0 => Cursor::of(self.hit().1),
+            None => Cursor::Arrow,
+        }
+    }
+
+    /// The topmost surface that is shown (0: none).
+    fn top_shown(&self) -> u64 {
+        self.surfaces.iter().flatten().filter(|s| !s.minimized).last().map_or(0, |t| t.id)
+    }
+
+    /// The screen, less what panels keep for themselves: where windows
+    /// are maximized to.
+    fn work_area(&self) -> Rect {
+        self.screen.as_ref().map_or(NONE, |s| s.all())
     }
 
     /// Give surface `id` (0: none) the keyboard.
@@ -429,6 +586,10 @@ impl Display {
     /// The pointer moved: drag, or tell the surface it is over now (and
     /// the one it left).
     fn pointer_moved(&mut self) {
+        if let Some(r) = self.resize {
+            self.resize_to(r);
+            return;
+        }
         if let Some((id, ox, oy)) = self.drag {
             if let Some(i) = self.index(id) {
                 let s = self.surfaces[i].as_mut().unwrap();
@@ -450,12 +611,23 @@ impl Display {
         let bit = 1u32.checked_shl(code as u32 - 1).unwrap_or(0);
         if down {
             if self.buttons == 0 {
-                let id = self.under_pointer();
+                let (id, edges) = self.hit();
                 self.raise(id);
                 if id != 0 {
                     self.set_focus(id);
                 }
-                if code == 1 && self.alt != 0 && id != 0 {
+                if edges != 0 {
+                    // Pressed in the band: the left button resizes, the
+                    // others do nothing.
+                    if code == 1 {
+                        let s = self.surfaces[self.index(id).unwrap()].as_ref().unwrap();
+                        self.resize = Some(Resize { id, edges, from: (self.pointer.0 as i64, self.pointer.1 as i64), body: s.body() });
+                        if self.hover != 0 {
+                            self.send(self.hover, ev(LEAVE, 0, 0));
+                            self.hover = 0;
+                        }
+                    }
+                } else if code == 1 && self.alt != 0 && id != 0 {
                     self.start_drag(id);
                 } else {
                     self.pressed = id;
@@ -464,6 +636,13 @@ impl Display {
             self.buttons |= bit;
         } else {
             self.buttons &= !bit;
+        }
+        if self.resize.is_some() {
+            if code == 1 && !down {
+                self.resize = None;
+                self.pointer_moved();
+            }
+            return;
         }
         if let Some((id, _, _)) = self.drag {
             if code == 1 && !down {
@@ -484,9 +663,41 @@ impl Display {
         }
     }
 
+    /// The pointer moved during a resize: ask for the window the drag
+    /// makes, if it changed.
+    fn resize_to(&mut self, r: Resize) {
+        let Some(i) = self.index(r.id) else {
+            self.resize = None;
+            return;
+        };
+        let (dx, dy) = (self.pointer.0 as i64 - r.from.0, self.pointer.1 as i64 - r.from.1);
+        let s = self.surfaces[i].as_mut().unwrap();
+        let (mw, mh) = s.min;
+        let big = 8192 - 2 * s.margin;
+        let mut b = r.body;
+        if r.edges & LEFT != 0 {
+            b.x0 = (b.x0 + dx).clamp(b.x1 - big, b.x1 - mw);
+        }
+        if r.edges & RIGHT != 0 {
+            b.x1 = (b.x1 + dx).clamp(b.x0 + mw, b.x0 + big);
+        }
+        if r.edges & TOP != 0 {
+            b.y0 = (b.y0 + dy).clamp(b.y1 - big, b.y1 - mh);
+        }
+        if r.edges & BOTTOM != 0 {
+            b.y1 = (b.y1 + dy).clamp(b.y0 + mh, b.y0 + big);
+        }
+        let asked = s.target.map_or(s.body(), |t| t.0);
+        if b != asked {
+            s.target = Some((b, r.edges));
+            s.push(Event { kind: CONFIGURE, code: r.edges, value: NORMAL as i32, x: (b.x1 - b.x0) as i32, y: (b.y1 - b.y0) as i32 }, (0, 0));
+        }
+    }
+
     fn start_drag(&mut self, id: u64) {
         let Some(i) = self.index(id) else { return };
-        let s = self.surfaces[i].as_ref().unwrap();
+        let s = self.surfaces[i].as_mut().unwrap();
+        s.target = None;
         self.drag = Some((id, self.pointer.0 as i64 - s.x, self.pointer.1 as i64 - s.y));
         self.pressed = 0;
         if self.hover != 0 {
@@ -539,7 +750,8 @@ impl Display {
             return;
         }
         let dirty = core::mem::replace(&mut self.dirty, NONE);
-        let moved = self.drawn != Some(self.pointer);
+        let cursor = self.cursor();
+        let moved = self.drawn != Some((self.pointer, cursor));
         if dirty.is_empty() && !moved {
             self.idle_ticks += 1;
             return;
@@ -552,16 +764,16 @@ impl Display {
         // Where the pointer was comes back from the scene, then the scene
         // where it changed, then the pointer on top.
         let mut show = dirty;
-        if let Some(p) = self.drawn {
-            if moved || !dirty.intersect(pointer_rect(p)).is_empty() {
-                show = show.union(pointer_rect(p));
+        if let Some((p, c)) = self.drawn {
+            if moved || !dirty.intersect(c.rect(p)).is_empty() {
+                show = show.union(c.rect(p));
             }
         }
         s.show(show);
-        if self.drawn.is_none() || moved || !show.intersect(pointer_rect(self.pointer)).is_empty() {
-            s.draw_pointer(self.pointer);
+        if self.drawn.is_none() || moved || !show.intersect(cursor.rect(self.pointer)).is_empty() {
+            s.draw_pointer(self.pointer, cursor);
         }
-        self.drawn = Some(self.pointer);
+        self.drawn = Some((self.pointer, cursor));
         self.frames += 1;
         for i in 0..MAX_SURFACES {
             let Some(sf) = self.surfaces[i].as_mut() else { continue };
@@ -603,12 +815,139 @@ impl Display {
         if self.drag.is_some_and(|d| d.0 == s.id) {
             self.drag = None;
         }
+        if self.resize.is_some_and(|r| r.id == s.id) {
+            self.resize = None;
+        }
         // The keyboard goes to the surface on top.
         if self.focus == s.id {
             self.focus = 0;
-            let top = self.surfaces.iter().flatten().last().map_or(0, |t| t.id);
-            self.set_focus(top);
+            self.set_focus(self.top_shown());
         }
+    }
+
+    /// Hide surface `id` (minimized): what the pointer and keyboard had of
+    /// it goes.
+    fn minimize(&mut self, id: u64) {
+        let Some(i) = self.index(id) else { return };
+        let s = self.surfaces[i].as_mut().unwrap();
+        if s.minimized {
+            return;
+        }
+        s.minimized = true;
+        self.dirty = self.dirty.union(s.rect());
+        if self.hover == id {
+            self.send(id, ev(LEAVE, 0, 0));
+            self.hover = 0;
+        }
+        if self.pressed == id {
+            self.pressed = 0;
+        }
+        if self.drag.is_some_and(|d| d.0 == id) {
+            self.drag = None;
+        }
+        if self.resize.is_some_and(|r| r.id == id) {
+            self.resize = None;
+        }
+        if self.focus == id {
+            self.set_focus(0);
+            self.set_focus(self.top_shown());
+        }
+        self.pointer_moved();
+    }
+
+    /// Show surface `id` if minimized, raise it and give it the keyboard.
+    fn activate(&mut self, id: u64) -> u64 {
+        let Some(i) = self.index(id) else { return E_NOENT };
+        let s = self.surfaces[i].as_mut().unwrap();
+        if s.minimized {
+            s.minimized = false;
+            self.dirty = self.dirty.union(s.rect());
+        }
+        self.raise(id);
+        self.set_focus(id);
+        self.pointer_moved();
+        0
+    }
+
+    fn set_state(&mut self, m: &Message) -> u64 {
+        let i = match self.find(m.args[0], m.badge) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let work = self.work_area();
+        let s = self.surfaces[i].as_mut().unwrap();
+        let id = s.id;
+        let to = match (m.args[1], s.state) {
+            (MINIMIZED, _) => {
+                self.minimize(id);
+                return 0;
+            }
+            (MAXIMIZED, NORMAL) if !work.is_empty() => {
+                s.restore = s.body();
+                work
+            }
+            (NORMAL, MAXIMIZED) => s.restore,
+            (NORMAL | MAXIMIZED, _) => return 0, // as it is already
+            _ => return E_INVAL,
+        };
+        s.state = m.args[1];
+        s.target = Some((to, 0));
+        s.push(Event { kind: CONFIGURE, code: 0, value: s.state as i32, x: (to.x1 - to.x0) as i32, y: (to.y1 - to.y0) as i32 }, (0, 0));
+        if self.drag.is_some_and(|d| d.0 == id) {
+            self.drag = None;
+        }
+        if self.resize.is_some_and(|r| r.id == id) {
+            self.resize = None;
+        }
+        0
+    }
+
+    /// A surface's new memory, at a new size, placed where its last
+    /// `CONFIGURE` meant (the edges not dragged where they were).
+    fn attach(&mut self, m: &Message, out: &mut Message) -> u64 {
+        let mem = m.handles[0] as u64;
+        let r = self.attach_with(m, mem, out);
+        if r != 0 && mem != 0 {
+            handle_close(mem);
+        }
+        r
+    }
+
+    fn attach_with(&mut self, m: &Message, mem: u64, out: &mut Message) -> u64 {
+        let i = match self.find(m.args[0], m.badge) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let (w, h) = ((m.args[1] >> 32) as i64, (m.args[1] & 0xFFFF_FFFF) as i64);
+        let s = self.surfaces[i].as_mut().unwrap();
+        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) || mem == 0 || 2 * s.margin >= w.min(h) {
+            return E_INVAL;
+        }
+        let va = mem_map_part(mem, 0, ((w * h * 4) as u64).div_ceil(4096));
+        if is_err(va) {
+            return va;
+        }
+        let old = s.rect();
+        mem_unmap(s.pixels as u64);
+        handle_close(s.mem);
+        (s.mem, s.pixels, s.w, s.h) = (mem, va as *const u32, w, h);
+        let (bw, bh, mg) = (w - 2 * s.margin, h - 2 * s.margin, s.margin);
+        if let Some((t, edges)) = s.target {
+            s.x = if edges & LEFT != 0 { t.x1 - bw - mg } else { t.x0 - mg };
+            s.y = if edges & TOP != 0 { t.y1 - bh - mg } else { t.y0 - mg };
+            if (t.x1 - t.x0, t.y1 - t.y0) == (bw, bh) && self.resize.is_none_or(|r| r.id != s.id) {
+                s.target = None;
+            }
+        }
+        s.damaged = true;
+        self.dirty = self.dirty.union(old).union(s.rect());
+        out.args[0] = s.x as i32 as u32 as u64;
+        out.args[1] = s.y as i32 as u32 as u64;
+        if !self.on {
+            s.damaged = false;
+            notify(s.to, FRAME_BIT);
+        }
+        0
     }
 
     /// Take away the surfaces of clients that have died.
@@ -660,8 +999,11 @@ impl Display {
         // The style, if the client gave one: flags, then the margin.
         let b = m.bytes();
         let word = |i: usize| b.get(i..i + 4).map_or(0, |v| u32::from_le_bytes(v.try_into().unwrap()));
-        let (flags, margin) = (word(0), word(4) as i64);
-        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) || mem == 0 || to == 0 || flags & !ALPHA != 0 || 2 * margin >= w.min(h) {
+        let (flags, margin, min) = (word(0), word(4) as i64, (word(8).max(1) as i64, word(12).max(1) as i64));
+        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) || mem == 0 || to == 0 || flags & !(ALPHA | RESIZABLE) != 0 || 2 * margin >= w.min(h) {
+            return Err(E_INVAL);
+        }
+        if flags & RESIZABLE != 0 && margin < RESIZE_BAND {
             return Err(E_INVAL);
         }
         let mut hi = HandleInfo::default();
@@ -687,6 +1029,12 @@ impl Display {
             to,
             alpha: flags & ALPHA != 0,
             margin,
+            resizable: flags & RESIZABLE != 0,
+            min,
+            state: NORMAL,
+            restore: NONE,
+            minimized: false,
+            target: None,
             damaged: true,
             shown: false,
             queue: [ev(0, 0, 0); QUEUE],
@@ -757,6 +1105,7 @@ impl Display {
         };
         let s = self.surfaces[i].as_mut().unwrap();
         let old = s.rect();
+        s.target = None;
         (s.x, s.y) = (m.args[1] as u32 as i32 as i64, m.args[2] as u32 as i32 as i64);
         self.dirty = self.dirty.union(old).union(s.rect());
         0
@@ -807,6 +1156,7 @@ fn main() {
         hover: 0,
         pressed: 0,
         drag: None,
+        resize: None,
         buttons: 0,
         alt: 0,
     };
@@ -872,6 +1222,9 @@ fn main() {
             MOVE => d.move_to(&m),
             READ => d.read(&m, &mut out),
             GRAB => d.grab(&m),
+            ATTACH => d.attach(&m, &mut out),
+            SET_STATE => d.set_state(&m),
+            ACTIVATE => d.activate(m.args[0]),
             _ => E_INVAL, // the kernel lets nothing else through
         };
         reply(r, &out);

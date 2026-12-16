@@ -37,6 +37,16 @@
 //! surface again, where it last was (`PLACED` says where a drag left it).
 //! A restarted server that finds the console still hidden (it had the
 //! screen) takes it straight back.
+//!
+//! Windows change size the way Wayland's do: the server says what size it
+//! wants (`CONFIGURE`: the client's window maximized, or its edge
+//! dragged), and the client draws itself at that size in a new memory
+//! object and hands it over (`ATTACH`); the server places it (keeping the
+//! edges that didn't move). A `RESIZABLE` surface is resized by dragging
+//! the band just outside its window, where the pointer shows arrows. A
+//! client asks to be maximized, put back, or minimized (`SET_STATE`):
+//! minimized, it is neither shown nor given input until it is activated
+//! (`ACTIVATE`).
 
 use super::*;
 
@@ -64,7 +74,9 @@ pub const CRASH: u64 = 4;
 /// client's endpoint, for `FRAME_BIT`; `args[0]`, `args[1]` its width and
 /// height, `args[2]`, `args[3]` where its top left corner goes on the
 /// screen (as i32: it may be partly off screen). On top of the others.
-/// `data`, if any: a u32 of flags (`ALPHA`) and a u32 margin, in pixels.
+/// `data`, if any: u32s, the flags (`ALPHA`, `RESIZABLE`), the margin in
+/// pixels, and the window's least width and height (`RESIZABLE`'s; the
+/// window is the surface less the margin).
 /// Reply `args[0]`: its id (the server's epoch << 32, then a count).
 /// `E_FULL` with `MAX_SURFACES` already.
 pub const CREATE: u64 = 5;
@@ -87,10 +99,41 @@ pub const READ: u64 = 9;
 /// down on it (left) comes up; the client hears nothing more of the
 /// pointer meanwhile. `E_INVAL` unless the left button is down on it.
 pub const GRAB: u64 = 10;
+/// `args[0]` a surface, `handles[0]` a memory object for it from now on
+/// (as `CREATE`'s), `args[1]` width << 32 | height: the client's answer to
+/// `CONFIGURE`, its window at the size asked. The server places it (its
+/// window where the `CONFIGURE` meant it to be) and shows all of it; the
+/// first memory object is let go. Reply `args[0]`, `args[1]`: where its
+/// top left corner is now (as i32).
+pub const ATTACH: u64 = 11;
+/// `args[0]` a surface, `args[1]` the state it asks for: `NORMAL` (put
+/// back from maximized), `MAXIMIZED` (its window as big as the screen
+/// leaves room for) or `MINIMIZED` (hidden). Maximized and put back, it
+/// gets a `CONFIGURE` with the size, and is placed when it `ATTACH`es.
+pub const SET_STATE: u64 = 12;
+/// `args[0]` a surface, any client's: shown if minimized, raised and given
+/// the keyboard. Needs `R_SHOW` (the shell's, and glaze's).
+pub const ACTIVATE: u64 = 13;
 
 /// `CREATE`'s flag: the pixels are 0xAARRGGBB, premultiplied by their
 /// alpha, and blended over what is below.
 pub const ALPHA: u32 = 1;
+/// `CREATE`'s flag: the window is resized by dragging its edges.
+pub const RESIZABLE: u32 = 2;
+/// The band outside a resizable window's edges that resizes it, in pixels
+/// (the margin must be at least this).
+pub const RESIZE_BAND: i64 = 8;
+
+/// The states of `SET_STATE` and `CONFIGURE`.
+pub const NORMAL: u64 = 0;
+pub const MAXIMIZED: u64 = 1;
+pub const MINIMIZED: u64 = 2;
+
+/// The edges a resize moves (`CONFIGURE`'s `code`).
+pub const LEFT: u16 = 1;
+pub const RIGHT: u16 = 2;
+pub const TOP: u16 = 4;
+pub const BOTTOM: u16 = 8;
 
 /// The notification a client gets when its damage is on screen.
 pub const FRAME_BIT: u64 = 1;
@@ -109,10 +152,15 @@ pub const LEAVE: u16 = 17;
 pub const FOCUS: u16 = 18;
 /// A drag left the surface's top left corner at (`x`, `y`) on the screen.
 pub const PLACED: u16 = 19;
+/// Draw the window `x` by `y` (the window's size, the margin not counted)
+/// and `ATTACH` it: `value` the state it is in (`NORMAL`, `MAXIMIZED`),
+/// `code` the edges being dragged (0: none). Only the latest is kept
+/// while a client hasn't read them.
+pub const CONFIGURE: u16 = 20;
 /// Events queued for each surface: past that, the oldest are dropped.
 pub const QUEUE: usize = 32;
 /// Surfaces the server shows at once.
-pub const MAX_SURFACES: usize = 8;
+pub const MAX_SURFACES: usize = 16;
 
 pub const PROTOCOL: Protocol = Protocol {
     name: "display",
@@ -128,6 +176,9 @@ pub const PROTOCOL: Protocol = Protocol {
         ("MOVE", MOVE),
         ("READ", READ),
         ("GRAB", GRAB),
+        ("ATTACH", ATTACH),
+        ("SET_STATE", SET_STATE),
+        ("ACTIVATE", ACTIVATE),
     ],
     rules: &[
         rule(0, ON, OP_CALL, R_SHOW, 0),
@@ -140,5 +191,8 @@ pub const PROTOCOL: Protocol = Protocol {
         rule(0, MOVE, OP_CALL, 0, 0),
         rule(0, READ, OP_CALL, 0, 0),
         rule(0, GRAB, OP_CALL, 0, 0),
+        rule(0, ATTACH, OP_CALL, 0, 0),
+        rule(0, SET_STATE, OP_CALL, 0, 0),
+        rule(0, ACTIVATE, OP_CALL, R_SHOW, 0),
     ],
 };

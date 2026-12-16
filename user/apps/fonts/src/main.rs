@@ -4,7 +4,8 @@
 //! scene (text at several sizes, a button and a field) in a window, its
 //! frame's corner at (x, y), and keeps it there until killed, shown again if the display
 //! server restarts. A key pressed while it has the keyboard switches the
-//! theme (Clay and Ember) and draws it all again.
+//! theme (Clay and Ember) and draws it all again. Resized or maximized, it
+//! draws the scene again in the new size; its close button ends it.
 #![no_std]
 #![no_main]
 
@@ -59,9 +60,26 @@ fn main() {
                 let (x, y) = app.place();
                 println!("fonts: shown again as {}, at {},{}", app.id(), x, y);
             }
+            Event::Resized => {
+                let area = app.content();
+                sample::draw(&mut app.canvas, area, &mut app.ui, &mut mono, &t);
+                match app.present() {
+                    Ok(()) => {
+                        let (x, y) = app.place();
+                        let how = if app.maximized() { ", maximized" } else { "" };
+                        println!("fonts: {}x{} at {},{}{}", area.w(), area.h(), x, y, how)
+                    }
+                    Err(e) => println!("fonts: {}", err_name(e)),
+                }
+            }
+            Event::Close => {
+                app.close();
+                return println!("fonts: closed");
+            }
             Event::Input(e) if e.kind == input::KEY && e.value == 1 => {
                 t = if t.name == "clay" { theme::EMBER } else { theme::CLAY };
                 app.set_theme(t);
+                let area = app.content();
                 sample::draw(&mut app.canvas, area, &mut app.ui, &mut mono, &t);
                 match app.present() {
                     Ok(()) => println!("fonts: theme {}", t.name),

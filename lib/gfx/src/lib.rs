@@ -157,6 +157,21 @@ impl Canvas {
         self.mark(r);
     }
 
+    /// A line from (x0, y0) to (x1, y1), `width` wide, anti-aliased, with
+    /// square ends (coordinates are pixel edges: a pixel's centre is at
+    /// +0.5).
+    pub fn line(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), width: f32, c: Rgb) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y1);
+        let Some(path) = pb.finish() else { return };
+        let stroke = tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Square, ..Default::default() };
+        self.pixmap.stroke_path(&path, &paint(c), &stroke, Transform::identity(), None);
+        let pad = width.max(1.0) as i32 + 1;
+        let (lx, ly) = (x0.min(x1) as i32 - pad, y0.min(y1) as i32 - pad);
+        self.mark(Rect::new(lx, ly, (x0 - x1).abs() as i32 + 2 * pad + 1, (y0 - y1).abs() as i32 + 2 * pad + 1));
+    }
+
     /// Blend `c` over pixel (x, y) by `cover` (0-255).
     #[inline]
     pub fn blend(&mut self, x: i32, y: i32, c: Rgb, cover: u8) {

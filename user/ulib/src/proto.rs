@@ -312,11 +312,14 @@ pub mod display {
         pub focus: u64,
     }
 
-    /// How a surface is shown: `CREATE`'s flags and margin.
+    /// How a surface is shown: `CREATE`'s flags, margin, and least window
+    /// size (`RESIZABLE`'s).
     #[derive(Clone, Copy, Default, Debug)]
     pub struct Style {
         pub flags: u32,
         pub margin: u32,
+        pub min_w: u32,
+        pub min_h: u32,
     }
 
     /// Show `w` x `h` pixels from memory object `mem` at (`x`, `y`),
@@ -327,9 +330,10 @@ pub mod display {
     /// `create`, transparent or with a margin.
     #[allow(clippy::too_many_arguments)]
     pub fn create_styled(h: u64, mem: u64, to: u64, w: u32, h_px: u32, x: i32, y: i32, style: Style) -> Result<u64> {
-        let mut style_bytes = [0u8; 8];
-        style_bytes[..4].copy_from_slice(&style.flags.to_le_bytes());
-        style_bytes[4..].copy_from_slice(&style.margin.to_le_bytes());
+        let mut style_bytes = [0u8; 16];
+        for (i, v) in [style.flags, style.margin, style.min_w, style.min_h].iter().enumerate() {
+            style_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
         let mut m = request(CREATE, &[w as u64, h_px as u64, x as u32 as u64, y as u32 as u64], &style_bytes);
         m.handles[0] = mem as u32;
         m.handles[1] = to as u32;
@@ -361,6 +365,22 @@ pub mod display {
     /// Move surface `id` with the pointer while the left button is down.
     pub fn grab(h: u64, id: u64) -> Result<()> {
         call_in(h, &mut request(GRAB, &[id], b""), 5_000)
+    }
+    /// Surface `id` shows `w` x `h` pixels of `mem` from now on; where its
+    /// corner is now.
+    pub fn attach(h: u64, id: u64, mem: u64, w: u32, h_px: u32) -> Result<(i32, i32)> {
+        let mut m = request(ATTACH, &[id, (w as u64) << 32 | h_px as u64], b"");
+        m.handles[0] = mem as u32;
+        call_in(h, &mut m, 5_000)?;
+        Ok((m.args[0] as u32 as i32, m.args[1] as u32 as i32))
+    }
+    /// Ask for surface `id` to be `NORMAL`, `MAXIMIZED` or `MINIMIZED`.
+    pub fn set_state(h: u64, id: u64, state: u64) -> Result<()> {
+        call_in(h, &mut request(SET_STATE, &[id, state], b""), 5_000)
+    }
+    /// Show surface `id`, raise it and give it the keyboard.
+    pub fn activate(h: u64, id: u64) -> Result<()> {
+        call_in(h, &mut request(ACTIVATE, &[id], b""), 5_000)
     }
 
     /// A surface that outlives the display server: it remembers its memory,
@@ -450,6 +470,27 @@ pub mod display {
         }
         pub fn grab(&mut self) -> Result<()> {
             self.again(|s| grab(s.disp, s.id))
+        }
+        /// Show `w` x `h` pixels of `mem` from now on (the answer to a
+        /// `CONFIGURE`); the server places it.
+        pub fn attach_buffer(&mut self, mem: u64, w: u32, h: u32) -> Result<()> {
+            let (old, ow, oh) = (self.mem, self.w, self.h);
+            (self.mem, self.w, self.h) = (mem, w, h);
+            // A restarted server gets the new memory from `create`: the
+            // second try attaches it again, which changes nothing.
+            match self.again(|s| attach(s.disp, s.id, mem, w, h)) {
+                Ok((x, y)) => {
+                    (self.x, self.y) = (x, y);
+                    Ok(())
+                }
+                Err(e) => {
+                    (self.mem, self.w, self.h) = (old, ow, oh);
+                    Err(e)
+                }
+            }
+        }
+        pub fn set_state(&mut self, state: u64) -> Result<()> {
+            self.again(|s| set_state(s.disp, s.id, state))
         }
         pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
             self.again(|s| move_to(s.disp, s.id, x, y))?;

@@ -455,7 +455,11 @@ code: in both themes, with and without the keyboard, after a key has it
 draw everything again, and after it is dragged by its title bar; and a
 press in a window's shadow goes through to the desktop. `cargo test -p
 gfx` checks the drawing itself (blending, rounded corners, kerning,
-where text lands, the frame and its shadow).
+where text lands, the frame and its shadow, the controls).
+`controls` resizes a `fonts` window by a corner and by its edges (the
+pointer's arrows in the band, the least size kept), maximizes it,
+double-clicks its title bar, minimizes and activates it, and closes it,
+comparing every pixel with what `gfxref` draws at each size.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -704,7 +708,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
-| `display [on\|off\|crash]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart). `start +display +fs fonts <x> <y> [clay\|ember]` shows the toolkit's text and shapes |
+| `display [on\|off\|crash\|activate <s>]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `activate <s>` shows surface `s` if minimized, raises it and gives it the keyboard. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart). `start +display +fs fonts <x> <y> [clay\|ember]` shows the toolkit's text and shapes (a window with minimize, maximize and close, resized by its edges) |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -1582,7 +1586,19 @@ client's own endpoint. New surfaces go on top; up to eight at once. A
 surface may be transparent (`ALPHA`: premultiplied 0xAARRGGBB, blended
 over what is below) and have a margin, a band around the window inside
 it for the window's shadow, which the pointer goes through (as Wayland's
-window geometry). The
+window geometry).
+
+Windows change size the way Wayland's do. A `RESIZABLE` surface is
+resized by dragging the band just outside its window's edges, where the
+pointer turns to arrows: the server asks the client for the new size
+(`CONFIGURE`, coalesced while the pointer moves), and the client draws
+itself at that size in a new memory object and hands it over (`ATTACH`);
+the server places it so the edges not dragged stay put, and no smaller
+than the least size the client gave. A client asks to be maximized (the
+same, to the screen's size, and put back to where it was after),
+or minimized (`SET_STATE`): a minimized surface is neither drawn nor
+given input, and the keyboard goes to the window below, until it is
+activated (`ACTIVATE`, glaze's `display activate <surface>`). The
 client says what it changed (`DAMAGE`); on the next tick the server
 composes the union of everything damaged (the background, then each
 surface bottom to top), shows it, puts the pointer back on top, and
@@ -1646,7 +1662,14 @@ transparent surface with a soft shadow in its margin (the body's shape
 moved down and blurred, worked out once for the size), the body with
 10 px rounded corners and a faint border, and a title bar, its title
 dark while the window has the keyboard and muted while not, by which
-the window is dragged (`GRAB`). The program draws in the content area
+the window is dragged (`GRAB`), and a double click on which maximizes it
+or puts it back. At its right are the controls, minimize, maximize
+(restore, while maximized) and close, lit under the pointer (close in
+the accent colour) and acting when the button comes up on them; close
+is the app's to act on (`Event::Close`). Resized, the toolkit draws the
+frame at the new size in a new buffer, the app draws its content again
+(`Event::Resized`), and the next `present` hands the buffer over. A
+maximized window has square corners and no shadow. The program draws in the content area
 below it, and gets its events with positions there. The `fonts` program
 shows gfx's sample scene with it: `start +display +fs fonts <x> <y> [clay|ember]`.
 The same `gfx` builds on the host, where `gfxref` draws that scene too,

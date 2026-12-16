@@ -1,6 +1,7 @@
-//! `gfxref <out.ppm> [clay|ember] [focused]`: draw the `fonts` program's
-//! window (gfx's sample scene in its frame, the title as with or without
-//! the keyboard) with the fonts in third_party/fonts, as kiln does, and
+//! `gfxref <out.ppm> [clay|ember] [focused|-] [<w> <h> [max]]`: draw the
+//! `fonts` program's window (gfx's sample scene in its frame, the title as
+//! with or without the keyboard; its content `w` x `h`, maximized or not)
+//! with the fonts in third_party/fonts, as kiln does, and
 //! write what the display server shows of it as a binary PPM: the whole
 //! surface, shadow included, blended over the Clay desktop.
 
@@ -28,15 +29,18 @@ fn over(src: u32, dst: u32) -> u32 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some(out) = args.get(1) else {
-        eprintln!("usage: gfxref <out.ppm> [clay|ember] [focused]");
+        eprintln!("usage: gfxref <out.ppm> [clay|ember] [focused|-] [<w> <h> [max]]");
         std::process::exit(2);
     };
     let t = args.get(2).map_or(Some(theme::CLAY), |n| Theme::by_name(n)).expect("no such theme");
     let focused = args.get(3).is_some_and(|a| a == "focused");
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/fonts/");
     let (mut ui, mut mono) = (font(&format!("{root}Inter-Regular.ttf")), font(&format!("{root}JetBrainsMono-Regular.ttf")));
-    let frame = Frame::new(&t, sample::W, sample::H + t.title_h);
-    let (w, h) = Frame::size(&t, sample::W, sample::H + t.title_h);
+    let num = |i: usize, d: i32| args.get(i).map_or(d, |a| a.parse().expect("not a number"));
+    let (cw, ch) = (num(4, sample::W), num(5, sample::H));
+    let max = args.get(6).is_some_and(|a| a == "max");
+    let frame = Frame::with(&t, cw, ch + t.title_h, max);
+    let (w, h) = Frame::size(&t, cw, ch + t.title_h);
     let mut cv = Canvas::new(w, h).unwrap();
     sample::window(&mut cv, &frame, &mut ui, &mut mono, &t, focused);
     let (w, h) = (w as usize, h as usize);
