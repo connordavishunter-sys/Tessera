@@ -154,7 +154,10 @@ optional. R7 to R9 wait until after the GUI path.
   `fbcon`, `firmware` and `serial` move under `kernel/src/platform/`,
   leaving `task`, `cap`, `mm`, `syscall`, `shm` and `trace` as the core.
   `task.rs` (loading and spawning apart from scheduling) and `syscall.rs`
-  (a file per group of calls) split up.
+  (a file per group of calls) split up. *Done:* `platform/` holds the five;
+  `task/` is `mod.rs` (the table, kernel stacks), `load.rs`, `sched.rs` and
+  `exit.rs`; `syscall/` is `mod.rs` (the dispatch, the user copies),
+  `ipc.rs`, `tasks.rs`, `info.rs` and `device.rs`. No behaviour changed.
 - **R8. The README into `docs/`.** At 1,630 lines it is the manual. The
   README keeps what kiln is and how to build and run it; architecture, IPC
   and capabilities, protocols, drivers, the shell, testing and

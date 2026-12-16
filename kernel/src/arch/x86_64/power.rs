@@ -11,7 +11,7 @@
 //! Elsewhere power-off is unsupported until a user-space ACPI server can do
 //! it.
 
-use crate::acpi;
+use crate::platform::acpi;
 use crate::arch::{self, inb, outb, outl, outw};
 use hw::acpi::{GAS_IO, GAS_MEMORY, GAS_PCI_CONFIG};
 

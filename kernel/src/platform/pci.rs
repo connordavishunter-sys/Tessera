@@ -16,7 +16,8 @@
 //! physical memory, so PCI tasks are trusted.
 
 use crate::arch::{self, inl, outl};
-use crate::{KCell, acpi, mm, task};
+use crate::platform::acpi;
+use crate::{KCell, mm, task};
 use hw::pci::*;
 use abi::*;
 

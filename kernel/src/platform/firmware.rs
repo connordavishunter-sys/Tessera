@@ -62,7 +62,7 @@ fn forbidden(cur: usize, pa: u64) -> bool {
     if pa >= 0x10_0000 && matches!(mm::mem_kind(pa), Some(MemKind::Usable | MemKind::Loader)) {
         return true;
     }
-    if let Some(a) = crate::acpi::get() {
+    if let Some(a) = crate::platform::acpi::get() {
         if let Some(m) = &a.madt {
             if overlaps(m.lapic_addr, PAGE) || m.ioapics().iter().any(|io| overlaps(io.addr as u64, PAGE)) {
                 return true;
@@ -79,7 +79,7 @@ fn forbidden(cur: usize, pa: u64) -> bool {
             return true;
         }
     }
-    crate::pci::bar_claimed_by_other(cur, pa, PAGE)
+    crate::platform::pci::bar_claimed_by_other(cur, pa, PAGE)
 }
 
 /// `phys_map`: map `[addr, addr + len)` into the ACPI server.
@@ -170,6 +170,6 @@ pub fn pci_addr_config(arg: u64, value: u64) -> u64 {
         let off = ((arg >> 16) & 0xFFFF) as u16;
         let size = ((arg >> 32) & 0xFF) as u8;
         let write = (arg >> 40) & 1 != 0;
-        crate::pci::addr_config(cur, bdf, off, size, write, value as u32)
+        crate::platform::pci::addr_config(cur, bdf, off, size, write, value as u32)
     })
 }

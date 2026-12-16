@@ -93,7 +93,7 @@ impl Write for Serial {
                 putc(b);
             }
         }
-        crate::fbcon::write(s);
+        crate::platform::fbcon::write(s);
         let (buf, total) = LOG.get();
         for b in s.bytes() {
             buf[(*total % LOG_SIZE as u64) as usize] = b;
@@ -108,7 +108,7 @@ impl Write for Serial {
 
 #[macro_export]
 macro_rules! kprint {
-    ($($t:tt)*) => {{ let _ = core::fmt::Write::write_fmt(&mut $crate::serial::Serial, format_args!($($t)*)); }};
+    ($($t:tt)*) => {{ let _ = core::fmt::Write::write_fmt(&mut $crate::platform::serial::Serial, format_args!($($t)*)); }};
 }
 
 #[macro_export]

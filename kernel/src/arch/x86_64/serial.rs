@@ -1,5 +1,5 @@
 //! The early console: COM1, a 16550 UART, polled. The kernel writes its log
-//! here (`crate::serial`); the console driver, a user task, takes the port
+//! here (`crate::platform::serial`); the console driver, a user task, takes the port
 //! over for its own input and output later.
 
 use super::{inb, outb};

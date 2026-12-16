@@ -823,18 +823,26 @@ kernel/  the microkernel
     um/ports.rs     port I/O, emulated: the UART, QEMU's debug exit, power-off
     um/uart.rs      a 16550 on the terminal (raw mode; Ctrl-A X quits)
     um/power.rs     reset (exec itself again) and power-off (exit)
-  src/acpi.rs     the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by hw::acpi)
-  src/pci.rs      PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
-  src/firmware.rs the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
+  The core:
   src/mm.rs       frame allocator, per-task page tables, user pointer checks, image copies of restartable tasks
   src/shm.rs      memory objects: shared pages, their references and mappings
-  src/task.rs     tasks, round-robin scheduler, KX loading, spawning, death and restart
-  src/syscall.rs  system calls and synchronous IPC
+  src/task/       tasks: the task table and kernel stacks (mod.rs); KX loading, the boot tasks,
+                  spawning and threads (load.rs); the scheduler, timer, timeouts and event
+                  delivery (sched.rs); death, reaping, restarts and their backoff (exit.rs)
+  src/syscall/    system calls: the dispatch and the user-memory copies (mod.rs); IPC, its trace
+                  events, notifications and endpoint timers (ipc.rs); spawn, wait, kill, threads,
+                  arguments and the ramdisk (tasks.rs); handles, the kernel log, sleep, task and
+                  system info (info.rs); power, PCI, DMA, IRQs, the serial port and the
+                  framebuffer (device.rs)
   src/boot.rs     the boot manifest: the boot tasks, their privileges and the handles each starts with
   src/cap.rs      handles (and their names), endpoints (boot and run-time)
   src/trace.rs    the IPC trace ring
-  src/serial.rs   kernel log output: the early console (COM1, if there is one), the screen, the log ring
-  src/fbcon.rs    the kernel's log on the framebuffer, and the panic screen
+  The PC platform (src/platform/):
+    acpi.rs       the static ACPI tables: MADT, FADT, MCFG, HPET (parsed by hw::acpi)
+    pci.rs        PCI enumeration, device claims, BAR mapping, MSI and MSI-X, the DMA pool
+    firmware.rs   the ACPI server's privileges: heap, firmware memory, ports, PCI config by address
+    serial.rs     kernel log output: the early console (COM1, if there is one), the screen, the log ring
+    fbcon.rs      the kernel's log on the framebuffer, and the panic screen
 Cargo.toml   the workspace: the user crates, lib/ and the host tools (abi, tools/kx, tools/config, tools/gfxref),
              one lock file and one target/; the kernel and loader build in their own folders
 user/        user space, a crate per program
@@ -984,7 +992,7 @@ struct definitions. It does the following:
   and data, bss, stacks and the direct map are no-execute. CR0.WP makes
   read-only pages apply to the kernel too. SMEP stops the kernel from ever
   executing a user page, and SMAP from touching one outside the two checked
-  copy functions in `syscall.rs` (which bracket the copy with `stac`/`clac`).
+  copy functions in `syscall/mod.rs` (which bracket the copy with `stac`/`clac`).
   QEMU's default CPU lacks both, so the Makefile passes
   `-cpu qemu64,+smep,+smap`; the kernel enables each only if CPUID reports it. Each
   16 KiB kernel stack sits above an unmapped guard page. An overflow becomes a

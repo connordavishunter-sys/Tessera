@@ -168,7 +168,7 @@ pub const QEMU_EXIT_PORT: u16 = 0xF4;
 pub fn qemu_exit(code: u8) {
     // Only under QEMU (its ACPI OEM ID): on real hardware port 0xF4 may be
     // something else.
-    if crate::acpi::is_qemu() {
+    if crate::platform::acpi::is_qemu() {
         outb(QEMU_EXIT_PORT, code);
     }
 }
@@ -480,7 +480,7 @@ fn ioapic_for(gsi: u32) -> Option<IoApic> {
 /// firmware may leave some programmed; inputs are unmasked one by one as
 /// drivers bind IRQs.
 fn init_ioapics() {
-    let Some(madt) = crate::acpi::madt() else { return };
+    let Some(madt) = crate::platform::acpi::madt() else { return };
     let (list, n) = IOAPICS.get();
     for io in madt.ioapics() {
         if io.addr as u64 >= abi::PHYS_MAP_SIZE {
@@ -530,7 +530,7 @@ fn ioapic_route(irq: u8, r: hw::acpi::IsaRoute) -> bool {
 /// if it is level triggered (only the SCI may be: `sci_enable`).
 pub fn irq_enable(irq: u8) -> bool {
     if ioapic_mode() {
-        let Some(madt) = crate::acpi::madt() else { return false };
+        let Some(madt) = crate::platform::acpi::madt() else { return false };
         let r = madt.isa_route(irq);
         return r.trigger == hw::acpi::Trigger::Edge && ioapic_route(irq, r);
     }
@@ -544,7 +544,7 @@ pub fn irq_enable(irq: u8) -> bool {
 /// need their edge/level control registers set, and a machine without a
 /// MADT has no SCI to speak of.
 pub fn sci_enable(irq: u8) -> bool {
-    let Some(madt) = crate::acpi::madt() else { return false };
+    let Some(madt) = crate::platform::acpi::madt() else { return false };
     if !(ioapic_mode() && irq < 16 && ioapic_route(irq, madt.sci_route(irq))) {
         return false;
     }
@@ -777,7 +777,7 @@ const PM_TIMER_HZ: u64 = 3_579_545;
 /// Measure the TSC against 50 ms of the ACPI PM timer (its port and width
 /// from the FADT). None if there is none, or it doesn't count.
 fn tsc_hz_from_pm_timer() -> Option<u64> {
-    let (port, wide) = crate::acpi::fadt()?.pm_timer?;
+    let (port, wide) = crate::platform::acpi::fadt()?.pm_timer?;
     let mask: u32 = if wide { u32::MAX } else { 0xFF_FFFF };
     let read = || {
         let v: u32;

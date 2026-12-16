@@ -19,20 +19,17 @@
 #![cfg_attr(target_os = "none", no_main)]
 
 #[macro_use]
-mod serial;
+mod platform;
 mod shm;
 mod arch;
 mod boot;
-mod acpi;
 mod cap;
-mod fbcon;
-mod firmware;
 mod mm;
-mod pci;
 mod syscall;
 mod task;
 mod trace;
 
+use platform::{acpi, fbcon, pci, serial};
 use abi::{BOOTINFO_MAGIC, BOOTINFO_VERSION, BootInfo};
 use core::cell::UnsafeCell;
 

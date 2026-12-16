@@ -43,7 +43,7 @@
 //!
 //! Still x86-shaped outside this directory: the page-table format in
 //! `mm.rs` (user mode keeps x86_64's, in software), the MSI message format
-//! in `pci.rs`, and the boot loader in `boot/`.
+//! in `platform/pci.rs`, and the boot loader in `boot/`.
 
 #[cfg(target_os = "none")]
 mod x86_64;

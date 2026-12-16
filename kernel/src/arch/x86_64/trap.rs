@@ -62,10 +62,10 @@ pub extern "C" fn trap_handler(f: &mut TrapFrame) {
     match f.vector {
         0..=31 => exception(f),
         v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => irq((v - IRQ_BASE) as u8),
-        v if (crate::pci::MSI_VECTOR_BASE..crate::pci::MSI_VECTOR_BASE + crate::pci::MSI_SLOTS as u64).contains(&v) => {
+        v if (crate::platform::pci::MSI_VECTOR_BASE..crate::platform::pci::MSI_VECTOR_BASE + crate::platform::pci::MSI_SLOTS as u64).contains(&v) => {
             // MSI is edge triggered and always through the local APIC.
             arch::lapic_eoi();
-            task::deliver_irq((crate::pci::MSI_IRQ_BASE as u64 + v - crate::pci::MSI_VECTOR_BASE) as u8);
+            task::deliver_irq((crate::platform::pci::MSI_IRQ_BASE as u64 + v - crate::platform::pci::MSI_VECTOR_BASE) as u8);
         }
         TIMER_VECTOR => {
             arch::lapic_eoi();
@@ -158,7 +158,7 @@ fn irq(n: u8) {
     if arch::irq_spurious(n) {
         return;
     }
-    if crate::acpi::fadt().is_some_and(|f| f.sci_irq == n as u16) {
+    if crate::platform::acpi::fadt().is_some_and(|f| f.sci_irq == n as u16) {
         task::k().sci_irqs += 1;
     }
     if arch::irq_is_level(n) {
