@@ -583,7 +583,7 @@ START_X = BAR_PAD + 20
 # around the columns.
 MENU_W, ITEM_H, MENU_PAD, MENU_SEP = 240, 36, 8, 9
 CELL_W, CELL_H, DESK_PAD = 96, 100, 16
-APPS = ("Terminal", "Fonts", "Demo")  # initrd/etc/apps
+APPS = ("Terminal", "Fonts", "Demo", "Widgets")  # initrd/etc/apps
 
 
 def bar_button(w, h, n, i):
@@ -957,3 +957,119 @@ def test_terminal(m, st):
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the terminal")
+
+
+WIDGETS_X, WIDGETS_Y = 240, 140  # initrd/etc/apps
+
+
+def widgets_ref(script):
+    """The `widgets` window after `script` (gfxref's steps), drawn on the
+    host: (w, h, px, where each widget is in the content area)."""
+    path = "build/test-sample-widgets.txt"
+    open(path, "w").write("\n".join(script) + "\n")
+    out = subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), "build/test-sample-widgets.ppm", "widgets", "clay", path],
+                         check=True, capture_output=True, text=True).stdout
+    rects = {f[0]: tuple(map(int, f[1:])) for f in (l.split() for l in out.splitlines()) if len(f) == 5}
+    data = open("build/test-sample-widgets.ppm", "rb").read()
+    f = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    w, h, rgb = int(f[1]), int(f[2]), data[f.end():]
+    return w, h, lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3]), rects
+
+
+def test_widgets(m, st):
+    """The toolkit's widgets (gfx::widget), in `widgets`, gfx's guest book
+    started from its desktop icon: labels, two text fields and two
+    buttons, laid out in rows. The name field has the focus, a caret in
+    it; typing fills it (the USB keyboard's keys through the keymap), Tab
+    moves on, a click on Sign signs, Enter in the message field too, and
+    without a name it asks for one; Clear empties the fields. After each
+    step every pixel of the window is what the same code draws on the
+    host after the same input. The close button ends it."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y, away=True):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        if away:
+            at(w - 1, h - 1)
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    script = ["focus"]
+    rects = {}
+
+    def check_window(what):
+        """The window on the screen against the host's, after `script`."""
+        rw, rh, ref, found = widgets_ref(script)
+        rects.update(found)
+        x0, y0 = WIDGETS_X - MARGIN, WIDGETS_Y - MARGIN
+        for _ in range(30):  # until it has drawn it all
+            _, _, px = shot(st)
+            if all(px(x0 + x, y0 + y) == ref(x, y) for y in range(0, rh, 3) for x in range(0, rw, 2)):
+                break
+            time.sleep(0.1)
+        compare_at(st, x0, y0, rw, rh, ref, what)
+        return rw - 2 * MARGIN
+
+    def press(widget):
+        """Click the middle of `widget` (as gfxref's `click`)."""
+        x0, y0, x1, y1 = rects[widget]
+        click(WIDGETS_X + (x0 + x1) // 2, WIDGETS_Y + TITLE_H + (y0 + y1) // 2)
+        script.append(f"click {widget}")
+
+    at(w - 1, h - 1)
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    icon = (DESK_PAD + CELL_W // 2, DESK_PAD + 30 + APPS.index("Widgets") * CELL_H)
+    _, f = expect_after(lambda: (click(*icon, away=False), click(*icon)), r"shell: started Widgets\n",
+                        rf"widgets: surface (\d+), (\d+)x(\d+) at {WIDGETS_X},{WIDGETS_Y} \(clay\)\n", timeout=10)
+    sid = int(f[1])
+    wait_info(m, "the window focused", lambda i: i["focus"] == sid)
+    width = check_window("the guest book, the name field focused")
+    # Typed: into the name field; Tab: on to the message.
+    type_text(st, "kiln")
+    sendkeys(st, "tab")
+    type_text(st, "Hello there")
+    script += ["type kiln", "key tab", "type Hello there"]
+    check_window("a name and a message typed")
+    # Back to the name with Shift+Tab, the caret moved and a letter out.
+    sendkeys(st, "shift-tab end left backspace")
+    script += ["key backtab", "key end", "key left", "key backspace"]
+    check_window("edited")
+    (f,) = expect_after(lambda: press("sign"), r"widgets: signed by '(\w+)' \(1 so far\)\n")
+    check(f[1] == "kin", "signed by the edited name", f[0])
+    check_window("signed")
+    expect_after(lambda: press("sign"), r"widgets: no name\n")
+    check_window("asked for a name")
+    # Enter in the message field signs too.
+    type_text(st, "Ada")
+    sendkeys(st, "ret")
+    type_text(st, "Hi")
+    expect_after(lambda: sendkeys(st, "ret"), r"widgets: signed by 'Ada' \(2 so far\)\n")
+    script += ["type Ada", "key enter", "type Hi", "key enter"]
+    check_window("signed again, with Enter")
+    type_text(st, "x")
+    script.append("type x")
+    expect_after(lambda: press("clear"), r"widgets: cleared\n")
+    check_window("cleared")
+    # The close button.
+    x, y = control(WIDGETS_X, width, 1)
+    expect_after(lambda: click(x, WIDGETS_Y + y), r"widgets: closed\n", r"shell: Widgets ended\n")
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the widgets")

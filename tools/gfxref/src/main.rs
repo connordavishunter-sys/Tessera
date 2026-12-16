@@ -18,6 +18,15 @@
 //! `gfxref <out.ppm> term <clay|ember> <focused|-> <cols> <rows> <file>`:
 //! the terminal's grid (not the space around it) after the bytes in
 //! `file` were written to it.
+//!
+//! `gfxref <out.ppm> widgets <clay|ember> <file>`: the `widgets` program's
+//! window (gfx's guest book in its frame) after the input in `file`, a
+//! step a line: `focus` or `blur` (the window gets or loses the
+//! keyboard), `click <widget>` (the pointer onto its middle, pressed,
+//! released, and away out of the window; `name`, `message`, `clear` or
+//! `sign`), `type <text>` and `key <tab|backtab|enter|backspace|delete|
+//! left|right|home|end>`. It prints where each widget is in the content
+//! area (`<widget> <x0> <y0> <x1> <y1>`), and what the guest book said.
 
 use gfx::taskbar::{self, Button};
 use gfx::{Canvas, Font, Frame, Rect, Theme, desktop, menu, sample, theme};
@@ -78,6 +87,9 @@ fn main() {
         g.draw(&mut cv, &t, &mut mono, t.mono_px, m, 0, 0, args[4] == "focused");
         return write(out, &cv);
     }
+    if args.get(2).is_some_and(|a| a == "widgets") {
+        return widgets(out, &args[3], &args[4], inter());
+    }
     if args.get(2).is_some_and(|a| a == "taskbar") {
         let lit = args.get(3).is_some_and(|a| a == "start");
         let at = 3 + lit as usize;
@@ -117,4 +129,67 @@ fn write(out: &str, cv: &Canvas) {
         ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
     }
     std::fs::write(out, ppm).unwrap_or_else(|e| panic!("{}: {}", out, e));
+}
+
+/// `gfxref <out> widgets <theme> <script>`.
+fn widgets(out: &str, theme: &str, script: &str, mut ui: Font) {
+    use gfx::gallery::{Done, Gallery, TITLE};
+    use gfx::widget::{Input, Key};
+    let t = Theme::by_name(theme).expect("no such theme");
+    let mut g = Gallery::new();
+    let (w, h) = g.size(&ui, &t);
+    let frame = Frame::new(&t, w, h + t.title_h);
+    let (cw, ch) = Frame::size(&t, w, h + t.title_h);
+    let mut cv = Canvas::new(cw, ch).unwrap();
+    let area = frame.content();
+    g.layout(area, &ui, &t);
+    let ids = [("name", g.name), ("message", g.message), ("clear", g.clear), ("sign", g.sign)];
+    let mut focused = false;
+    let mut inputs = Vec::new();
+    for line in std::fs::read_to_string(script).expect("the script").lines() {
+        let (op, arg) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+        match op {
+            "" => {}
+            "focus" | "blur" => {
+                focused = op == "focus";
+                inputs.push(Input::Focus(focused));
+            }
+            "click" => {
+                let id = ids.iter().find(|(n, _)| *n == arg).expect("no such widget").1;
+                let r = g.ui.rect(id);
+                let (x, y) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+                inputs.extend([Input::Move(x, y), Input::Press(x, y), Input::Release(x, y), Input::Leave]);
+            }
+            "type" => inputs.extend(arg.chars().map(Input::Char)),
+            "key" => inputs.push(Input::Key(match arg {
+                "tab" => Key::Tab,
+                "backtab" => Key::BackTab,
+                "enter" => Key::Enter,
+                "backspace" => Key::Backspace,
+                "delete" => Key::Delete,
+                "left" => Key::Left,
+                "right" => Key::Right,
+                "home" => Key::Home,
+                "end" => Key::End,
+                k => panic!("no key {k}"),
+            })),
+            op => panic!("no step {op}"),
+        }
+    }
+    for i in inputs {
+        match g.input(i, &ui, &t) {
+            Some(Done::Signed(n)) => println!("signed {n}"),
+            Some(Done::Cleared) => println!("cleared"),
+            Some(Done::NoName) => println!("no name"),
+            None => {}
+        }
+    }
+    frame.draw(&mut cv, &t, &mut ui, TITLE, focused);
+    frame.clip(&mut cv);
+    g.ui.draw(&mut cv, &mut ui, &t);
+    for (n, id) in ids {
+        let r = g.ui.rect(id);
+        println!("{n} {} {} {} {}", r.x0 - area.x0, r.y0 - area.y0, r.x1 - area.x0, r.y1 - area.y0);
+    }
+    write(out, &cv);
 }

@@ -12,12 +12,14 @@ extern crate alloc;
 
 pub mod desktop;
 pub mod frame;
+pub mod gallery;
 pub mod grid;
 pub mod menu;
 pub mod sample;
 pub mod taskbar;
 pub mod text;
 pub mod theme;
+pub mod widget;
 
 pub use fontdue;
 pub use frame::Frame;

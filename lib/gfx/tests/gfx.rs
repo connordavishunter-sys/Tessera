@@ -394,3 +394,155 @@ fn grid_draws() {
     assert!(c.contains(&t.accent) && c.iter().any(red), "an outline without the keyboard, the character in it");
     assert_eq!(m.fit(w, h), (4, 2));
 }
+
+#[test]
+fn widget_layout() {
+    use gfx::widget::{Align, GAP, PAD, Style, Ui, Widget};
+    let (t, f) = (theme::CLAY, inter());
+    let mut ui = Ui::new();
+    let l = ui.row(Align::Fill, 0, [Widget::label("Name", Style::Body)])[0];
+    let x = ui.row(Align::Fill, 0, [Widget::field("hint")])[0];
+    let b = ui.row(Align::End, 0, [Widget::button("No", false), Widget::button("Yes", true)]);
+    let s = ui.row(Align::Start, 0, [Widget::button("A", false)])[0];
+    ui.layout(Rect::new(10, 20, 400, 300), &f, &t);
+    let (rl, rx, rb0, rb1, rs) = (ui.rect(l), ui.rect(x), ui.rect(b[0]), ui.rect(b[1]), ui.rect(s));
+    assert_eq!((rl.x0, rl.y0, rl.x1), (10 + PAD, 20 + PAD, 410 - PAD), "a Fill row spans the width");
+    assert_eq!(rx.y0, rl.y1 + GAP);
+    assert_eq!((rx.x0, rx.x1, rx.h()), (rl.x0, rl.x1, 36));
+    assert_eq!((rb1.x1, rb0.x1 + GAP), (410 - PAD, rb1.x0), "an End row packs at the right");
+    assert!(rb0.w() >= 80, "a button is at least 20 grid steps wide");
+    assert_eq!(rs.x0, 10 + PAD, "a Start row packs at the left");
+    let (w, h) = ui.min_size(&f, &t);
+    assert_eq!(h, rs.y1 - 20 + PAD);
+    assert!(w <= 400 && w >= rb0.w() + rb1.w() + GAP + 2 * PAD);
+}
+
+#[test]
+fn widget_input() {
+    use gfx::widget::{Action, Align, Input, Key, Style, Ui, Widget};
+    let (t, f) = (theme::CLAY, inter());
+    let mut ui = Ui::new();
+    ui.row(Align::Fill, 0, [Widget::label("Name", Style::Body)]);
+    let x = ui.row(Align::Fill, 0, [Widget::field("hint")])[0];
+    let y = ui.row(Align::Fill, 0, [Widget::field("more")])[0];
+    let b = ui.row(Align::End, 0, [Widget::button("Go", true)])[0];
+    ui.layout(Rect::new(0, 0, 400, 300), &f, &t);
+    // Keys go nowhere until something has the focus; Tab skips the label.
+    assert_eq!(ui.input(Input::Char('a'), &f, &t), None);
+    ui.input(Input::Key(Key::Tab), &f, &t);
+    assert_eq!(ui.focus(), Some(x));
+    for c in "kiln".chars() {
+        assert_eq!(ui.input(Input::Char(c), &f, &t), Some(Action::Changed(x)));
+    }
+    ui.input(Input::Key(Key::Left), &f, &t);
+    ui.input(Input::Key(Key::Left), &f, &t);
+    ui.input(Input::Char('-'), &f, &t);
+    assert_eq!(ui.text(x), "ki-ln");
+    ui.input(Input::Key(Key::Home), &f, &t);
+    assert_eq!(ui.input(Input::Key(Key::Backspace), &f, &t), None, "nothing before the caret");
+    assert_eq!(ui.input(Input::Key(Key::Delete), &f, &t), Some(Action::Changed(x)));
+    ui.input(Input::Key(Key::End), &f, &t);
+    ui.input(Input::Key(Key::Backspace), &f, &t);
+    assert_eq!(ui.text(x), "i-l");
+    assert_eq!(ui.input(Input::Char('\u{e9}'), &f, &t), None, "ASCII only");
+    assert_eq!(ui.input(Input::Key(Key::Enter), &f, &t), Some(Action::Submitted(x)));
+    // Tab on, Shift+Tab back, round.
+    ui.input(Input::Key(Key::Tab), &f, &t);
+    ui.input(Input::Key(Key::Tab), &f, &t);
+    assert_eq!(ui.focus(), Some(b));
+    assert_eq!(ui.input(Input::Char(' '), &f, &t), Some(Action::Clicked(b)));
+    assert_eq!(ui.input(Input::Key(Key::Enter), &f, &t), Some(Action::Clicked(b)));
+    ui.input(Input::Key(Key::Tab), &f, &t);
+    assert_eq!(ui.focus(), Some(x));
+    ui.input(Input::Key(Key::BackTab), &f, &t);
+    assert_eq!(ui.focus(), Some(b));
+    // A click: press and release on it; released elsewhere, nothing.
+    let r = ui.rect(b);
+    let (cx, cy) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+    ui.input(Input::Press(cx, cy), &f, &t);
+    assert_eq!(ui.input(Input::Release(cx, cy), &f, &t), Some(Action::Clicked(b)));
+    ui.input(Input::Press(cx, cy), &f, &t);
+    assert_eq!(ui.input(Input::Release(cx, r.y1 + 30), &f, &t), None);
+    // A press in a field focuses it, the caret where it was pressed.
+    let r = ui.rect(y);
+    ui.set_text(y, "abcdef");
+    ui.input(Input::Press(r.x0 + 1, r.y0 + 5), &f, &t);
+    assert_eq!(ui.focus(), Some(y));
+    ui.input(Input::Char('>'), &f, &t);
+    assert_eq!(ui.text(y), ">abcdef");
+    ui.input(Input::Press(r.x1 - 2, r.y0 + 5), &f, &t);
+    ui.input(Input::Char('<'), &f, &t);
+    assert_eq!(ui.text(y), ">abcdef<");
+    // At most FIELD_MAX characters.
+    for _ in 0..100 {
+        ui.input(Input::Char('x'), &f, &t);
+    }
+    assert_eq!(ui.text(y).len(), gfx::widget::FIELD_MAX);
+}
+
+#[test]
+fn widget_drawing() {
+    use gfx::widget::{Align, Input, Ui, Widget, mix};
+    let (t, mut f) = (theme::CLAY, inter());
+    let mut ui = Ui::new();
+    let x = ui.row(Align::Fill, 0, [Widget::field("")])[0];
+    let b = ui.row(Align::End, 0, [Widget::button("Go", true)])[0];
+    let mut cv = Canvas::new(400, 200).unwrap();
+    ui.layout(Rect::new(0, 0, 400, 200), &f, &t);
+    ui.draw(&mut cv, &mut f, &t);
+    let (rx, rb) = (ui.rect(x), ui.rect(b));
+    assert_eq!(cv.get(rb.x0 + 4, rb.y0 + 4), t.accent, "a primary button");
+    assert_eq!(cv.get(rx.x0 + 20, rx.y0), t.border, "an unfocused field's border");
+    assert!(!ui.draw_changed(&mut cv, &mut f, &t), "nothing changed");
+    cv.take_damage();
+    // Hovered: darker; only the button is drawn again.
+    ui.input(Input::Move(rb.x0 + 4, rb.y0 + 4), &f, &t);
+    assert!(ui.draw_changed(&mut cv, &mut f, &t));
+    assert_eq!(cv.get(rb.x0 + 4, rb.y0 + 4), mix(t.accent, t.text, 32));
+    let d = cv.take_damage().unwrap();
+    assert!(d.y0 >= rx.y1, "only the button's damage", );
+    // The field with the focus, in a focused window: an accent border and
+    // a caret at its start.
+    ui.input(Input::Focus(true), &f, &t);
+    ui.set_focus(Some(x));
+    ui.draw_changed(&mut cv, &mut f, &t);
+    assert_eq!(cv.get(rx.x0 + 20, rx.y0), t.accent);
+    assert_eq!(cv.get(rx.x0 + 12, (rx.y0 + rx.y1) / 2), t.accent, "the caret");
+    // The window loses the keyboard: no caret.
+    ui.input(Input::Focus(false), &f, &t);
+    ui.draw_changed(&mut cv, &mut f, &t);
+    assert_eq!(cv.get(rx.x0 + 12, (rx.y0 + rx.y1) / 2), t.window);
+}
+
+#[test]
+fn gallery() {
+    use gfx::gallery::{Done, EMPTY, Gallery};
+    use gfx::widget::{Input, Key};
+    let (t, f) = (theme::CLAY, inter());
+    let mut g = Gallery::new();
+    let (w, h) = g.size(&f, &t);
+    g.layout(Rect::new(0, 0, w, h), &f, &t);
+    assert_eq!(g.ui.text(g.status), EMPTY);
+    // The name field has the focus: Sign without a name asks for one.
+    assert_eq!(g.ui.focus(), Some(g.name));
+    assert!(matches!(g.input(Input::Key(Key::Enter), &f, &t), None), "Enter in the name moves on");
+    assert_eq!(g.ui.focus(), Some(g.message));
+    assert!(matches!(g.input(Input::Key(Key::Enter), &f, &t), Some(Done::NoName)));
+    assert_eq!((g.ui.text(g.status), g.ui.focus()), ("A name, please.", Some(g.name)));
+    for c in "kiln".chars() {
+        g.input(Input::Char(c), &f, &t);
+    }
+    g.input(Input::Key(Key::Tab), &f, &t);
+    for c in "hi".chars() {
+        g.input(Input::Char(c), &f, &t);
+    }
+    assert!(matches!(g.input(Input::Key(Key::Enter), &f, &t), Some(Done::Signed(n)) if n == "kiln"));
+    assert_eq!(g.ui.text(g.status), "kiln: hi (1 signature)");
+    assert_eq!((g.ui.text(g.name), g.ui.text(g.message)), ("", ""));
+    // The Clear button, clicked.
+    g.input(Input::Char('x'), &f, &t);
+    let r = g.ui.rect(g.clear);
+    g.input(Input::Press(r.x0 + 2, r.y0 + 2), &f, &t);
+    assert!(matches!(g.input(Input::Release(r.x0 + 2, r.y0 + 2), &f, &t), Some(Done::Cleared)));
+    assert_eq!(g.ui.text(g.name), "");
+}

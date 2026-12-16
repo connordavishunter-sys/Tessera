@@ -448,6 +448,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "widgets"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "build-support",
+ "toolkit",
+ "ulib",
+]
+
+[[package]]
 name = "xhci"
 version = "0.1.0"
 dependencies = [

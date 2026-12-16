@@ -6,3 +6,4 @@
 Terminal   -s term     80 24 120 60
 Fonts      fonts       200 80
 Demo       demo        320 200 420 160
+Widgets    widgets     240 140

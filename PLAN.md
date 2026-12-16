@@ -42,7 +42,12 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
      Done: the frame is the client's (a transparent surface with a
      margin the pointer goes through), with a title bar to drag it by.
   3. widgets: label, button, text field, a text grid for the terminal,
-     layout, and a keymap from key codes to characters.
+     layout, and a keymap from key codes to characters. Done:
+     `gfx::widget` (labels, buttons, text fields, a `Ui` that lays them
+     out in rows and handles hover, presses, focus and editing), the
+     toolkit's `Keyboard` over `abi::keymap`, and `widgets`, a guest book,
+     checked pixel for pixel against the host after the same input (the
+     grid and the keymap came with G6).
 - **G5½. A desktop**, before G5's widgets, in three parts:
   1. window controls: minimize, maximize and close in the title bar, a
      double click on it to maximize, and resizing by the edges (the

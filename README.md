@@ -795,7 +795,8 @@ lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the ke
   calendar/       dates BC and AD for any i64 of seconds, and the CMOS clock's registers
   heap/           the allocator ulib makes global
   gfx/            the toolkit's drawing: a canvas (tiny-skia), text (fontdue, with GPOS
-                  kerning), the theme (Clay, Ember), and the sample scene
+                  kerning), the theme (Clay, Ember), widgets and their layout, and the
+                  sample scenes (fonts' and the guest book)
   hw/             device and firmware layouts: pci.rs (BARs, the capability walk, class
                   names), nvme.rs and virtio.rs (registers, commands, split rings, the
                   whitelists), acpi.rs (RSDP, XSDT, MADT, FADT, MCFG, HPET), clock.rs (the
@@ -881,6 +882,7 @@ user/        user space, a crate per program
     fonts/       the toolkit's first program: gfx's sample scene in a window
     shell/       the desktop: icons, the taskbar, the start menu
     term/        the terminal: a glaze of its own, its console a text grid in a window
+    widgets/     the toolkit's widgets: gfx's guest book in a window
 initrd/      files for the initial ramdisk besides the programs: etc/init
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
 third_party/fonts/ Inter 4.1 and JetBrains Mono 2.304 (OFL), unchanged (see README.md there)
@@ -922,7 +924,7 @@ build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ra
                                  (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init, the fonts in
                                  /fonts and, in /bin, glaze, ping, filter, time, wasm, hello (wasm
-                                 and hello unless left out), demo and fonts
+                                 and hello unless left out), demo, fonts, shell, term and widgets
 ```
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
@@ -1841,6 +1843,30 @@ below it, and gets its events with positions there. The `fonts` program
 shows gfx's sample scene with it: `start +display +fs fonts <x> <y> [clay|ember]`.
 The same `gfx` builds on the host, where `gfxref` draws that scene too,
 so the tests compare kiln's screen with it pixel for pixel.
+
+**Widgets.** `gfx::widget` has labels (heading, body, muted), buttons
+(the accent's colour for the one to press, or outlined) and one-line
+text fields (a placeholder while empty; typing, Backspace, Delete, the
+arrows, Home and End; printable ASCII, at most 64 characters, scrolled
+so the caret stays in view). A `Ui` lays them out in rows, `PAD` from the
+area's edges and `GAP` apart: a `Fill` row shares the width, a `Start` or
+`End` row packs its widgets at their own widths, and it does it again for
+a new size. It takes the window's input and says what came of it
+(`Clicked`, `Changed`, `Submitted`): a button lights under the pointer
+and darkens while pressed, and is clicked when the button comes up on
+it. Keyboard focus moves with Tab and Shift+Tab, or to what is clicked;
+it shows (an accent ring around a button, an accent border and caret in
+a field) only while the window has the keyboard, where Enter or Space
+clicks a button and Enter submits a field. After the first `draw`,
+`draw_changed` draws only the widgets whose look changed, so a key
+press damages one field. gfx knows nothing of key codes: the toolkit's
+`Keyboard` turns the input server's into the widgets' input, through
+the same keymap as the USB keyboard's and the terminal's
+(`abi::keymap`). The `widgets` program (the desktop's "Widgets") shows
+gfx's guest book: a name and a message, Clear and Sign, and a line that
+says what happened; `gfxref widgets` replays the same input on the host
+for the tests. No key repeat, selection, clipboard, or text beyond ASCII
+yet.
 
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all
 described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of

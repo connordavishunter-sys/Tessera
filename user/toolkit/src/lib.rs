@@ -12,7 +12,8 @@
 //! resizes the window by its edges: the toolkit draws the frame at the new
 //! size in a new buffer, and the app its content (`Event::Resized`), and
 //! the next `present` hands the buffer over. The app's events come with
-//! positions in its content area.
+//! positions in its content area; `Keyboard` turns them into the widgets'
+//! input (`gfx::widget`).
 #![no_std]
 
 pub use gfx;
@@ -455,6 +456,65 @@ impl App {
     pub fn redraw_all(&mut self) {
         let (w, h) = (self.canvas.w(), self.canvas.h());
         self.canvas.mark(Rect::new(0, 0, w, h));
+    }
+}
+
+/// The window's input as the widgets (`gfx::widget`) take it: the keys
+/// through the keymap (`abi::keymap`, the USB keyboard's and the
+/// terminal's), with Shift and Ctrl tracked; positions moved back from the
+/// content's into the canvas's.
+#[derive(Default)]
+pub struct Keyboard {
+    keys: abi::keymap::Keys,
+}
+
+/// HID usages of the keys that move the caret.
+const KEY_RIGHT: u16 = 0x4F;
+const KEY_LEFT: u16 = 0x50;
+const KEY_HOME: u16 = 0x4A;
+const KEY_END: u16 = 0x4D;
+const KEY_DELETE: u16 = 0x4C;
+
+impl Keyboard {
+    /// `e`, which `App::next` gave as `Event::Input` with the content's
+    /// top left corner at `content`'s, for the widgets (`None`: nothing for
+    /// them).
+    pub fn input(&mut self, e: &input::Event, content: Rect) -> Option<gfx::widget::Input> {
+        use gfx::widget::{Input, Key};
+        let (x, y) = (e.x + content.x0, e.y + content.y0);
+        Some(match e.kind {
+            display::POINTER => Input::Move(x, y),
+            display::LEAVE => Input::Leave,
+            display::FOCUS => Input::Focus(e.value != 0),
+            input::BUTTON if e.code == 1 => {
+                if e.value != 0 {
+                    Input::Press(x, y)
+                } else {
+                    Input::Release(x, y)
+                }
+            }
+            input::KEY => {
+                let down = e.value != 0;
+                let c = self.keys.key(e.code, down);
+                if !down {
+                    return None;
+                }
+                let shift = self.keys.mods & abi::keymap::MOD_SHIFT != 0;
+                match (e.code, c) {
+                    (KEY_RIGHT, _) => Input::Key(Key::Right),
+                    (KEY_LEFT, _) => Input::Key(Key::Left),
+                    (KEY_HOME, _) => Input::Key(Key::Home),
+                    (KEY_END, _) => Input::Key(Key::End),
+                    (KEY_DELETE, _) => Input::Key(Key::Delete),
+                    (_, Some(b'\t')) => Input::Key(if shift { Key::BackTab } else { Key::Tab }),
+                    (_, Some(b'\n')) => Input::Key(Key::Enter),
+                    (_, Some(8)) => Input::Key(Key::Backspace),
+                    (_, Some(c)) if (b' '..=b'~').contains(&c) => Input::Char(c as char),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
     }
 }
 
