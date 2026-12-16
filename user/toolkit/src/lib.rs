@@ -2,7 +2,7 @@
 //! (a surface of the display server, shown again if that restarts), the
 //! loop that waits for its frames and input, and fonts read from the file
 //! system. What an app draws, it draws with `gfx` into `App::canvas`,
-//! within `App::content`; then `present` shows what changed.
+//! clipped to `App::content`; then `present` shows what changed.
 //!
 //! The window has a frame (`gfx::Frame`): a transparent surface with the
 //! shadow in its margin, a title bar the window is dragged by (a double
@@ -125,6 +125,7 @@ impl App {
         let min = (160, 80);
         let mut app = App { canvas, ui, theme, focused: false, frame, title: String::from(title), disp, to, buf, next_buf: None, min, last_press: (0, 0, 0), win: None, ep, m: Message::new(0), evs: [none; input::EVENTS_PER_MSG], next: 0, have: 0, more: false, x, y };
         app.frame.draw(&mut app.canvas, &app.theme, &mut app.ui, &app.title, false);
+        app.frame.clip(&mut app.canvas);
         Ok(app)
     }
 
@@ -150,6 +151,7 @@ impl App {
             let (hover, pressed) = (self.frame.hover, self.frame.pressed);
             self.frame = Frame::with(&t, b.w(), b.h(), self.frame.maximized);
             (self.frame.hover, self.frame.pressed) = (hover, pressed);
+            self.frame.clip(&mut self.canvas);
         }
         self.frame.draw(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
     }
@@ -367,6 +369,7 @@ impl App {
         self.canvas = canvas;
         self.frame = Frame::with(&t, w, h, maximized);
         self.frame.draw(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
+        self.frame.clip(&mut self.canvas);
         true
     }
 

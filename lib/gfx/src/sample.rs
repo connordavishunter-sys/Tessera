@@ -12,9 +12,11 @@ pub const H: i32 = 240;
 pub const TITLE: &str = "Fonts";
 
 /// The window: its frame, then the scene in it. The frame is `Frame::new(t,
-/// W, H + t.title_h)`, the canvas its size.
+/// W, H + t.title_h)`, the canvas its size; what the scene draws is
+/// kept within the content.
 pub fn window(cv: &mut Canvas, frame: &Frame, ui: &mut Font, mono: &mut Font, t: &Theme, focused: bool) {
     frame.draw(cv, t, ui, TITLE, focused);
+    frame.clip(cv);
     draw(cv, frame.content(), ui, mono, t);
 }
 

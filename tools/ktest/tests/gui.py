@@ -474,7 +474,8 @@ def test_controls(m, st):
     the display server asks the program for the new size, which draws it
     in a new buffer, and places it so the edges not dragged stay put, no
     smaller than the least size; every pixel of it is what the host draws
-    at that size. Its maximize button makes it fill the screen (square
+    at that size (what the content draws kept inside the window, its border
+    and its rounded corners). Its maximize button makes it fill the screen (square
     corners, no shadow), and a double click on its title bar puts it back;
     minimize hides it (the desktop shows, nothing has the keyboard) until
     `display activate`. Close ends the program."""
@@ -529,6 +530,7 @@ def test_controls(m, st):
     compare(st, 20, 40, "clay", True, "resized by its left edge", (660, 300))
     # The right edge, too far: no narrower than the least (160), then back.
     drag(683, 200, 60, 200, r"fonts: 160x300 at 20,40\n")
+    compare(st, 20, 40, "clay", True, "at its narrowest, the content clipped to the window", (160, 300))
     drag(183, 200, 543, 200, r"fonts: 520x300 at 20,40\n")
     # Maximized: all of the screen.
     start = len(m.text())

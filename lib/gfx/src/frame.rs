@@ -15,7 +15,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{Canvas, Font, Rect, Theme, iround};
+use crate::{Canvas, Clip, Font, Rect, Theme, iround};
 
 /// The window's controls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,6 +91,16 @@ impl Frame {
         Rect { y1: self.body.y0 + self.title_h, ..self.body }
     }
 
+    /// Keep what is drawn on `cv` from now on within the content, inside
+    /// the border (the body's bottom corners rounded): the frame is drawn
+    /// outside it.
+    pub fn clip(&self, cv: &mut Canvas) {
+        let b = self.body;
+        let inside = Rect { x0: b.x0 + 1, y0: b.y0 + 1, x1: b.x1 - 1, y1: b.y1 - 1 };
+        let top = self.content().y0;
+        cv.set_clip(Clip::round_rect(cv.w() as u32, cv.h() as u32, inside, (self.radius - 1.0).max(0.0), top));
+    }
+
     /// Where control `c` is, within the canvas.
     pub fn control_rect(&self, c: Control) -> Rect {
         let n = match c {
@@ -113,6 +123,7 @@ impl Frame {
     /// Draw it all: clear the canvas, the shadow, the body, the border,
     /// the title bar.
     pub fn draw(&self, cv: &mut Canvas, t: &Theme, font: &mut Font, title: &str, focused: bool) {
+        let clip = cv.set_clip(None);
         cv.pixmap.fill(tiny_skia::Color::TRANSPARENT);
         let w = cv.w();
         for (i, &a) in self.shadow.iter().enumerate() {
@@ -126,11 +137,18 @@ impl Frame {
         cv.fill_rect(Rect::new(b.x0 + 1, b.y0 + self.title_h - 1, b.w() - 2, 1), t.border);
         self.title(cv, t, font, title, focused);
         cv.mark(Rect::new(0, 0, w, cv.h()));
+        cv.set_clip(clip);
     }
 
     /// Draw the title bar again (the window got or lost the keyboard, or
     /// the pointer moved over its controls).
     pub fn title(&self, cv: &mut Canvas, t: &Theme, font: &mut Font, title: &str, focused: bool) {
+        let clip = cv.set_clip(None);
+        self.title_bar_unclipped(cv, t, font, title, focused);
+        cv.set_clip(clip);
+    }
+
+    fn title_bar_unclipped(&self, cv: &mut Canvas, t: &Theme, font: &mut Font, title: &str, focused: bool) {
         let b = self.body;
         let r = self.radius as i32;
         // Inside the corners, the border and the separator.
@@ -138,7 +156,11 @@ impl Frame {
         let line = font.line(t.text_px);
         let base = b.y0 + iround((self.title_h as f32 + line.ascent + line.descent) / 2.0);
         let color = if focused { t.text } else { t.muted };
+        // The title, clipped short of the controls.
+        let left = self.control_rect(Control::Minimize).x0 - GAP;
+        cv.set_clip(Clip::round_rect(cv.w() as u32, cv.h() as u32, Rect { x1: left.max(b.x0), ..self.title_bar() }, 0.0, 0));
         font.draw(cv, t.text_px, (b.x0 + 4 * t.grid) as f32, base, color, title);
+        cv.set_clip(None);
         for c in [Control::Minimize, Control::Maximize, Control::Close] {
             self.control(cv, t, c, color);
         }

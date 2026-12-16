@@ -3,7 +3,7 @@
 //! what the host does; these check what the host draws is right.
 
 use gfx::frame::{CONTROL, Control};
-use gfx::{Canvas, Font, Frame, Rect, theme};
+use gfx::{Canvas, Clip, Font, Frame, Rect, theme};
 
 fn font(name: &str) -> Font {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/fonts/").to_string() + name;
@@ -201,4 +201,53 @@ fn controls() {
     let glyph = |cv: &Canvas| (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| cv.get(x, y)).collect::<Vec<_>>();
     assert_ne!(glyph(&cv), glyph(&cv2), "restore, not maximize");
     m.hover = None;
+}
+
+#[test]
+fn clip() {
+    let t = theme::CLAY;
+    let (bw, bh) = (200, 120);
+    let f = Frame::new(&t, bw, bh);
+    let (w, h) = Frame::size(&t, bw, bh);
+    let mut cv = Canvas::new(w, h).unwrap();
+    let mut ui = inter();
+    f.draw(&mut cv, &t, &mut ui, "Title", true);
+    let before: Vec<u8> = cv.pixmap.data().to_vec();
+    f.clip(&mut cv);
+    // Everything, everywhere: only the content (inside the border, below
+    // the title bar) changes.
+    let all = Rect::new(-10, -10, w as i32 + 20, h as i32 + 20);
+    cv.fill_rect(all, 0x123456);
+    cv.fill_round_rect(all, 4.0, 0x123456);
+    cv.line((0.0, 0.0), (w as f32, h as f32), 3.0, 0x123456);
+    ui.draw(&mut cv, 40.0, -20.0, 60, 0x123456, "WWWWWWWWWWWWWWWWWWWWWWWWWWW");
+    let c = f.content();
+    let b = f.body;
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let i = ((y * w as i32 + x) * 4) as usize;
+            let inside = x > b.x0 && x < b.x1 - 1 && y >= c.y0 && y < b.y1 - 1;
+            if !inside {
+                assert_eq!(&cv.pixmap.data()[i..i + 4], &before[i..i + 4], "({}, {}) outside the content changed", x, y);
+            }
+        }
+    }
+    assert_eq!(cv.get(c.x0 + c.w() / 2, c.y0 + c.h() / 2), 0x123456, "the content filled");
+    // The bottom corners are rounded: a pixel in the corner is only partly
+    // covered, the corner itself not at all.
+    let corner = cv.get(b.x0 + 1, b.y1 - 2);
+    assert_eq!(corner, before_rgb(&before, w, b.x0 + 1, b.y1 - 2), "the rounded corner's very corner untouched");
+    // No clip: anywhere again.
+    cv.set_clip(None);
+    cv.fill_rect(Rect::new(0, 0, 1, 1), 0xABCDEF);
+    assert_eq!(cv.get(0, 0), 0xABCDEF);
+    // A clip that is a plain rectangle.
+    cv.set_clip(Clip::round_rect(w, h, Rect::new(10, 10, 5, 5), 0.0, 0));
+    cv.fill_rect(Rect::new(0, 0, 40, 40), 0x00FF00);
+    assert_eq!((cv.get(10, 10), cv.get(14, 14), cv.get(15, 15), cv.get(9, 12)), (0x00FF00, 0x00FF00, before_rgb(&before, w, 15, 15), before_rgb(&before, w, 9, 12)));
+}
+
+fn before_rgb(d: &[u8], w: u32, x: i32, y: i32) -> u32 {
+    let i = ((y * w as i32 + x) * 4) as usize;
+    (d[i] as u32) << 16 | (d[i + 1] as u32) << 8 | d[i + 2] as u32
 }

@@ -1669,7 +1669,10 @@ the accent colour) and acting when the button comes up on them; close
 is the app's to act on (`Event::Close`). Resized, the toolkit draws the
 frame at the new size in a new buffer, the app draws its content again
 (`Event::Resized`), and the next `present` hands the buffer over. A
-maximized window has square corners and no shadow. The program draws in the content area
+maximized window has square corners and no shadow. What the app draws
+is clipped to its content, inside the border and the rounded bottom
+corners (gfx's `Clip`, a mask every drawing call keeps to), so a window
+made smaller than what is drawn in it cuts it off at its edge. The program draws in the content area
 below it, and gets its events with positions there. The `fonts` program
 shows gfx's sample scene with it: `start +display +fs fonts <x> <y> [clay|ember]`.
 The same `gfx` builds on the host, where `gfxref` draws that scene too,
