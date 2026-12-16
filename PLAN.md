@@ -54,7 +54,7 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
      maximized windows; the display server tells it what windows there
      are. Done.
   3. a start menu (the apps, and power off) and icons on the desktop,
-     double-clicked to start their apps.
+     double-clicked to start their apps. Done.
 - **G6. A terminal running glaze** (step 15).
 
 Then: virtio-gpu and virtio-input (steps 10 and 11), limits (step 7) as

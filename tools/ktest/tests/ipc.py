@@ -252,7 +252,7 @@ def test_handles(m, st):
     want["wasm"] = ("client", "'glaze'", "wasm", getattr(st, "wasm_state", "empty"), restarts["wasm"], ["call", "grant", "trace"])
     want["edu"] = ("client", "'glaze'", "edu", "ready", restarts["edu"], ["call", "trace"])
     want["usb"] = ("client", "'glaze'", "usb", "ready", restarts["xhci"], ["call", "trace"])
-    want["acpi"] = ("client", "'glaze'", "acpi", "ready", restarts["acpi"], ["call", "trace", "POWER"])
+    want["acpi"] = ("client", "'glaze'", "acpi", "ready", restarts["acpi"], ["call", "grant", "trace", "POWER"])  # grant: for the shell's power off
     # The root directory: its badge is the root's inode number, 1.
     want["fs"] = ("client", "0x00000001", "fs", "ready", restarts["fs"], ["call", "grant", "trace", "WRITE"])
     # The ramdisk, read-only.

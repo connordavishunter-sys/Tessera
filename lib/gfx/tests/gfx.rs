@@ -272,8 +272,13 @@ fn taskbar() {
     let mut ui = inter();
     let mut cv = Canvas::new(1280, H as u32).unwrap();
     let bs = [Button { title: "One", focused: true, minimized: false }, Button { title: "Two", focused: false, minimized: true }];
-    taskbar::draw(&mut cv, &t, &mut ui, &bs, None, "12:34");
+    taskbar::draw(&mut cv, &t, &mut ui, &bs, None, true, "12:34");
     assert_eq!(cv.get(640, 0), t.border);
+    // The start button, lit, left of the windows' buttons.
+    let s = taskbar::start_rect();
+    assert!(s.x1 < a.x0 && taskbar::on_start(s.x0 + 1, H / 2) && !taskbar::on_start(a.x0, H / 2));
+    assert_eq!(cv.get(s.x0 + 2, s.y0 + 6), t.border);
+    assert_eq!(cv.get((s.x0 + s.x1) / 2, (s.y0 + s.y1) / 2 - 5), t.accent);
     assert_eq!(cv.get(a.x1 - 4, a.y0 + 4), t.border);
     assert_eq!(cv.get((a.x0 + a.x1) / 2, a.y1 - 2), t.accent);
     assert_eq!(cv.get(b.x1 - 4, b.y0 + 4), t.window);
@@ -281,4 +286,45 @@ fn taskbar() {
     assert_eq!(darkest(a), t.text & 0xFF, "the focused title in the text colour");
     assert_eq!(darkest(b), t.muted & 0xFF, "the minimized title muted");
     assert!(darkest(taskbar::clock_rect(1280)) < 0x80, "the clock drawn");
+}
+
+#[test]
+fn menu() {
+    use gfx::menu;
+    let t = gfx::theme::CLAY;
+    // Two apps, then "Power off" below a separator.
+    let (w, h) = menu::size(2);
+    let (a, p) = (menu::item_rect(2, 0), menu::item_rect(2, 2));
+    assert!(p.y0 > menu::item_rect(2, 1).y1 && p.y1 < h && a.x0 > 0 && a.x1 < w);
+    assert_eq!(menu::item_at(2, a.x0 + 1, a.y0 + 1), Some(0));
+    assert_eq!(menu::item_at(2, p.x0 + 1, p.y1 - 1), Some(2));
+    assert_eq!(menu::item_at(2, 1, a.y0 + 1), None);
+    let mut cv = Canvas::new(w as u32, h as u32).unwrap();
+    menu::draw(&mut cv, &t, &mut inter(), &["Fonts", "Demo"], Some(1));
+    let b = menu::item_rect(2, 1);
+    assert_eq!(cv.get(b.x1 - 4, b.y0 + 4), t.border, "the line under the pointer lit");
+    assert_eq!(cv.get(a.x1 - 4, a.y0 + 4), t.window);
+    assert_eq!(cv.get(w / 2, (menu::item_rect(2, 1).y1 + p.y0) / 2), t.border, "the separator");
+    assert_eq!(cv.pixmap.pixel(0, 0).unwrap().alpha(), 0, "a rounded corner, clear");
+}
+
+#[test]
+fn desktop() {
+    use gfx::{desktop, taskbar};
+    let t = gfx::theme::CLAY;
+    // In columns from the top left, none under the taskbar.
+    let (a, b) = (desktop::icon_rect(800, taskbar::H, 0), desktop::icon_rect(800, taskbar::H, 1));
+    assert_eq!((a.x0, b.x0), (a.x0, a.x0));
+    assert_eq!(b.y0, a.y1);
+    let last = (0..20).map(|i| desktop::icon_rect(800, taskbar::H, i)).max_by_key(|r| r.y1).unwrap();
+    assert!(last.y1 <= 800 - taskbar::H);
+    assert!(desktop::icon_rect(800, taskbar::H, 7).x0 > a.x0, "a second column");
+    assert_eq!(desktop::icon_at(800, taskbar::H, 2, a.x0 + 10, a.y0 + 10), Some(0));
+    assert_eq!(desktop::icon_at(800, taskbar::H, 2, 600, 300), None);
+    let mut cv = Canvas::new(640, 480).unwrap();
+    desktop::draw(&mut cv, &t, &mut inter(), taskbar::H, &["Fonts", "Demo"], Some(1));
+    assert_eq!(cv.get(600, 400), t.desktop);
+    assert_eq!(cv.get(a.x0 + desktop::CELL_W / 2, a.y0 + 12), t.accent, "the tile");
+    assert_eq!(cv.get(b.x0 + 6, b.y0 + 50), t.border, "the selected icon lit");
+    assert_eq!(cv.get(a.x0 + 6, a.y0 + 50), t.desktop);
 }

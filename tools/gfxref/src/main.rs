@@ -7,10 +7,16 @@
 //!
 //! `gfxref <out.ppm> taskbar <w> [<title>:<f|m|->...]`: the shell's
 //! taskbar, `w` wide, in Clay, with a button for each window (`f`: it has
-//! the keyboard, `m`: minimized), no button under the pointer, no clock.
+//! the keyboard, `m`: minimized), no button under the pointer, no clock;
+//! `start` before the width lights the start button.
+//!
+//! `gfxref <out.ppm> menu [<hover>] <app>...`: the start menu with these
+//! apps (`hover`: the line under the pointer, `-` none), blended over the
+//! desktop. `gfxref <out.ppm> desktop <w> <h> [<selected>|-] <app>...`:
+//! the desktop with an icon for each app.
 
 use gfx::taskbar::{self, Button};
-use gfx::{Canvas, Font, Frame, Rect, Theme, sample, theme};
+use gfx::{Canvas, Font, Frame, Rect, Theme, desktop, menu, sample, theme};
 
 fn font(path: &str) -> Font {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {}", path, e));
@@ -38,9 +44,28 @@ fn main() {
         std::process::exit(2);
     };
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/fonts/");
+    let inter = || font(&format!("{root}Inter-Regular.ttf"));
+    let t = theme::CLAY;
+    let sel = |a: &str| if a == "-" { None } else { Some(a.parse::<usize>().expect("not a number")) };
+    if args.get(2).is_some_and(|a| a == "menu") {
+        let apps: Vec<&str> = args[4..].iter().map(|s| s.as_str()).collect();
+        let (w, h) = menu::size(apps.len());
+        let mut cv = Canvas::new(w as u32, h as u32).unwrap();
+        menu::draw(&mut cv, &t, &mut inter(), &apps, sel(&args[3]));
+        return write(out, &cv);
+    }
+    if args.get(2).is_some_and(|a| a == "desktop") {
+        let n = |i: usize| args[i].parse::<u32>().expect("not a number");
+        let apps: Vec<&str> = args[6..].iter().map(|s| s.as_str()).collect();
+        let mut cv = Canvas::new(n(3), n(4)).unwrap();
+        desktop::draw(&mut cv, &t, &mut inter(), taskbar::H, &apps, sel(&args[5]));
+        return write(out, &cv);
+    }
     if args.get(2).is_some_and(|a| a == "taskbar") {
-        let w: i32 = args.get(3).expect("taskbar <w>").parse().expect("not a number");
-        let buttons: Vec<Button> = args[4..]
+        let lit = args.get(3).is_some_and(|a| a == "start");
+        let at = 3 + lit as usize;
+        let w: i32 = args.get(at).expect("taskbar <w>").parse().expect("not a number");
+        let buttons: Vec<Button> = args[at + 1..]
             .iter()
             .map(|a| {
                 let (title, how) = a.rsplit_once(':').expect("<title>:<f|m|->");
@@ -48,7 +73,7 @@ fn main() {
             })
             .collect();
         let mut cv = Canvas::new(w as u32, taskbar::H as u32).unwrap();
-        taskbar::draw(&mut cv, &theme::CLAY, &mut font(&format!("{root}Inter-Regular.ttf")), &buttons, None, "");
+        taskbar::draw(&mut cv, &t, &mut inter(), &buttons, None, lit, "");
         return write(out, &cv);
     }
     let t = args.get(2).map_or(Some(theme::CLAY), |n| Theme::by_name(n)).expect("no such theme");

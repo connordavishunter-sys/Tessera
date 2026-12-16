@@ -33,7 +33,9 @@
 //! takes its band out of the work area, where windows are maximized to,
 //! and maximized windows are asked for the new size whenever that
 //! changes. Panels hear when the windows change (`WINDOWS`), and list
-//! them (`LIST`, `TITLE`).
+//! them (`LIST`, `TITLE`). A desktop surface goes below the windows and a
+//! popup above the panels; a press anywhere but on the popup's client's
+//! surfaces tells the popup (`DISMISS`).
 //!
 //! A restarted display server that finds the console still hidden (the
 //! dead one had the screen) takes it straight back and draws; otherwise
@@ -51,7 +53,7 @@ use ulib::*;
 ulib::entry!(main);
 
 /// The desktop, behind the windows: Clay's (0xRRGGBB).
-const DESKTOP: u32 = 0xE9E4DE;
+const BACKGROUND: u32 = 0xE9E4DE;
 /// Frame ticks: 60 a second.
 const FRAME_US: u64 = 16_667;
 /// The key that gives the screen back (HID usage of F12).
@@ -194,8 +196,10 @@ struct Surface {
     h: i64,
     x: i64,
     y: i64,
-    /// Our client handle to its client's endpoint.
+    /// Our client handle to its client's endpoint, and that endpoint
+    /// (the client: its surfaces all notify the same one).
     to: u64,
+    client: u64,
     /// Its pixels have alpha (`ALPHA`), and the band around the window
     /// the pointer goes through.
     alpha: bool,
@@ -227,6 +231,16 @@ struct Surface {
     queued: usize,
     dropped: u64,
     woken: bool,
+}
+
+/// Where a role's surfaces stack: desktops, windows, panels, popups.
+fn layer(role: u64) -> u64 {
+    match role {
+        DESKTOP => 0,
+        WINDOW => 1,
+        PANEL => 2,
+        _ => 3,
+    }
 }
 
 impl Surface {
@@ -272,7 +286,7 @@ impl Surface {
 
     /// Queue `e`, with the pointer at `p` (screen) made the surface's own.
     fn push(&mut self, mut e: Event, p: (usize, usize)) {
-        if !matches!(e.kind, input::KEY | FOCUS | LEAVE | PLACED | CONFIGURE | WINDOWS) {
+        if !matches!(e.kind, input::KEY | FOCUS | LEAVE | PLACED | CONFIGURE | WINDOWS | DISMISS) {
             (e.x, e.y) = ((p.0 as i64 - self.x) as i32, (p.1 as i64 - self.y) as i32);
         }
         self.woken = true;
@@ -327,7 +341,7 @@ impl Screen {
         }
         for y in r.y0..r.y1 {
             let row = unsafe { core::slice::from_raw_parts_mut(self.back.add(y as usize * self.w), self.w) };
-            row[r.x0 as usize..r.x1 as usize].fill(DESKTOP);
+            row[r.x0 as usize..r.x1 as usize].fill(BACKGROUND);
         }
         for s in surfaces.iter().flatten().filter(|s| !s.minimized) {
             let c = r.intersect(s.rect());
@@ -631,7 +645,7 @@ impl Display {
     fn raise(&mut self, id: u64) {
         let Some(i) = self.index(id) else { return };
         let role = self.surfaces[i].as_ref().unwrap().role;
-        if self.surfaces.get(i + 1).is_none_or(|o| o.as_ref().is_none_or(|o| o.role > role)) {
+        if self.surfaces.get(i + 1).is_none_or(|o| o.as_ref().is_none_or(|o| layer(o.role) > layer(role))) {
             return; // there already
         }
         self.place(i);
@@ -644,7 +658,7 @@ impl Display {
             self.surfaces[j] = self.surfaces[j + 1].take();
         }
         // The last slot is free now: those above it move up into it.
-        let at = self.surfaces.iter().position(|o| o.as_ref().is_none_or(|o| o.role > s.role)).unwrap();
+        let at = self.surfaces.iter().position(|o| o.as_ref().is_none_or(|o| layer(o.role) > layer(s.role))).unwrap();
         for j in (at + 1..MAX_SURFACES).rev() {
             self.surfaces[j] = self.surfaces[j - 1].take();
         }
@@ -681,6 +695,7 @@ impl Display {
         if down {
             if self.buttons == 0 {
                 let (id, edges) = self.hit();
+                self.dismiss(id);
                 self.raise(id);
                 if self.is_window(id) {
                     self.set_focus(id);
@@ -729,6 +744,15 @@ impl Display {
         if self.buttons == 0 && self.pressed != 0 {
             self.pressed = 0;
             self.pointer_moved();
+        }
+    }
+
+    /// A button went down on surface `id` (0: none): popups of other
+    /// clients (other endpoints: programs may share a badge) hear of it.
+    fn dismiss(&mut self, id: u64) {
+        let client = self.index(id).map(|i| self.surfaces[i].as_ref().unwrap().client);
+        for s in self.surfaces.iter_mut().flatten().filter(|s| s.role == POPUP && Some(s.client) != client) {
+            s.push(ev(DISMISS, 0, 0), (0, 0));
         }
     }
 
@@ -1106,6 +1130,7 @@ impl Display {
             x,
             y,
             to,
+            client: hi.object,
             alpha: flags & ALPHA != 0,
             margin,
             resizable: flags & RESIZABLE != 0,
@@ -1188,7 +1213,7 @@ impl Display {
             Err(e) => return e,
         };
         let role = m.args[1];
-        if role != WINDOW && role != PANEL {
+        if !matches!(role, WINDOW | PANEL | DESKTOP | POPUP) {
             return E_INVAL;
         }
         let s = self.surfaces[i].as_mut().unwrap();
@@ -1200,7 +1225,7 @@ impl Display {
         (s.state, s.minimized, s.target) = (NORMAL, false, None);
         self.changed = true;
         self.place(i);
-        if role == PANEL {
+        if role != WINDOW {
             if self.drag.is_some_and(|d| d.0 == id) {
                 self.drag = None;
             }

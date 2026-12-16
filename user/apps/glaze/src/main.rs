@@ -211,9 +211,10 @@ fn help() {
     println!("                  n times; write a file of that size and read it back;");
     println!("                  with disk, the disk's volume (/disk), which survives a reboot");
     println!("  ps              list tasks (PRIV: d driver, p PCI, a ACPI, s may spawn)");
-    println!("  run [-r] [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait for it");
-    println!("                  to end; it gets my output and the name server, and my handle h for");
-    println!("                  each +h; with -r the kernel restarts it if it crashes (all three)");
+    println!("  run [-r] [-s] [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait");
+    println!("                  for it to end; it gets my output and the name server, and my handle h");
+    println!("                  for each +h; with -r the kernel restarts it if it crashes (all three);");
+    println!("                  with -s it may spawn tasks too (the shell, which starts apps)");
     println!("  start [+h...] <prog> [args]  the same, without waiting: it becomes a job");
     println!("  serve <name> <protocol> <prog> [args]  start it as a service: on an endpoint of");
     println!("                  its own, registered with the name server (it dies with the job)");

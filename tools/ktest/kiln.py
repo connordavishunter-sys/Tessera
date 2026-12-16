@@ -41,9 +41,10 @@ RAMDISK_MIB = 6
 RAMDISK_SEGMENTS = ((RAMDISK_MIB << 10) - 8) // 128
 # The toolkit's fonts, in /fonts (the Makefile's INITRD_FONTS).
 INITRD_FONTS = ("third_party/fonts/Inter-Regular.ttf", "third_party/fonts/JetBrainsMono-Regular.ttf")
-# The ramdisk's files: those programs, /etc/init and the fonts (as fs says
+# The ramdisk's files: those programs, /etc/init, /etc/apps and the fonts (as fs says
 # when it mounts), in /bin, /etc and /fonts.
-INITRD_FILES = len(INITRD_PROGRAMS) + 1 + len(INITRD_FONTS)
+INITRD_ETC = ("initrd/etc/init", "initrd/etc/apps")
+INITRD_FILES = len(INITRD_PROGRAMS) + len(INITRD_ETC) + len(INITRD_FONTS)
 INITRD_DIRS = 3
 # The boot programs and the initial ramdisk.
 BOOT_MODULES = len(BOOT_PROGRAMS) + 1

@@ -1,27 +1,43 @@
-//! shell: the desktop's taskbar. `shell [clay|ember]`, given the display
-//! server (`arg1`, with `R_SHOW`), a directory with `fonts/` in it
-//! (`arg2`, the root) and, if it may, the time service (`arg3`, for the
-//! clock): a panel along the bottom of the screen with a button for each
-//! window, in the order they came, and the time (hours and minutes).
+//! shell: the desktop. `shell [clay|ember]`, started with the right to
+//! spawn (`start -s`), given the display server (`arg1`, with `R_SHOW`),
+//! the root directory (`arg2`: the fonts, the apps and `/etc/apps`) and,
+//! if it may, the time service (`arg3`, for the clock) and the ACPI server
+//! (`arg4`, to power off). It shows three surfaces:
 //!
-//! The display server keeps the panel above the windows and leaves its
-//! band out of maximized ones, and tells it when the windows change; it
-//! lists them again then. A click on a window's button shows the window
-//! and gives it the keyboard, or, if it has the keyboard already,
-//! minimizes it. Killed, the shell's panel goes, and maximized windows
-//! grow back over its band; started again, it finds the windows there
-//! are. If the display server restarts, it shows the panel again.
+//! - the taskbar, a panel along the bottom of the screen: the start
+//!   button, a button for each window in the order they came, and the
+//!   time (hours and minutes). A click on a window's button shows the
+//!   window and gives it the keyboard, or, if it had it, minimizes it;
+//! - the start menu, a popup above the start button while it is open:
+//!   the apps `/etc/apps` lists, then "Power off". A click on an app
+//!   starts it; a click anywhere else, or on the start button again,
+//!   closes the menu;
+//! - the desktop, behind every window: an icon for each app. A click
+//!   selects one, a double click starts it.
+//!
+//! An app is started with my output as its console, the display server
+//! as `arg1` and the root as `arg2`, and the arguments `/etc/apps` gives
+//! it; I say when it ends. The display server keeps the taskbar above the
+//! windows and leaves its band out of maximized ones, and tells me when
+//! the windows change; I list them again then. Killed, the shell's
+//! surfaces go (its apps live on), and maximized windows grow back over
+//! the taskbar's band; started again, it finds the windows there are. If
+//! the display server restarts, it shows its surfaces again.
 #![no_std]
 #![no_main]
 
 use toolkit::gfx::taskbar::{self, Button};
-use toolkit::gfx::{Canvas, Rect, Theme};
+use toolkit::gfx::{Canvas, Font, Rect, Theme, desktop, menu};
 use ulib::alloc::string::String;
+use ulib::alloc::vec;
 use ulib::alloc::vec::Vec;
-use ulib::proto::{display, input, time};
+use ulib::proto::{acpi, display, fs, input, time};
 use ulib::*;
 
 ulib::entry!(main);
+
+/// Two presses on an icon this close are a double click.
+const DOUBLE_NS: u64 = 500_000_000;
 
 /// A window, as the taskbar shows it.
 struct Entry {
@@ -30,24 +46,149 @@ struct Entry {
     flags: u32,
 }
 
-struct Shell {
-    disp: u64,
+/// An app `/etc/apps` lists.
+struct App {
+    name: String,
+    prog: String,
+    args: String,
+}
+
+/// One of my surfaces: its window at the display server, what I draw on,
+/// and its pixels there.
+struct Surf {
     win: display::Window,
     canvas: Canvas,
+    mem: u64,
     px: &'static mut [u32],
+}
+
+impl Surf {
+    /// A `w` x `h` surface at (x, y) in `role`, drawn by `draw` before it
+    /// is shown, notified through `to`.
+    #[allow(clippy::too_many_arguments)]
+    fn new(disp: u64, to: u64, w: i32, h: i32, x: i32, y: i32, role: u64, alpha: bool, draw: impl FnOnce(&mut Canvas)) -> Result<Surf, u64> {
+        let mut canvas = Canvas::new(w as u32, h as u32).ok_or(E_INVAL)?;
+        draw(&mut canvas);
+        let mem = mem_create((w as u64 * h as u64 * 4).div_ceil(4096));
+        if is_err(mem) {
+            return Err(mem);
+        }
+        let va = mem_map(mem);
+        if is_err(va) {
+            handle_close(mem);
+            return Err(va);
+        }
+        let px = unsafe { core::slice::from_raw_parts_mut(va as *mut u32, (w * h) as usize) };
+        canvas.take_damage();
+        canvas.copy_to(Rect::new(0, 0, w, h), px, w as usize);
+        let style = display::Style { flags: if alpha { display::ALPHA } else { 0 }, ..Default::default() };
+        let free = |e: abi::proto::Error| {
+            mem_unmap(va);
+            handle_close(mem);
+            e.code
+        };
+        let mut win = display::Window::styled(disp, mem, to, w as u32, h as u32, x, y, style).map_err(free)?;
+        if let Err(e) = win.set_role(role) {
+            let _ = win.destroy();
+            mem_unmap(va);
+            handle_close(mem);
+            return Err(e.code);
+        }
+        Ok(Surf { win, canvas, mem, px })
+    }
+
+    /// Show what was drawn since the last time.
+    fn present(&mut self) {
+        let Some(r) = self.canvas.take_damage() else { return };
+        self.canvas.copy_to(r, self.px, self.canvas.w() as usize);
+        let _ = self.win.damage(r.x0 as u32, r.y0 as u32, r.w() as u32, r.h() as u32);
+    }
+
+    /// Take it away.
+    fn close(self) {
+        let _ = self.win.destroy();
+        mem_unmap(self.px.as_ptr() as u64);
+        handle_close(self.mem);
+    }
+}
+
+/// Where a press went down, to act on when it comes up there.
+#[derive(Clone, Copy, PartialEq)]
+enum Press {
+    Start,
+    Window(usize),
+    Item(usize),
+}
+
+struct Shell {
+    disp: u64,
+    root: u64,
+    power: u64,
+    to: u64,
+    screen: (i32, i32),
     theme: Theme,
-    ui: toolkit::gfx::Font,
+    ui: Font,
+    bar: Surf,
+    desk: Surf,
+    menu: Option<Surf>,
+    apps: Vec<App>,
     windows: Vec<Entry>,
-    /// The button under the pointer, and the one the left button went
-    /// down on.
+    /// On the taskbar: the window's button under the pointer, and whether
+    /// the start button is; on the menu, its line under the pointer.
     hover: Option<usize>,
-    pressed: Option<usize>,
+    start_hover: bool,
+    item_hover: Option<usize>,
+    pressed: Option<Press>,
+    /// The selected icon, and the last press on an icon: when, which.
+    selected: Option<usize>,
+    last_icon: (u64, usize),
+    /// The apps I started that haven't ended: their task handles, names.
+    tasks: Vec<(u64, String)>,
     /// Seconds since 1970 at boot (the clock), if the time service said;
     /// and the clock as drawn.
     base: Option<i64>,
     clock: String,
     /// What the last line printed said of the windows.
     said: String,
+}
+
+/// The file at `path` below directory `dir`.
+fn read_file(dir: u64, path: &str) -> Result<Vec<u8>, u64> {
+    let (h, st) = fs::open(dir, path).map_err(|e| e.code)?;
+    let mut data = vec![0u8; st.size as usize];
+    let mut off = 0;
+    while off < data.len() {
+        let end = (off + MSG_DATA).min(data.len());
+        match fs::read(h, off as u64, &mut data[off..end]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(e) => {
+                handle_close(h);
+                return Err(e.code);
+            }
+        }
+    }
+    handle_close(h);
+    data.truncate(off);
+    Ok(data)
+}
+
+/// `/etc/apps`: a line for each app, its name, program and arguments.
+fn read_apps(root: u64) -> Vec<App> {
+    let Ok(text) = read_file(root, "etc/apps") else { return Vec::new() };
+    let text = core::str::from_utf8(&text).unwrap_or("");
+    let mut apps = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        // The name and the program are words; the rest are the arguments.
+        let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim_start();
+        let (prog, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if prog.is_empty() {
+            continue;
+        }
+        apps.push(App { name: String::from(name), prog: String::from(prog), args: String::from(args.trim()) });
+    }
+    apps
 }
 
 impl Shell {
@@ -64,8 +205,11 @@ impl Shell {
             self.windows.push(Entry { id, title, flags });
         }
         self.windows.sort_by_key(|e| e.id);
-        self.pressed = None;
-        self.draw();
+        if matches!(self.pressed, Some(Press::Window(_))) {
+            self.pressed = None;
+        }
+        self.hover = self.hover.filter(|&i| i < self.windows.len());
+        self.draw_bar();
         let mut said = String::new();
         for e in &self.windows {
             if !said.is_empty() {
@@ -90,20 +234,23 @@ impl Shell {
         }
     }
 
-    fn draw(&mut self) {
+    fn draw_bar(&mut self) {
         let buttons: Vec<Button> = self
             .windows
             .iter()
             .map(|e| Button { title: &e.title, focused: e.flags & display::LIST_FOCUSED != 0, minimized: e.flags & display::LIST_MINIMIZED != 0 })
             .collect();
-        taskbar::draw(&mut self.canvas, &self.theme, &mut self.ui, &buttons, self.hover, &self.clock);
-        self.present();
+        let lit = self.start_hover || self.menu.is_some();
+        taskbar::draw(&mut self.bar.canvas, &self.theme, &mut self.ui, &buttons, self.hover, lit, &self.clock);
+        self.bar.present();
     }
 
-    fn present(&mut self) {
-        let Some(r) = self.canvas.take_damage() else { return };
-        self.canvas.copy_to(r, self.px, self.canvas.w() as usize);
-        let _ = self.win.damage(r.x0 as u32, r.y0 as u32, r.w() as u32, r.h() as u32);
+    fn draw_menu(&mut self) {
+        let names: Vec<&str> = self.apps.iter().map(|a| a.name.as_str()).collect();
+        if let Some(m) = self.menu.as_mut() {
+            menu::draw(&mut m.canvas, &self.theme, &mut self.ui, &names, self.item_hover);
+            m.present();
+        }
     }
 
     /// The time, hours and minutes ("" without the time service).
@@ -115,62 +262,239 @@ impl Shell {
         s
     }
 
+    /// Once a second: the clock, apps that ended, a restarted display
+    /// server.
     fn tick(&mut self) {
         let c = self.now();
         if c != self.clock {
             self.clock = c;
-            taskbar::draw_clock(&mut self.canvas, &self.theme, &mut self.ui, &self.clock);
-            self.present();
+            taskbar::draw_clock(&mut self.bar.canvas, &self.theme, &mut self.ui, &self.clock);
+            self.bar.present();
+        }
+        self.tasks.retain(|(h, name)| {
+            let status = task_wait(*h, 0);
+            if status == E_TIMEOUT {
+                return true;
+            }
+            println!("shell: {} ended", name);
+            handle_close(*h);
+            false
+        });
+        let mut again = false;
+        for s in [Some(&mut self.desk), Some(&mut self.bar), self.menu.as_mut()].into_iter().flatten() {
+            again |= matches!(s.win.check(), Ok(true));
+        }
+        if again {
+            println!("shell: shown again");
+            self.relist();
         }
     }
+
+    fn open_menu(&mut self) {
+        let (w, h) = menu::size(self.apps.len());
+        let x = taskbar::start_rect().x0;
+        let y = self.screen.1 - taskbar::H - h - 4;
+        let names: Vec<&str> = self.apps.iter().map(|a| a.name.as_str()).collect();
+        let (t, ui) = (self.theme, &mut self.ui);
+        let r = Surf::new(self.disp, self.to, w, h, x, y, display::POPUP, true, |cv| menu::draw(cv, &t, ui, &names, None));
+        drop(names);
+        match r {
+            Ok(s) => {
+                self.menu = Some(s);
+                self.item_hover = None;
+                println!("shell: menu open");
+            }
+            Err(e) => println!("shell: the menu: {}", err_name(e)),
+        }
+        self.draw_bar();
+    }
+
+    fn close_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            m.close();
+            if matches!(self.pressed, Some(Press::Item(_))) {
+                self.pressed = None;
+            }
+            println!("shell: menu closed");
+            self.draw_bar();
+        }
+    }
+
+    /// Start app `i`.
+    fn launch(&mut self, i: usize) {
+        let app = &self.apps[i];
+        let mut path = String::from("bin/");
+        path.push_str(&app.prog);
+        path.push_str(".kx");
+        let image = match read_file(self.root, &path) {
+            Ok(img) => img,
+            Err(e) => return println!("shell: {}: {}", app.name, err_name(e)),
+        };
+        let mut a = spawn_args(&image, &app.prog, app.args.as_bytes());
+        let out = handle_dup(console::output(), R_CALL | R_GRANT);
+        let given = [(0, "self"), (if is_err(out) { 0 } else { out }, "console"), (self.disp, "arg1"), (self.root, "arg2")];
+        for (k, (h, name)) in given.into_iter().enumerate() {
+            a.handles[k] = h as u32;
+            a.names[k] = handle_name(name);
+        }
+        let h = spawn(&a);
+        if !is_err(out) {
+            handle_close(out); // the app has its own copy
+        }
+        if is_err(h) {
+            return println!("shell: {}: {}", app.name, err_name(h));
+        }
+        println!("shell: started {}", app.name);
+        let name = app.name.clone();
+        self.tasks.push((h, name));
+    }
+
+    fn power_off(&mut self) {
+        println!("shell: power off");
+        let e = acpi::poweroff(self.power);
+        println!("shell: power off: {}", e);
+    }
+
+    // The taskbar's input.
 
     /// The pointer is at (x, y) in the bar, or gone (`None`).
-    fn point(&mut self, at: Option<(i32, i32)>) {
-        let w = self.canvas.w();
+    fn bar_point(&mut self, at: Option<(i32, i32)>) {
+        let w = self.bar.canvas.w();
         let h = at.and_then(|(x, y)| taskbar::button_at(w, self.windows.len(), x, y));
-        if h != self.hover {
-            self.hover = h;
-            self.draw();
+        let s = at.is_some_and(|(x, y)| taskbar::on_start(x, y));
+        if h != self.hover || s != self.start_hover {
+            (self.hover, self.start_hover) = (h, s);
+            self.draw_bar();
         }
     }
 
-    /// The left button went down or up.
-    fn button(&mut self, down: bool) {
+    fn bar_button(&mut self, down: bool) {
         if down {
-            self.pressed = self.hover;
+            self.pressed = if self.start_hover { Some(Press::Start) } else { self.hover.map(Press::Window) };
+            if self.pressed != Some(Press::Start) {
+                self.close_menu();
+            }
             return;
         }
-        let Some(i) = self.pressed.take() else { return };
-        if self.hover != Some(i) {
+        match self.pressed.take() {
+            Some(Press::Start) if self.start_hover => {
+                if self.menu.is_some() {
+                    self.close_menu()
+                } else {
+                    self.open_menu()
+                }
+            }
+            Some(Press::Window(i)) if self.hover == Some(i) => {
+                let e = &self.windows[i];
+                let active = e.flags & display::LIST_FOCUSED != 0 && e.flags & display::LIST_MINIMIZED == 0;
+                let r = if active { display::minimize(self.disp, e.id) } else { display::activate(self.disp, e.id) };
+                if let Err(err) = r {
+                    println!("shell: window {}: {}", e.id, err);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // The menu's input.
+
+    fn menu_point(&mut self, at: Option<(i32, i32)>) {
+        let h = at.and_then(|(x, y)| menu::item_at(self.apps.len(), x, y));
+        if h != self.item_hover {
+            self.item_hover = h;
+            self.draw_menu();
+        }
+    }
+
+    fn menu_button(&mut self, down: bool) {
+        if down {
+            self.pressed = self.item_hover.map(Press::Item);
             return;
         }
-        let e = &self.windows[i];
-        let active = e.flags & display::LIST_FOCUSED != 0 && e.flags & display::LIST_MINIMIZED == 0;
-        let r = if active { display::minimize(self.disp, e.id) } else { display::activate(self.disp, e.id) };
-        if let Err(err) = r {
-            println!("shell: window {}: {}", e.id, err);
+        if let Some(Press::Item(i)) = self.pressed.take()
+            && self.item_hover == Some(i)
+        {
+            self.close_menu();
+            if i == self.apps.len() {
+                self.power_off();
+            } else {
+                self.launch(i);
+            }
+        }
+    }
+
+    // The desktop's input: a press selects an icon (or none), a second on
+    // the same one soon after starts its app.
+
+    fn desk_press(&mut self, x: i32, y: i32) {
+        self.close_menu();
+        let i = desktop::icon_at(self.screen.1, taskbar::H, self.apps.len(), x, y);
+        let t = now_ns();
+        if let Some(i) = i
+            && self.last_icon.1 == i
+            && t.saturating_sub(self.last_icon.0) < DOUBLE_NS
+        {
+            self.last_icon = (0, usize::MAX);
+            self.launch(i);
+            return;
+        }
+        self.last_icon = (t, i.unwrap_or(usize::MAX));
+        if i != self.selected {
+            let names: Vec<&str> = self.apps.iter().map(|a| a.name.as_str()).collect();
+            let (cv, t) = (&mut self.desk.canvas, &self.theme);
+            for (k, on) in [(self.selected, false), (i, true)] {
+                if let Some(k) = k {
+                    desktop::redraw(cv, t, &mut self.ui, taskbar::H, &names, k, on);
+                }
+            }
+            drop(names);
+            self.selected = i;
+            self.desk.present();
         }
     }
 
     fn input(&mut self) {
         let mut evs = [input::Event::default(); input::EVENTS_PER_MSG];
-        loop {
-            let Ok((n, _, left)) = self.win.read(&mut evs) else { return };
-            for e in &evs[..n] {
-                match e.kind {
-                    display::WINDOWS => self.relist(),
-                    display::POINTER => self.point(Some((e.x, e.y))),
-                    display::LEAVE => self.point(None),
-                    input::BUTTON if e.code == 1 => {
-                        self.point(Some((e.x, e.y)));
-                        self.button(e.value != 0);
-                    }
-                    _ => {}
+        for which in 0..3 {
+            loop {
+                let s = match which {
+                    0 => &mut self.bar,
+                    1 => &mut self.desk,
+                    _ => match self.menu.as_mut() {
+                        Some(m) => m,
+                        None => break,
+                    },
+                };
+                let Ok((n, _, left)) = s.win.read(&mut evs) else { break };
+                for e in &evs[..n] {
+                    self.event(which, e);
+                }
+                if left == 0 || n == 0 {
+                    break;
                 }
             }
-            if left == 0 || n == 0 {
-                return;
+        }
+    }
+
+    fn event(&mut self, which: usize, e: &input::Event) {
+        let at = Some((e.x, e.y));
+        match (which, e.kind) {
+            (_, display::WINDOWS) => self.relist(),
+            (2, display::DISMISS) => self.close_menu(),
+            (0, display::POINTER) => self.bar_point(at),
+            (0, display::LEAVE) => self.bar_point(None),
+            (0, input::BUTTON) if e.code == 1 => {
+                self.bar_point(at);
+                self.bar_button(e.value != 0);
             }
+            (2, display::POINTER) => self.menu_point(at),
+            (2, display::LEAVE) => self.menu_point(None),
+            (2, input::BUTTON) if e.code == 1 && self.menu.is_some() => {
+                self.menu_point(at);
+                self.menu_button(e.value != 0);
+            }
+            (1, input::BUTTON) if e.code == 1 && e.value != 0 => self.desk_press(e.x, e.y),
+            _ => {}
         }
     }
 }
@@ -180,8 +504,8 @@ fn main() {
     let args = core::str::from_utf8(task_args(&mut buf)).unwrap_or("");
     let name = args.split_whitespace().next().unwrap_or("clay");
     let Some(theme) = Theme::by_name(name) else { return println!("shell: no theme {}", name) };
-    let disp = handle("arg1");
-    let ui = match toolkit::load_font(handle("arg2"), "fonts/inter.ttf") {
+    let (disp, root) = (handle("arg1"), handle("arg2"));
+    let mut ui = match toolkit::load_font(root, "fonts/inter.ttf") {
         Ok(f) => f,
         Err(e) => return println!("shell: fonts/inter.ttf: {}", e),
     };
@@ -190,32 +514,61 @@ fn main() {
         Ok(_) => return println!("shell: no screen"),
         Err(e) => return println!("shell: {}", e),
     };
-    let (w, h) = (info.width as u32, taskbar::H as u32);
-    let y = info.height as i32 - taskbar::H;
+    let (w, h) = (info.width as i32, info.height as i32);
     let base = match handle("arg3") {
         0 => None,
         t => time::now(t).ok().map(|(n, _)| n.secs - (now_ns() / 1_000_000_000) as i64),
     };
+    let apps = read_apps(root);
     // My endpoint, where the display server notifies me.
     let ep = ep_create(proto::protocol_index("ping").unwrap_or(0));
     let to = if is_err(ep) { ep } else { handle_mint(ep, R_SEND | R_GRANT, 0) };
-    let mem = if is_err(to) { to } else { mem_create((w as u64 * h as u64 * 4).div_ceil(4096)) };
-    let va = if is_err(mem) { mem } else { mem_map(mem) };
-    let Some(canvas) = Canvas::new(w, h).filter(|_| !is_err(va)) else { return println!("shell: {}", err_name(va)) };
-    let px = unsafe { core::slice::from_raw_parts_mut(va as *mut u32, (w * h) as usize) };
-    let mut win = match display::Window::new(disp, mem, to, w, h, 0, y) {
-        Ok(win) => win,
-        Err(e) => return println!("shell: {}", e),
-    };
-    if let Err(e) = win.set_role(display::PANEL) {
-        let _ = win.destroy();
-        return println!("shell: a panel: {}", e);
+    if is_err(to) {
+        return println!("shell: {}", err_name(to));
     }
-    let mut sh = Shell { disp, win, canvas, px, theme, ui, windows: Vec::new(), hover: None, pressed: None, base, clock: String::new(), said: String::new() };
+    let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+    let desk = match Surf::new(disp, to, w, h, 0, 0, display::DESKTOP, false, |cv| desktop::draw(cv, &theme, &mut ui, taskbar::H, &names, None)) {
+        Ok(s) => s,
+        Err(e) => return println!("shell: the desktop: {}", err_name(e)),
+    };
+    drop(names);
+    let y = h - taskbar::H;
+    let bar = match Surf::new(disp, to, w, taskbar::H, 0, y, display::PANEL, false, |_| {}) {
+        Ok(s) => s,
+        Err(e) => {
+            desk.close();
+            return println!("shell: the taskbar: {}", err_name(e));
+        }
+    };
+    let mut sh = Shell {
+        disp,
+        root,
+        power: handle("arg4"),
+        to,
+        screen: (w, h),
+        theme,
+        ui,
+        bar,
+        desk,
+        menu: None,
+        apps,
+        windows: Vec::new(),
+        hover: None,
+        start_hover: false,
+        item_hover: None,
+        pressed: None,
+        selected: None,
+        last_icon: (0, usize::MAX),
+        tasks: Vec::new(),
+        base,
+        clock: String::new(),
+        said: String::new(),
+    };
     sh.clock = sh.now();
     sh.relist();
-    println!("shell: taskbar {}x{} at 0,{}{}", w, h, y, if sh.base.is_some() { "" } else { ", no clock" });
-    // Once a second: the clock, and whether the display server restarted.
+    println!("shell: desktop, {} apps", sh.apps.len());
+    println!("shell: taskbar {}x{} at 0,{}{}", w, taskbar::H, y, if sh.base.is_some() { "" } else { ", no clock" });
+    // Once a second: the clock, apps that ended, a restarted display server.
     timer(ep, 1_000_000, 1_000_000);
     let mut m = Message::new(0);
     loop {
@@ -223,12 +576,6 @@ fn main() {
             continue;
         }
         if m.badge == IRQ_BADGE | TIMER_IRQ {
-            if matches!(sh.win.check(), Ok(true)) {
-                println!("shell: shown again as {}", sh.win.id);
-                let all = Rect::new(0, 0, sh.canvas.w(), sh.canvas.h());
-                sh.canvas.mark(all);
-                sh.relist();
-            }
             sh.tick();
         } else if m.badge == IRQ_BADGE | NOTIFY_IRQ && m.args[0] & display::INPUT_BIT != 0 {
             sh.input();

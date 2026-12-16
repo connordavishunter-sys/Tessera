@@ -68,10 +68,11 @@ fn main() {
             px[yy * w + xx] = pattern(xx, yy, w, h, false);
         }
     }
-    let win = match display::Window::new(disp, mem, to, w as u32, h as u32, x as i32, y as i32) {
+    let mut win = match display::Window::new(disp, mem, to, w as u32, h as u32, x as i32, y as i32) {
         Ok(win) => win,
         Err(e) => return println!("demo: create: {}", e),
     };
+    let _ = win.set_title("Demo"); // for the taskbar
     println!("demo: surface {}, {}x{} at {},{}", win.id, w, h, x, y);
     // Once a second: is it the same display server?
     timer(ep, 1_000_000, 1_000_000);

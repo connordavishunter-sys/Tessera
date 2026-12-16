@@ -47,22 +47,36 @@ pub(crate) fn image_buf() -> Option<&'static mut [u8]> {
 }
 
 /// A leading `-r` (spawn it restartable), and the rest.
-pub(crate) fn restart_flag(rest: &str) -> (bool, &str) {
-    match rest.strip_prefix("-r") {
-        Some(r) if r.is_empty() || r.starts_with(' ') => (true, r.trim_start()),
-        _ => (false, rest),
+/// The flags before the rest: `-r` (`SPAWN_RESTART`) and `-s`
+/// (`SPAWN_MAY_SPAWN`), each on its own, in any order.
+pub(crate) fn restart_flag(mut rest: &str) -> (u64, &str) {
+    let mut flags = 0;
+    loop {
+        let (f, r) = if let Some(r) = rest.strip_prefix("-r") {
+            (SPAWN_RESTART, r)
+        } else if let Some(r) = rest.strip_prefix("-s") {
+            (SPAWN_MAY_SPAWN, r)
+        } else {
+            return (flags, rest);
+        };
+        if !(r.is_empty() || r.starts_with(' ')) {
+            return (flags, rest);
+        }
+        flags |= f;
+        rest = r.trim_start();
     }
 }
 
-/// `run`/`start [-r] [+h...] <prog> [args]`: read the program
+/// `run`/`start [-r] [-s] [+h...] <prog> [args]`: read the program
 /// (`/bin/<prog>.kx`, or a path with a `/`), spawn it with a copy of my
 /// output as `console` (so `run x | upper` and `run x > f` work), the name
 /// server without the right to register as `names`, and each handle `+h`
 /// names (my slot h) as `arg1`, `arg2`, ..., and wait for it to end or keep
 /// it as a job. `serve` also gives it
 /// an endpoint of its own (`self`) and registers a client handle to it. With `-r`
-/// the kernel restarts it when it crashes (`SPAWN_RESTART`).
-pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
+/// the kernel restarts it when it crashes (`SPAWN_RESTART`); with `-s` it
+/// may spawn tasks itself (`SPAWN_MAY_SPAWN`: the shell starts apps).
+pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, flags: u64) {
     let wait = mode == Mode::Run;
     let cmd = match mode {
         Mode::Run => "run",
@@ -87,7 +101,7 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
     }
     let (prog, args) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
     if prog.is_empty() {
-        println!("usage: {} [-r] [+h...] <program> [args]", cmd);
+        println!("usage: {} [-r] [-s] [+h...] <program> [args]", cmd);
         return;
     }
     let slot = jobs_table().iter().position(|j| j.h == 0);
@@ -133,9 +147,7 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, restart: bool) {
         }
     }
     let mut a = spawn_args(&buf[..len], svc, args.as_bytes());
-    if restart {
-        a.flags |= SPAWN_RESTART;
-    }
+    a.flags |= flags;
     let out = output_copy();
     let names = handle_dup(handle("names"), R_CALL | R_GRANT);
     let given = [(ep, "self"), (if is_err(out) { 0 } else { out }, "console"), (if is_err(names) { 0 } else { names }, "names")];

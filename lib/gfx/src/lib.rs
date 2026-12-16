@@ -10,7 +10,9 @@
 
 extern crate alloc;
 
+pub mod desktop;
 pub mod frame;
+pub mod menu;
 pub mod sample;
 pub mod taskbar;
 pub mod text;

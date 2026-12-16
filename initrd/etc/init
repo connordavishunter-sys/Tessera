@@ -22,7 +22,7 @@ glaze    glaze     glaze    restart private spawn
          upper=upper/call,grant,trace,WIRE  rev=rev/call,grant,trace,WIRE
          grep=grep/call,grant,trace,WIRE  wc=wc/call,grant,trace,WIRE
          wasm=wasm/call,grant,trace  edu=@edu/call,trace  usb=@usb/call,trace
-         acpi=@acpi/call,trace,POWER  fs=@fs/call,grant,trace,WRITE
+         acpi=@acpi/call,grant,trace,POWER  fs=@fs/call,grant,trace,WRITE
          block=@block/call,trace  disk=@disk/call,trace
          names=@names/call,grant,trace,REGISTER  diskfs=@diskfs/call,grant,trace,WRITE
          rng=@rng/call,grant,trace  time=time/call,grant,trace,SET  vblk=@vblk/call,trace

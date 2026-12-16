@@ -5,7 +5,7 @@ import os
 import re
 
 from ktest.check import check
-from ktest.kiln import INITRD_DIRS, INITRD_FONTS, INITRD_PROGRAMS, RAMDISK_MIB, RAMDISK_SEGMENTS
+from ktest.kiln import INITRD_DIRS, INITRD_ETC, INITRD_FONTS, INITRD_PROGRAMS, RAMDISK_MIB, RAMDISK_SEGMENTS
 from ktest.shell import since
 
 
@@ -48,9 +48,9 @@ def test_fs(m, st):
     """Files and directories on the volume the initial ramdisk holds: make,
     write (redirects), append, read, list, stat, remove, and the errors."""
     i = fs_info(m)
-    # The programs init starts and hello in /bin, /etc/init, and the fonts,
-    # as the build put them.
-    files = [f"build/kx/{p}.kx" for p in INITRD_PROGRAMS] + ["initrd/etc/init"] + list(INITRD_FONTS)
+    # The programs init starts and hello in /bin, /etc/init and /etc/apps,
+    # and the fonts, as the build put them.
+    files = [f"build/kx/{p}.kx" for p in INITRD_PROGRAMS] + list(INITRD_ETC) + list(INITRD_FONTS)
     sizes = sum(os.path.getsize(f) for f in files)
     check(i["mount"].startswith("replayed 0 chunks"), f"not the initial ramdisk's volume (which ends with a checkpoint): {i['mount']}",
           got={k: i[k] for k in ("files", "dirs", "bytes", "next_ino")},

@@ -132,6 +132,9 @@ def start_demo(m, w, h, x, y):
     f = re.search(r"start: job (\d+): task \d+ 'demo'\n", out)
     check(f, "start demo", out)
     s = m.expect(rf"demo: surface (\d+), {w}x{h} at {x},{y}\n", 5)
+    # A new surface has the keyboard: wait for it to say so, so the line
+    # doesn't land in the middle of the next command's echo.
+    m.expect(rf"demo {s[1]}: focus in\n", 5)
     return f[1], s[1]
 
 
@@ -570,31 +573,51 @@ def test_controls(m, st):
     check_screen(m, st, "after the controls")
 
 
-# The shell's taskbar (gfx::taskbar): its height, the clock's room, and a
-# button's widest, its padding and the gap between buttons.
-BAR_H, CLOCK_W, BUTTON_W, BAR_PAD, BAR_GAP = 48, 80, 200, 8, 4
+# The shell's taskbar (gfx::taskbar): its height, the clock's room, a
+# button's widest, its padding, the gap between buttons, and the room the
+# start button takes (its middle 28 from the left).
+BAR_H, CLOCK_W, BUTTON_W, BAR_PAD, BAR_GAP, START_ROOM = 48, 80, 200, 8, 4, 48
+START_X = BAR_PAD + 20
+# The start menu (gfx::menu): its width, a line's height, its padding and
+# the separator's; the desktop's icons (gfx::desktop): a cell, the room
+# around the columns.
+MENU_W, ITEM_H, MENU_PAD, MENU_SEP = 240, 36, 8, 9
+CELL_W, CELL_H, DESK_PAD = 96, 100, 16
+APPS = ("Fonts", "Demo")  # initrd/etc/apps
 
 
 def bar_button(w, h, n, i):
     """The middle of button i of n on the taskbar."""
-    bw = min(BUTTON_W, (w - 2 * BAR_PAD - CLOCK_W - (n - 1) * BAR_GAP) // n)
-    return BAR_PAD + i * (bw + BAR_GAP) + bw // 2, h - BAR_H // 2
+    bw = min(BUTTON_W, (w - 2 * BAR_PAD - START_ROOM - CLOCK_W - (n - 1) * BAR_GAP) // n)
+    return BAR_PAD + START_ROOM + i * (bw + BAR_GAP) + bw // 2, h - BAR_H // 2
 
 
-def compare_bar(st, what, *buttons):
-    """The taskbar against the host's, with these buttons ("<title>:f"
-    focused, ":m" minimized, ":-"), but for the clock."""
-    path = "build/test-sample-taskbar.ppm"
-    w, h, px = shot(st)
-    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path, "taskbar", str(w), *buttons], check=True)
+def gfxref(*args):
+    """What gfxref draws with these arguments: (w, h, px)."""
+    path = "build/test-sample-shell.ppm"
+    subprocess.run([os.path.join(ROOT, "target", "release", "gfxref"), path, *map(str, args)], check=True)
     data = open(path, "rb").read()
     f = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
-    rw, rgb = int(f[1]), data[f.end():]
+    w, h, rgb = int(f[1]), int(f[2]), data[f.end():]
+    return w, h, lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3])
+
+
+def compare_at(st, x0, y0, rw, rh, ref, what, skip=lambda x, y: False):
+    """The screen at (x0, y0) against `ref`, rw x rh (but where `skip`)."""
+    _, _, px = shot(st)
+    seen = [(x, y) for y in range(rh) for x in range(rw) if not skip(x, y)]
+    bad = [(x, y, px(x0 + x, y0 + y), ref(x, y)) for x, y in seen if px(x0 + x, y0 + y) != ref(x, y)]
+    check(not bad, f"{what}: {len(bad)} of {len(seen)} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
+
+
+def compare_bar(st, what, *buttons, lit=False):
+    """The taskbar against the host's, with these buttons ("<title>:f"
+    focused, ":m" minimized, ":-"), the start button lit or not, but for
+    the clock."""
+    w, h, _ = shot(st)
+    rw, _, ref = gfxref("taskbar", *(["start"] if lit else []), w, *buttons)
     check(rw == w, "the reference as wide as the screen", rw)
-    ref = lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3])
-    seen = [(x, y) for y in range(BAR_H) for x in range(w - CLOCK_W)]
-    bad = [(x, y, px(x, h - BAR_H + y), ref(x, y)) for x, y in seen if px(x, h - BAR_H + y) != ref(x, y)]
-    check(not bad, f"the taskbar, {what}: {len(bad)} of {len(seen)} pixels unlike the host's, e.g. (x, y, kiln, host) {bad[:3]}")
+    compare_at(st, 0, h - BAR_H, w - CLOCK_W, BAR_H, ref, f"the taskbar, {what}")
 
 
 def test_taskbar(m, st):
@@ -625,7 +648,7 @@ def test_taskbar(m, st):
 
     def start_shell():
         start = len(m.text())
-        out = m.run("start +display +fs +time shell")
+        out = m.run("start -s +display +fs +time shell")
         job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
         check(job, "start shell", out)
         since(m, start, rf"shell: taskbar {w}x{BAR_H} at 0,{h - BAR_H}\n", 10)
@@ -642,13 +665,13 @@ def test_taskbar(m, st):
     at(w - 1, h - 1)
     shell, start = start_shell()
     since(m, start, r"shell: no windows\n")
-    wait_info(m, "the taskbar, not focused", lambda i: i["surfaces"] == 1 and i["focus"] == 0)
+    wait_info(m, "the desktop and the taskbar, not focused", lambda i: i["surfaces"] == 2 and i["focus"] == 0)
     time.sleep(0.2)
     compare_bar(st, "no windows")
     _, _, px = shot(st)
     check(any(px(x, y)[0] < 0x80 for x in range(w - CLOCK_W, w - 1) for y in range(h - BAR_H, h)), "the clock drawn")
     # A window: its button, focused.
-    fonts1, sid1, start = start_fonts(60, 40)
+    fonts1, sid1, start = start_fonts(200, 40)
     since(m, start, r"shell: 'Fonts' focused\n", 5)
     time.sleep(0.2)
     compare_bar(st, "a window", "Fonts:f")
@@ -664,10 +687,10 @@ def test_taskbar(m, st):
     click(*bar_button(w, h, 1, 0))
     since(m, start, r"shell: 'Fonts' focused\n", 5)
     wait_info(m, "it focused again", lambda i: i["focus"] == sid1)
-    compare(st, 60, 40, "clay", True, "shown again by the taskbar")
+    compare(st, 200, 40, "clay", True, "shown again by the taskbar")
     # A second window, reaching down behind the taskbar; the first's
     # button raises the first.
-    fonts2, sid2, start = start_fonts(300, h - 150)
+    fonts2, sid2, start = start_fonts(400, h - 150)
     since(m, start, r"shell: 'Fonts', 'Fonts' focused\n", 5)
     time.sleep(0.2)
     compare_bar(st, "a new window behind it", "Fonts:-", "Fonts:f")
@@ -683,7 +706,7 @@ def test_taskbar(m, st):
     check(info(m)["focus"] == sid1, "the first still focused")
     # Maximized: all but the taskbar's band, which stays on top.
     start = len(m.text())
-    x, y = control(60, 520, 2)
+    x, y = control(200, 520, 2)
     click(x, 40 + y)
     since(m, start, rf"fonts: {w}x{h - BAR_H - TITLE_H} at 0,0, maximized\n", 5)
     compare(st, 0, 0, "clay", True, "maximized above the taskbar", (w, h - BAR_H - TITLE_H), True, h - BAR_H)
@@ -702,7 +725,7 @@ def test_taskbar(m, st):
     start = len(m.text())
     m.run("display crash")
     since(m, start, r"kiln: restarted task \d+ 'display'")
-    f = since(m, start, r"shell: shown again as (\d+)\n", 5)
+    since(m, start, r"shell: shown again\n", 5)
     since(m, start, r"fonts: shown again as (\d+)", 5)
     out = wait_until(m, "display list", lambda o: re.fullmatch(r"display: surface \d+ 'Fonts'( focused)?\n", o))
     time.sleep(0.3)
@@ -724,3 +747,106 @@ def wait_until(m, cmd, cond, timeout=3):
             return out
         check(time.monotonic() < end, f"`{cmd}`", out)
         time.sleep(0.1)
+
+
+def test_desktop(m, st):
+    """The shell's desktop and start menu. Behind the windows, an icon for
+    each app `/etc/apps` lists, as the host draws them: a click selects
+    one, a double click starts its app (the shell may spawn: `start -s`).
+    The start button opens the menu above it (the apps, then "Power
+    off"), and closes it again; so does a press on the desktop, or on
+    another program's window (the display server tells the menu). A line
+    of the menu starts its app; the shell says when it ends. "Power off"
+    asks the ACPI server, here through a handle without the right to,
+    which refuses."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y, away=True):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        if away:
+            at(w - 1, h - 1)  # on the clock, out of the way
+
+    def expect_after(action, *patterns):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, 5) for p in patterns]
+
+    def icon(i):
+        return DESK_PAD + CELL_W // 2, DESK_PAD + i * CELL_H + 30
+
+    menu_h = 2 * MENU_PAD + (len(APPS) + 1) * ITEM_H + MENU_SEP
+    menu_y = h - BAR_H - menu_h - 4
+
+    def item(i):
+        """The middle of the menu's line i (len(APPS): "Power off")."""
+        return BAR_PAD + MENU_W // 2, menu_y + MENU_PAD + i * ITEM_H + (MENU_SEP if i == len(APPS) else 0) + ITEM_H // 2
+
+    def open_menu():
+        expect_after(lambda: click(START_X, h - BAR_H // 2), r"shell: menu open\n")
+        time.sleep(0.2)
+
+    def check_icons(selected, what):
+        time.sleep(0.2)
+        rw, rh, ref = gfxref("desktop", w, h, selected, *APPS)
+        compare_at(st, 0, 0, 2 * CELL_W, 2 * DESK_PAD + len(APPS) * CELL_H, ref, what)
+
+    at(w - 1, h - 1)
+    nopower = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run("dup acpi call grant"))[1])
+    start = len(m.text())
+    out = m.run(f"start -s +display +fs +time +{nopower} shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    check_icons("-", "the desktop's icons")
+    # A click selects an icon; a double click starts its app.
+    click(*icon(0))
+    check_icons(0, "an icon selected")
+    click(*icon(1))
+    check_icons(1, "another icon selected")
+    time.sleep(0.6)  # not a double click with the last
+    _, f, _ = expect_after(lambda: (click(*icon(0), away=False), click(*icon(0))),
+                           r"shell: started Fonts\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: 'Fonts' focused\n")
+    sid = int(f[1])
+    wait_info(m, "fonts focused", lambda i: i["focus"] == sid)
+    # The start menu: as the host draws it, above the start button, lit.
+    open_menu()
+    rw, rh, ref = gfxref("menu", "-", *APPS)
+    compare_at(st, BAR_PAD, menu_y, rw, rh, ref, "the start menu")
+    compare_bar(st, "the menu open", "Fonts:f", lit=True)
+    check(info(m)["focus"] == sid, "the menu takes no keyboard")
+    # Closed by a press on the desktop, on a window, on the start button.
+    expect_after(lambda: click(w // 2, h // 2 + 100), r"shell: menu closed\n")
+    compare_bar(st, "the menu closed", "Fonts:f")
+    open_menu()
+    expect_after(lambda: click(400, 250), r"shell: menu closed\n")
+    open_menu()
+    expect_after(lambda: click(START_X, h - BAR_H // 2), r"shell: menu closed\n")
+    # The app's close button ends it, and the shell says so.
+    x, y = control(200, 520, 1)
+    expect_after(lambda: click(x, 80 + y), r"fonts: closed\n", r"shell: Fonts ended\n")
+    # A line of the menu starts its app.
+    open_menu()
+    at(*item(0))
+    time.sleep(0.2)
+    rw, rh, ref = gfxref("menu", 0, *APPS)
+    compare_at(st, BAR_PAD, menu_y, rw, rh, ref, "the start menu, its first line under the pointer",
+               skip=lambda x, y: (BAR_PAD + x, menu_y + y) in ((xx, yy) for xx in range(item(0)[0], item(0)[0] + 11) for yy in range(item(0)[1], item(0)[1] + 17)))
+    _, f, _ = expect_after(lambda: click(*item(0)), r"shell: menu closed\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: started Fonts\n")
+    expect_after(lambda: click(x, 80 + y), r"shell: Fonts ended\n")
+    # Power off: asked of the ACPI server, which refuses this handle.
+    open_menu()
+    expect_after(lambda: click(*item(len(APPS))), r"shell: menu closed\n", r"shell: power off\n", r"shell: power off: E_\w+\n")
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    m.run(f"close {nopower}")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the desktop")

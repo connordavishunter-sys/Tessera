@@ -55,7 +55,10 @@
 //! change (`WINDOWS`: one came or went, or its title, state or focus
 //! changed), and ask what they are (`LIST`, `TITLE`); a client names its
 //! window (`SET_TITLE`). The shell may minimize any window (`MINIMIZE`)
-//! and show it again (`ACTIVATE`).
+//! and show it again (`ACTIVATE`). Its desktop (the icons) is a `DESKTOP`,
+//! below every window, and its start menu a `POPUP`, above the panels,
+//! which hears (`DISMISS`) when a button goes down anywhere but on its
+//! own client's surfaces.
 
 use super::*;
 
@@ -124,10 +127,12 @@ pub const SET_STATE: u64 = 12;
 /// the keyboard. Needs `R_SHOW` (the shell's, and glaze's).
 pub const ACTIVATE: u64 = 13;
 /// `args[0]` a surface of the caller's, `args[1]` its role: `WINDOW` (as
-/// made) or `PANEL`: above the windows, given no keyboard, not moved by a
-/// drag, not resized or maximized, and not in `LIST`; along the screen's
-/// top or bottom edge, the band it covers is left out of maximized
-/// windows. Panels get `WINDOWS`. Needs `R_SHOW`.
+/// made), `PANEL`, `DESKTOP` or `POPUP`. All but windows are given no
+/// keyboard, not moved by a drag, not resized or maximized, and not in
+/// `LIST`; they stack desktops, then windows, then panels, then popups.
+/// Along the screen's top or bottom edge, the band a panel covers is
+/// left out of maximized windows; panels get `WINDOWS`. A popup gets
+/// `DISMISS`. Needs `R_SHOW`.
 pub const SET_ROLE: u64 = 14;
 /// `args[0]` a surface of the caller's, `data` its title (UTF-8, up to
 /// `TITLE_MAX` bytes; past that it is cut).
@@ -145,6 +150,8 @@ pub const MINIMIZE: u64 = 18;
 /// `SET_ROLE`'s roles.
 pub const WINDOW: u64 = 0;
 pub const PANEL: u64 = 1;
+pub const DESKTOP: u64 = 2;
+pub const POPUP: u64 = 3;
 /// A title's most bytes.
 pub const TITLE_MAX: usize = 64;
 /// `LIST`'s flags: the window is minimized, maximized, has the keyboard.
@@ -200,6 +207,9 @@ pub const CONFIGURE: u16 = 20;
 /// or focus changed): `LIST` them again. Only the latest is kept while a
 /// client hasn't read them.
 pub const WINDOWS: u16 = 21;
+/// To a popup: a button went down on another client's surface, or on no
+/// surface (a menu closes).
+pub const DISMISS: u16 = 22;
 /// Events queued for each surface: past that, the oldest are dropped.
 pub const QUEUE: usize = 32;
 /// Surfaces the server shows at once.

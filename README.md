@@ -73,8 +73,9 @@ You need:
 ```bash
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet), serial log here
-                # the GUI: in glaze, `display on`, `start +display +fs +time shell`
-                # (the taskbar), then `start +display +fs fonts 80 60`
+                # the GUI: in glaze, `display on`, then
+                # `start -s +display +fs +time +acpi shell` (the desktop: icons,
+                # the taskbar and the start menu, which starts the apps)
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
                 # both give QEMU a virtio disk, build/disk.img, made once and kept:
                 # /disk lives there (rm it for a fresh one; DISK=... for another)
@@ -467,7 +468,12 @@ buttons; that clicking the taskbar takes the keyboard from no window;
 that a maximized window leaves the taskbar's band free, grows over it
 when the shell is killed and shrinks back when it starts again; and that
 the taskbar and the windows' titles come back after the display server
-restarts.
+restarts. `desktop` checks the desktop's icons and the start menu against
+`gfxref`'s: a click selects an icon and a double click starts its app;
+the start button opens the menu (which takes no keyboard) and a press on
+the desktop, on another program's window or on the start button closes
+it; a line of the menu starts its app, and the shell says when it ends;
+"Power off", through an ACPI handle without the right, is refused.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -705,7 +711,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
 | `ps` | tasks, IPC state, CPU share, pages, restarts, privileges (`d` driver, `p` PCI, `a` ACPI, `s` may spawn) and image base |
-| `run [+h…] <prog> [args]` | reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
+| `run [-r] [-s] [+h…] <prog> [args]` | (`-r`: the kernel restarts it if it crashes; `-s`: it may spawn tasks itself, as the shell does) reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
 | `start [+h…] <prog> [args]`, `jobs`, `wait <job> [ms]`, `kill <job>` | the same without waiting: the task becomes a job, which `jobs` lists (running or how it ended), `wait` waits for and `kill` ends |
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
 | `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
@@ -716,7 +722,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `sleep <ms>` | sleeps and shows how long it took |
 | `events new\|wait <ms> [period]\|late <ms> <period>\|free` | one endpoint for several sources: `new` makes it and a send-only client handle (`run +<h> hello notify <n> <gap>` notifies through it); `wait` receives for `ms` with the endpoint's timer ticking every `period` ms and counts the ticks, notifications and calls; `late` sleeps through the ticks and gets them in one message |
 | `frames <n> [hz] [late_ms]` | a frame tick: `n` ticks of a timer at `hz` (60 by default), checked against their schedule; shows ticks missed (counted together), ticks off schedule, and the wake latency (min, average, max) from when each was due to when glaze got it; `late_ms` sleeps first, to fall behind |
-| `display [on\|off\|crash\|activate <s>\|minimize <s>\|list]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `activate <s>` shows surface `s` if minimized, raises it and gives it the keyboard, `minimize <s>` hides it, and `list` lists the windows with their titles. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart). `start +display +fs fonts <x> <y> [clay\|ember]` shows the toolkit's text and shapes (a window with minimize, maximize and close, resized by its edges). `start +display +fs +time shell [clay\|ember]` shows the taskbar |
+| `display [on\|off\|crash\|activate <s>\|minimize <s>\|list]` | the display server: on or off, the screen's size, where the pointer is, the surfaces shown and the focused one, frames drawn (and how many had clients' damage), input events taken, frame ticks (and how many found nothing to draw); `on` has it take the screen (F12 or `display off` gives it back); `crash` kills it; the restarted one takes the screen back if the dead one had it, and clients show their surfaces again. `activate <s>` shows surface `s` if minimized, raises it and gives it the keyboard, `minimize <s>` hides it, and `list` lists the windows with their titles. `run +display demo <w> <h> <x> <y> [frames]` (or `start`) shows a client's surface (it says what input it gets; drag it by its title bar, or anywhere with Alt; it shows its surface again after a display server restart). `start +display +fs fonts <x> <y> [clay\|ember]` shows the toolkit's text and shapes (a window with minimize, maximize and close, resized by its edges). `start -s +display +fs +time +acpi shell [clay\|ember]` shows the desktop: icons, the taskbar, the start menu |
 | `input`, `input watch <ms>` | the input server's counts (events fed, messages, subscribers, events dropped); `watch` subscribes for `ms` and prints each key, motion, position, button and wheel event as it comes |
 | `timeout` | tries IPC timeouts: a `recv` nobody answers, a `call` the ping server drops, a poll |
 | `spin [ms]` | busy-loops, then shows how many timer interrupts and context switches happened meanwhile (none, unless another task became ready) |
@@ -1650,9 +1656,9 @@ it straight back and draws; the surfaces come back within a second. The
 stacking order and the focus start afresh. Until there is a terminal window (G6) the GUI is
 something to turn on, not where the machine starts.
 
-**The shell.** `shell` (`start +display +fs +time shell`) is the
-desktop's taskbar, a program of its own that can be killed and started
-again. It makes its surface, along the bottom of the screen, a panel
+**The shell.** `shell` (`start -s +display +fs +time +acpi shell`) is
+the desktop, a program of its own that can be killed and started again
+(the apps it started live on). It makes its taskbar's surface, along the bottom of the screen, a panel
 (`SET_ROLE`, which needs `R_SHOW`): the display server keeps panels above
 the windows, gives them no keyboard (clicking the taskbar leaves the
 focus where it was), and leaves the band a panel covers along the top or
@@ -1669,6 +1675,24 @@ had it already (`ACTIVATE`, `MINIMIZE`). At the right is the clock,
 hours and minutes from the time service. A restarted display server gets
 the panel back, and the windows their titles: `display::Window` gives
 both again with the surface.
+
+Behind the windows is the shell's desktop surface (role `DESKTOP`, below
+every window): an icon for each app `/etc/apps` lists (a name, a
+program and its arguments), a tile in the accent colour with the app's
+initial and its name below, in columns from the top left. A click
+selects an icon, a double click starts its app. The start button, at the
+taskbar's left, opens the start menu above it: a `POPUP`, above the
+panels and given no keyboard, with the apps and "Power off". The
+display server tells a popup when a button goes down on another
+program's surface, or on none (`DISMISS`: programs are told apart by
+the endpoint they are notified through, since the apps the shell starts
+share its display handle), and the menu closes; the shell closes it
+itself for a press on its desktop or taskbar, and the start button
+toggles it. The shell starts an app itself (glaze's `start -s` lets it
+spawn), with its output as the app's console, the display server as
+`arg1` and the root as `arg2`, and says when it ends. "Power off" asks
+the ACPI server, through the handle glaze passed it (glaze's may be
+passed on, for this).
 
 **Toolkit.** GUI programs draw with `gfx` (`lib/gfx`): a canvas that is
 a tiny-skia pixmap (anti-aliased shapes: rounded rectangles, outlines),
