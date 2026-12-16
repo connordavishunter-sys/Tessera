@@ -45,6 +45,7 @@ SUITE = [
     fs.test_fs,
     fs.test_fs_redirect_pipelines,
     fs.test_fs_confinement,
+    fs.test_fs_rename_and_times,
     fs.test_fs_restart,
     fs.test_fs_cleaning,
     fs.test_fs_ramdisk,

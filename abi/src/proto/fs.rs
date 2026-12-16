@@ -19,7 +19,8 @@ pub const WRITE: u64 = 3;
 /// Set the file's size to `args[0]`.
 pub const TRUNCATE: u64 = 4;
 /// The reply's `args[0]` is the kind (`fs::KIND_FILE`, `fs::KIND_DIR`),
-/// `args[1]` the size (bytes, or entries), `args[2]` the inode number.
+/// `args[1]` the size (bytes, or entries), `args[2]` the inode number,
+/// `args[3]` when it last changed (ns since 1970; 0: not known).
 pub const STAT: u64 = 5;
 /// Directory entry `args[0]`: its name in `data`, and `args` as for STAT.
 /// E_NOENT past the last one.
@@ -52,12 +53,18 @@ pub const READ_MEM: u64 = 13;
 /// Write `args[1]` bytes at offset `args[0]` from the memory object in
 /// `handles[0]`, from byte `args[2]` of it.
 pub const WRITE_MEM: u64 = 14;
+/// Rename or move the node at the first path in `data` to the second (a
+/// NUL between them), both below the directory the handle names: one
+/// atomic step. A file at the new path is replaced by a file; anything
+/// else there fails with E_EXIST, and a directory can't move below itself
+/// (E_INVAL).
+pub const RENAME: u64 = 15;
 pub const R_WRITE: u64 = 1 << 8;
 pub const CREATE: u64 = 1;
 pub const DIR: u64 = 2;
 pub const TRUNC: u64 = 4;
 
-/// Everything but UNLINK and CRASH is safe to replay: writes put the same
+/// Everything but UNLINK, RENAME and CRASH is safe to replay: writes put the same
 /// bytes in the same place, and creating what is already there just opens
 /// it. (APPEND is the exception that proves the rule: appending twice adds
 /// twice, so it isn't replayed.) READ_MEM and WRITE_MEM carry a handle,
@@ -81,6 +88,7 @@ pub const PROTOCOL: Protocol = Protocol {
         ("CRASH", CRASH),
         ("READ_MEM", READ_MEM),
         ("WRITE_MEM", WRITE_MEM),
+        ("RENAME", RENAME),
     ],
     rules: &[
         rule(0, APPEND, OP_CALL, R_WRITE, 0),
@@ -97,6 +105,7 @@ pub const PROTOCOL: Protocol = Protocol {
         rule(0, CRASH, OP_CALL, 0, 0),
         rule(0, READ_MEM, OP_CALL, 0, 0),
         rule(0, WRITE_MEM, OP_CALL, R_WRITE, 0),
+        rule(0, RENAME, OP_CALL, R_WRITE, 0),
     ],
 };
 
@@ -107,10 +116,11 @@ pub fn put_stat(m: &mut crate::Message, st: &crate::fs::Stat) {
     m.args[0] = st.kind as u64;
     m.args[1] = st.size;
     m.args[2] = st.ino as u64;
+    m.args[3] = st.mtime;
 }
 
 pub fn get_stat(m: &crate::Message) -> crate::fs::Stat {
-    crate::fs::Stat { kind: m.args[0] as u8, size: m.args[1], ino: m.args[2] as u32 }
+    crate::fs::Stat { kind: m.args[0] as u8, size: m.args[1], ino: m.args[2] as u32, mtime: m.args[3] }
 }
 
 /// COMPACT's reply.

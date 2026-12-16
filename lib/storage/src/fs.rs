@@ -49,10 +49,17 @@
 //! Every node has an inode number that is never reused (the checkpoint
 //! carries the next one), so a stale number names nothing rather than
 //! someone else's file. The fs server hands these out as handle badges.
-//! There are no hard links and no rename, so a child's number is always
-//! above its parent's, and the node table, kept in number order, lists
-//! parents first. A directory holds no data: its entries are the nodes
-//! that name it as their parent.
+//! The node table is kept in number order. A directory holds no data: its
+//! entries are the nodes that name it as their parent, so a rename is a
+//! new version of the node's inode, with its new parent and name, in one
+//! chunk with the deletion of a file it replaces and the new versions of
+//! the directories it leaves and enters (their times). There are no hard
+//! links.
+//!
+//! Each node has the time it last changed (`mtime`, ns since 1970, from
+//! `set_time`; 0 on volumes from before there were times): a file's
+//! when it was written or truncated, a directory's when an entry was
+//! made, removed or renamed in or out of it.
 //!
 //! The volume's memory (`Volume`, about 1 MiB, all zeroes when empty, so a
 //! server can use fresh pages from `mem_alloc` as one) holds the node
@@ -195,6 +202,8 @@ pub struct Node {
     pub direct: [u32; DIRECT as usize],
     pub ind: u32,
     pub dind: u32,
+    /// When it last changed: ns since 1970 (0: not known).
+    pub mtime: u64,
     /// Where its latest version is, if it was written since the last
     /// checkpoint: header block << 4 | slot. 0: in the checkpoint.
     pub at: u64,
@@ -211,6 +220,7 @@ impl Node {
         direct: [0; DIRECT as usize],
         ind: 0,
         dind: 0,
+        mtime: 0,
         at: 0,
     };
 
@@ -219,7 +229,7 @@ impl Node {
     }
 
     /// ino, parent, kind, name length, size, direct pointers, indirect,
-    /// double indirect, name.
+    /// double indirect, name, mtime.
     pub fn encode(&self, b: &mut [u8]) {
         b[..INODE].fill(0);
         put32(b, 0, self.ino);
@@ -233,6 +243,7 @@ impl Node {
         put32(b, 88, self.ind);
         put32(b, 92, self.dind);
         b[96..96 + NAME_MAX].copy_from_slice(&self.name);
+        put64(b, 144, self.mtime);
     }
 
     pub fn decode(b: &[u8]) -> Node {
@@ -244,6 +255,7 @@ impl Node {
             size: u64_at(b, 16),
             ind: u32_at(b, 88),
             dind: u32_at(b, 92),
+            mtime: u64_at(b, 144),
             ..Node::EMPTY
         };
         for i in 0..DIRECT as usize {
@@ -551,6 +563,8 @@ pub struct Volume {
     formatted: bool,
     replayed: u64,
     stop: u8,
+    /// The time now, for the nodes' `mtime` (`set_time`).
+    now: u64,
 }
 
 impl Volume {
@@ -705,6 +719,33 @@ impl Volume {
 
     fn child(&self, dir: u32, name: &[u8]) -> Option<u32> {
         self.nodes[1..self.count].iter().find(|n| n.parent == dir && n.name() == name).map(|n| n.ino)
+    }
+
+    /// The time to stamp what changes from now on: ns since 1970. The
+    /// caller keeps it current (the fs server sets it before each request).
+    pub fn set_time(&mut self, ns: u64) {
+        self.now = ns;
+    }
+
+    /// Directory `dir`'s node, stamped now (for a chunk that changes its
+    /// entries).
+    fn touched(&self, dir: u32) -> Result<Node, u64> {
+        Ok(Node { mtime: self.now, ..*self.node(dir)? })
+    }
+
+    /// Is `dir`, or a directory above it, node `ino`? Walks at most the
+    /// whole table, so a corrupt cycle ends too.
+    fn within(&self, mut dir: u32, ino: u32) -> bool {
+        for _ in 0..=self.count {
+            if dir == ino {
+                return true;
+            }
+            match self.node(dir) {
+                Ok(n) if dir != ROOT => dir = n.parent,
+                _ => return false,
+            }
+        }
+        true
     }
 
     fn insert(&mut self, n: Node) -> Result<(), u64> {
@@ -913,7 +954,15 @@ impl Volume {
             }
         }
         let mut next_ino = self.next_ino;
+        let deleted = |ino: u32| c.ops[..c.nops].iter().any(|o| o.kind == OP_DELETE && o.ino == ino);
         for (k, n) in c.inodes[..c.ninodes].iter().enumerate() {
+            if n.ino == ROOT {
+                // The root, stamped: nothing else about it changes.
+                if *n != (Node { mtime: n.mtime, at: n.at, ..self.nodes[0] }) {
+                    return Err(E_INVAL);
+                }
+                continue;
+            }
             let sane = (n.kind == KIND_FILE || n.kind == KIND_DIR)
                 && n.ino > ROOT
                 && valid_name(n.name())
@@ -924,15 +973,24 @@ impl Volume {
                 return Err(E_INVAL);
             }
             let earlier = &c.inodes[..k];
+            let parent_is_dir = self.node(n.parent).is_ok_and(|p| p.kind == KIND_DIR)
+                || earlier.iter().any(|e| e.ino == n.parent && e.kind == KIND_DIR);
             match self.node(n.ino) {
                 Ok(old) => {
-                    if old.parent != n.parent || old.kind != n.kind || old.name() != n.name() {
-                        return Err(E_INVAL); // nodes are never renamed or moved
+                    if old.kind != n.kind {
+                        return Err(E_INVAL);
+                    }
+                    // Renamed or moved: to a directory, not below itself,
+                    // under a name nothing else has (or that a file this
+                    // chunk deletes had).
+                    if old.parent != n.parent || old.name() != n.name() {
+                        let taken = self.child(n.parent, n.name()).is_some_and(|t| t != n.ino && !deleted(t));
+                        if !parent_is_dir || taken || self.within(n.parent, n.ino) {
+                            return Err(E_INVAL);
+                        }
                     }
                 }
                 Err(_) => {
-                    let parent_is_dir = self.node(n.parent).is_ok_and(|p| p.kind == KIND_DIR)
-                        || earlier.iter().any(|e| e.ino == n.parent && e.kind == KIND_DIR);
                     if n.ino < next_ino || !parent_is_dir || self.child(n.parent, n.name()).is_some() {
                         return Err(E_INVAL);
                     }
@@ -1198,9 +1256,9 @@ impl Volume {
     /// Write file blocks `fbis` (one region) of the node in slot `s`, whose
     /// new contents are in the payload blocks `0..fbis.len()`, with the
     /// indirect blocks on their path, and the node with size `size`.
-    /// `force` writes the region's indirect path even with no data (the
-    /// cleaner moving it).
-    fn write_blocks(&mut self, d: &mut impl Disk, s: usize, fbis: &[u64], r: Region, size: u64) -> Result<(), u64> {
+    /// `stamp`: a write, so the node's time is now (not the cleaner moving
+    /// the blocks).
+    fn write_blocks(&mut self, d: &mut impl Disk, s: usize, fbis: &[u64], r: Region, size: u64, stamp: bool) -> Result<(), u64> {
         let mut n = self.nodes[s];
         let nd = fbis.len();
         // The payload blocks are filled in already: keep them.
@@ -1241,6 +1299,9 @@ impl Volume {
             n.dind = addr(rt);
         }
         n.size = size;
+        if stamp {
+            n.mtime = self.now;
+        }
         self.chunk.inodes[0] = n;
         self.chunk.ninodes = 1;
         self.commit(d, h, next)
@@ -1286,7 +1347,7 @@ impl Volume {
             }
             let at = at.min(end);
             let size = self.nodes[s].size.max(at);
-            self.write_blocks(d, s, &fbis[..nd], r, size)?;
+            self.write_blocks(d, s, &fbis[..nd], r, size, true)?;
             pos = at;
         }
         Ok(())
@@ -1383,11 +1444,13 @@ impl Volume {
                 n.dind = addr(r);
             }
             n.size = size;
+            n.mtime = self.now;
             self.chunk.inodes[0] = n;
             self.chunk.ninodes = 1;
             return self.commit(d, h, next);
         }
         n.size = size;
+        n.mtime = self.now;
         self.chunk.inodes[0] = n;
         self.chunk.ninodes = 1;
         let (h, next) = self.place(d, 0)?;
@@ -1411,11 +1474,12 @@ impl Volume {
         }
         self.prepare(d, false)?;
         let ino = self.next_ino;
-        let mut n = Node { ino, parent: dir, kind, name_len: name.len() as u8, ..Node::EMPTY };
+        let mut n = Node { ino, parent: dir, kind, name_len: name.len() as u8, mtime: self.now, ..Node::EMPTY };
         n.name[..name.len()].copy_from_slice(name);
         self.chunk.clear();
-        self.chunk.inodes[0] = n;
-        self.chunk.ninodes = 1;
+        self.chunk.inodes[0] = self.touched(dir)?;
+        self.chunk.inodes[1] = n;
+        self.chunk.ninodes = 2;
         let (h, next) = self.place(d, 0)?;
         self.commit(d, h, next)?;
         Ok(ino)
@@ -1434,6 +1498,44 @@ impl Volume {
         self.chunk.clear();
         self.chunk.ops[0] = Op { kind: OP_DELETE, ino, arg: 0 };
         self.chunk.nops = 1;
+        self.chunk.inodes[0] = self.touched(n.parent)?;
+        self.chunk.ninodes = 1;
+        let (h, next) = self.place(d, 0)?;
+        self.commit(d, h, next)
+    }
+
+    /// Give node `ino` the name `name` in directory `dir`: moved, renamed
+    /// or both, in one chunk. A file of that name there is replaced by a
+    /// file; anything else there fails with E_EXIST. A directory can't move
+    /// below itself (E_INVAL). Renaming a node to what it is changes
+    /// nothing.
+    pub fn rename(&mut self, d: &mut impl Disk, ino: u32, dir: u32, name: &[u8]) -> Result<(), u64> {
+        let n = *self.node(ino)?;
+        if ino == ROOT || !valid_name(name) || self.node(dir)?.kind != KIND_DIR || self.within(dir, ino) {
+            return Err(E_INVAL);
+        }
+        let old = match self.child(dir, name) {
+            Some(t) if t == ino => return Ok(()),
+            Some(t) if n.kind == KIND_FILE && self.node(t)?.kind == KIND_FILE => Some(t),
+            Some(_) => return Err(E_EXIST),
+            None => None,
+        };
+        self.prepare(d, old.is_some())?;
+        self.chunk.clear();
+        if let Some(t) = old {
+            self.chunk.ops[0] = Op { kind: OP_DELETE, ino: t, arg: 0 };
+            self.chunk.nops = 1;
+        }
+        let mut m = Node { parent: dir, name_len: name.len() as u8, name: [0; NAME_MAX], ..*self.node(ino)? };
+        m.name[..name.len()].copy_from_slice(name);
+        self.chunk.inodes[0] = self.touched(n.parent)?;
+        self.chunk.ninodes = 1;
+        if dir != n.parent {
+            self.chunk.inodes[1] = self.touched(dir)?;
+            self.chunk.ninodes = 2;
+        }
+        self.chunk.inodes[self.chunk.ninodes] = m;
+        self.chunk.ninodes += 1;
         let (h, next) = self.place(d, 0)?;
         self.commit(d, h, next)
     }
@@ -1641,7 +1743,7 @@ impl Volume {
             }
             if nd > 0 || path_live {
                 let size = self.nodes[s].size;
-                self.write_blocks(d, s, &fbis[..nd], r, size)?;
+                self.write_blocks(d, s, &fbis[..nd], r, size, false)?;
                 self.moved += nd as u64 + path_live as u64;
             }
             i = k;
@@ -1743,7 +1845,7 @@ impl Volume {
             KIND_DIR => self.nodes[1..self.count].iter().filter(|c| c.parent == ino).count() as u64,
             _ => n.size,
         };
-        Ok(Stat { ino, kind: n.kind, size })
+        Ok(Stat { ino, kind: n.kind, size, mtime: n.mtime })
     }
 
     /// Entry `index` of directory `dir`, in creation order: its name and

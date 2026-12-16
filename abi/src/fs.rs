@@ -20,4 +20,8 @@ pub struct Stat {
     pub kind: u8,
     /// Bytes (a file) or entries (a directory).
     pub size: u64,
+    /// When it last changed: ns since 1970 (0: not known). A file's when
+    /// it was written or truncated, a directory's when an entry was made,
+    /// removed or renamed in or out of it.
+    pub mtime: u64,
 }

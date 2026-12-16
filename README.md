@@ -733,9 +733,10 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `help`, `echo`, `clear` (also ^L) | the basics |
 | `<command> \| <filter> [args] [\| …]` | runs a glaze command with its output going through filter servers by IPC, ending at the console: `upper`, `rev` (reverses each line), `grep <text>`, `wc`. `ps \| grep recv \| wc`, `help \| grep trace \| upper` |
 | `cat` | prints the lines you type until ^C, so `cat \| rev` makes the keyboard a source |
-| `ls [path]`, `cat <path>`, `stat <path>` | list a directory, print a file, show a node's kind, size and inode number. Paths starting with `/disk` are on the disk's volume, other paths starting with `/` from the root, others from the current directory; there is no `..` |
+| `ls [-l] [path]`, `cat <path>`, `stat <path>` | list a directory (`-l`: with when each entry last changed), print a file, show a node's kind, size, inode number and when it last changed (UTC). Paths starting with `/disk` are on the disk's volume, other paths starting with `/` from the root, others from the current directory; there is no `..` |
 | `cp <file> <new file>` | copy a file, 256 KiB a call through a memory object, on one volume or between them: `cp /bin/hello.kx /disk/hello.kx`, then `run /disk/hello.kx` after a reboot |
 | `mkdir <path>`, `rm <path>` | make a directory, remove a file or an empty directory |
+| `mv <path> <new path>` | rename or move a file or directory, in one step, on its volume; a file at the new path is replaced (not a directory), and a directory can't move below itself |
 | `<command> > <file>`, `<command> >> <file>` | write (or append) any command's output to a file, pipelines included: `ps \| grep recv > procs`, `cat procs \| wc`, `wasm run primes 50 >> out`; a write that fails (a full volume: `E_FULL`) is reported |
 | `cd [path]`, `cd +<h>`, `pwd` | change the current directory: a handle to it (writable only if the one it was opened through was); `cd /` goes back to the root; `cd +h` uses a directory handle glaze holds, such as a read-only copy of the root made with `dup fs call grant` |
 | `fs [disk] [compact\|crash\|churn <file> <n>\|fill <file> <KiB>]` | the volume's report (with `disk`, the disk volume's): its size and free segments, the head of the log, the checkpoint and the chunks since, the blocks live, the contents, how the last mount went, and the chunks, checkpoints and cleaning since; `compact` checkpoints and cleans the segments at most half live now; `crash` kills the fs server, which mounts the volume again when it restarts; `churn` overwrites a file `n` times; `fill` writes a file of that size, 256 KiB a call, and reads it back to check it |
@@ -1958,8 +1959,8 @@ the log runs through. Every change is one *chunk*: a header block and up
 to 15 payload blocks after it in one segment. The payload is file data and
 the indirect blocks that point to it; the header holds the sequence
 number, where the next chunk goes, up to 16 inodes (a node's name, parent,
-size and block pointers: 16 direct, one indirect and one double indirect,
-so a file can reach 4 GiB), the truncations and deletions it makes, and a
+size, when it last changed, and block pointers: 16 direct, one indirect
+and one double indirect, so a file can reach 4 GiB), the truncations and deletions it makes, and a
 CRC-32 of itself and of each payload block. A chunk goes to the disk
 before the change is made in memory, so whatever a client was told
 happened survives a crash; a big write is several chunks, each atomic.
@@ -1986,11 +1987,25 @@ volume refuses writes but can still checkpoint, clean, and take a
 deletion or a cut. Inode numbers only go up (the checkpoint carries the
 next one), so a handle never comes to name someone else's file.
 
+A directory's entries are the nodes that name it as their parent, so a
+rename (`RENAME`, glaze's `mv`) is one chunk: the node's new inode, with
+its new parent and name, and with it the deletion of a file it replaces
+and the new inodes of the directories it leaves and enters. A crash
+leaves either the old names or the new. Each node has the time it last
+changed (nanoseconds since 1970, in its inode's spare bytes, so older
+volumes mount and show `-`): a file's when it was written or cut, a
+directory's when an entry was made, removed or renamed in or out of it
+(a move doesn't change the file's). The fs server takes the time from the
+CMOS clock the kernel read at boot and the uptime, as the time service
+starts out; a time set there later isn't seen. `mkvol` gives the
+ramdisk's files their host files' times. Handles to a moved node keep
+working: their badge is its inode number.
+
 The fs server can crash and restart without its clients noticing: the new
 instance mounts the volume again, and every badge still names the same
 node (`fs crash`; glaze's current directory keeps working). Reads, writes
-and opens are replayed to it if it died answering them (`UNLINK` and
-`APPEND` are not: doing them twice is different, nor `READ_MEM` and
+and opens are replayed to it if it died answering them (`UNLINK`,
+`RENAME` and `APPEND` are not: doing them twice is different, nor `READ_MEM` and
 `WRITE_MEM`, which carry a handle: the client sends those again). If the
 ramdisk restarts, the fs server still holds its storage: it notices the
 ramdisk's endpoint epoch change and hands the objects to the new ramdisk
@@ -2140,8 +2155,10 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   volume: at most 4096 nodes and 4 GiB of device, files up to 4 GiB; the
   ramdisk's 12 MiB fills at about 8 MB of files (4 MB of them the programs and fonts), as some segments are
   kept back for the cleaner and it can't pack a volume tight; names up
-  to 48 printable ASCII characters; no rename, links, timestamps or
-  permissions beyond the handle's rights. A write of more than 15 blocks
+  to 48 printable ASCII characters; one time per node (no access or
+  creation time); a rename stays within the directory handle it is sent
+  through, so `mv` can't move between volumes; no links or permissions
+  beyond the handle's rights. A write of more than 15 blocks
   (or 13, past the direct blocks) is several chunks, each atomic, not the
   whole. Small writes cost a chunk each (a header, the block, and its
   indirect blocks): nothing gathers them. The cleaner picks the emptiest

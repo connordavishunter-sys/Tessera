@@ -75,7 +75,10 @@ fn run(cmdline: &str) {
             Some(path) => cat_file(path),
             None => cat(),
         },
-        "ls" => ls(parts.next().unwrap_or("")),
+        "ls" => match parts.next() {
+            Some("-l") => ls(parts.next().unwrap_or(""), true),
+            path => ls(path.unwrap_or(""), false),
+        },
         "stat" => stat(parts.next().unwrap_or("")),
         "mkdir" => match parts.next() {
             Some(path) => mkdir(path),
@@ -84,6 +87,10 @@ fn run(cmdline: &str) {
         "rm" => match parts.next() {
             Some(path) => rm(path),
             None => println!("usage: rm <path>"),
+        },
+        "mv" => match (parts.next(), parts.next()) {
+            (Some(from), Some(to)) => mv(from, to),
+            _ => println!("usage: mv <path> <new path>"),
         },
         "cp" => match (parts.next(), parts.next()) {
             (Some(from), Some(to)) => cp(from, to),
@@ -197,11 +204,12 @@ fn help() {
     println!("  <cmd> | <filter> [| <filter>...]  pipe a command's output through filter servers:");
     println!("                    upper, rev (each line), grep <text>, wc; ends at the console");
     println!("  <cmd> > <file>  write a command's output to a file (>> appends); works after pipes too");
-    println!("  ls [path]       list a directory (paths without / start at the current one)");
+    println!("  ls [-l] [path]  list a directory (paths without / start at the current one); -l: when each changed");
     println!("  cat <path>      print a file");
-    println!("  stat <path>     a file's or directory's kind, size and inode number");
+    println!("  stat <path>     a file's or directory's kind, size, inode number and when it changed");
     println!("  mkdir <path>    make a directory");
     println!("  rm <path>       remove a file or an empty directory");
+    println!("  mv <path> <to>  rename or move a file or directory on its volume (a file at <to> is replaced)");
     println!("  cp <file> <to>  copy a file (between volumes too: cp /bin/hello.kx /disk/hello.kx)");
     println!("  cd [path]       change directory: a handle to it; there is no .., so cd / goes back");
     println!("  cd +<h>         use a directory handle I hold (say a read-only copy made with dup)");

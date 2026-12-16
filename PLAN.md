@@ -254,7 +254,9 @@ source, with its own OVMF build (see the README's "Run in Bochs").
 Helpful along the way, not blocking:
 - a disk in user mode (`make run-um`): a file on the host as the disk, so
   `/disk` and programs on disk work there too;
-- rename and timestamps in the file system;
+- rename and timestamps in the file system; *done:* `RENAME` (glaze's
+  `mv`), one chunk, replacing a file; a modification time per node, from
+  the CMOS clock, in `stat` and `ls -l`;
 - 9p sharing with the host, to push in builds and assets without a new
   image;
 - screenshot checks in the test harness (QEMU's `screendump`), so GUI

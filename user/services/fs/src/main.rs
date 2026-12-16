@@ -335,6 +335,12 @@ fn main() {
         let got = m.handles;
         m.handles = [0, 0];
         fs.check_disk();
+        // Only what may change a node needs the time: `sysinfo` is not cheap
+        // (it counts every task's page tables), and reads are most calls.
+        use proto::fs::{APPEND, OPEN_RW, RENAME, TRUNCATE, UNLINK, WRITE, WRITE_MEM};
+        if [APPEND, WRITE, TRUNCATE, OPEN_RW, UNLINK, RENAME, WRITE_MEM].contains(&m.label) {
+            fs.vol.set_time(wall_ns());
+        }
         let minted = fs.serve(&mut m, got[0] as u64);
         for h in got.into_iter().filter(|&h| h != 0) {
             handle_close(h as u64);
@@ -535,6 +541,23 @@ impl Fs {
                 let target = vol.walk(ino, m.bytes())?;
                 vol.unlink(&mut d, target)
             }
+            proto::fs::RENAME => {
+                let b = m.bytes();
+                let i = b.iter().position(|&c| c == 0).ok_or(E_INVAL)?;
+                let (from, to) = (&b[..i], &b[i + 1..]);
+                if from.is_empty() || to.is_empty() {
+                    return Err(E_INVAL); // not the node the handle names
+                }
+                let node = vol.walk(ino, from)?;
+                let (dir, name) = match to.iter().rposition(|&c| c == b'/') {
+                    Some(i) => (vol.walk(ino, &to[..i])?, &to[i + 1..]),
+                    None => (ino, to),
+                };
+                if vol.stat(dir)?.kind != KIND_DIR {
+                    return Err(E_NOENT); // as walk: a file has no entries
+                }
+                vol.rename(&mut d, node, dir, name)
+            }
             proto::fs::INFO => {
                 vol.stat(ino)?; // any live handle may ask
                 let mut w = Line::new();
@@ -605,6 +628,19 @@ fn open(vol: &mut Volume, d: &mut Blk, dir: u32, path: &[u8], flags: u64) -> Res
         Err(E_NOENT) => vol.create(d, parent, name, kind),
         Err(e) => Err(e),
     }
+}
+
+/// The time now, in ns since 1970, for the nodes' times: the CMOS clock
+/// the kernel read at boot, counted on with the uptime (as the time
+/// service starts; a time set there later isn't seen here). With no clock,
+/// the uptime, as if the machine booted in 1970.
+fn wall_ns() -> u64 {
+    let mut si = SysInfo::default();
+    sysinfo(&mut si);
+    if si.rtc_ns == 0 {
+        return si.uptime_ns;
+    }
+    (si.rtc_secs.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(si.uptime_ns.saturating_sub(si.rtc_ns))
 }
 
 fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {

@@ -8,7 +8,8 @@
 //! device of that size. It ends with a checkpoint, so mounting it rolls
 //! nothing forward. The image is written without its trailing zero blocks
 //! (the free segments); the ramdisk starts zeroed, so it holds the same
-//! volume.
+//! volume. Each file gets its host file's modification time, and each
+//! directory the time of the last file put in it.
 
 use storage::fs::{BLOCK, Block, Disk, KIND_DIR, KIND_FILE, ROOT, Volume};
 use std::alloc::{Layout, alloc_zeroed};
@@ -57,6 +58,9 @@ fn main() {
     vol.mount(&mut disk).unwrap_or_else(|e| fail(format!("can't make a volume: {}", abi::err_name(e))));
     for (src, dst) in &files {
         let data = std::fs::read(src).unwrap_or_else(|e| fail(format!("{src}: {e}")));
+        let mtime = std::fs::metadata(src).and_then(|m| m.modified()).ok();
+        let since = mtime.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        vol.set_time(since.map_or(0, |d| d.as_nanos() as u64));
         let parts: Vec<&str> = dst.split('/').filter(|p| !p.is_empty()).collect();
         let Some((name, dirs)) = parts.split_last() else { fail(format!("{dst}: no file name")) };
         let mut dir = ROOT;

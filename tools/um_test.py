@@ -77,7 +77,7 @@ SHARED = [
     "syscall_preserves_registers", "heap", "ipc_timeouts", "protocols", "handle_passing", "sleep", "tickless",
     "crash_restarts_glaze", "exit_restarts_glaze", "nx_stack", "wx_text", "nx_rodata", "nx_data",
     "int80_is_gone", "ipc_after_restarts", "no_leak_across_restarts", "ping_restart", "replay", "trace",
-    "pipelines", "wasm", "fs", "fs_redirect_pipelines", "fs_confinement", "fs_restart", "fs_cleaning",
+    "pipelines", "wasm", "fs", "fs_redirect_pipelines", "fs_confinement", "fs_rename_and_times", "fs_restart", "fs_cleaning",
     "fs_ramdisk", "fs_trace", "spawn", "spawn_confined", "handle_names", "shm", "shm_surfaces", "spawn_bad_images", "jobs", "events", "restartable",
     "task_handles_passed", "restart_backoff", "task_slots", "threads", "thread_ends", "services", "endpoint_reuse", "restart_handles", "names_restart", "time", "time_restart",
 ]

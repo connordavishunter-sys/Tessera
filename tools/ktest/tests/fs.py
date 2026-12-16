@@ -1,8 +1,10 @@
 """The file system service on the ramdisk: files, redirection, confinement,
 restarts, the cleaner and the trace."""
 
+import calendar
 import os
 import re
+import time
 
 from ktest.check import check
 from ktest.kiln import INITRD_DIRS, INITRD_ETC, INITRD_FONTS, INITRD_PROGRAMS, RAMDISK_MIB, RAMDISK_SEGMENTS
@@ -66,9 +68,9 @@ def test_fs(m, st):
     out = m.run("ls")
     check(re.fullmatch(r"\s+dir  bin/\n\s+dir  etc/\n\s+dir  fonts/\n\s+dir  docs/\n", out), "ls / lists the wrong entries", out)
     out = m.run("stat docs/a.txt")
-    check(re.fullmatch(r"docs/a\.txt: file, 24 bytes, inode (\d+)\n", out), "stat", out)
+    check(re.fullmatch(r"docs/a\.txt: file, 24 bytes, inode (\d+), changed [-\d :]+\n", out), "stat", out)
     out = m.run("stat docs")
-    check(re.fullmatch(rf"docs: directory, 2 entries, inode {len(files) + INITRD_DIRS + 2}\n", out), "stat of a directory", out)
+    check(re.fullmatch(rf"docs: directory, 2 entries, inode {len(files) + INITRD_DIRS + 2}, changed [-\d :]+\n", out), "stat of a directory", out)
     # Every open mints a handle in the fs server's table to pass back; it
     # must let go of its copy (it has 32 slots).
     for _ in range(40):
@@ -140,7 +142,8 @@ def test_fs_confinement(m, st):
     ro = int(f[1])
     m.run(f"cd +{ro}")
     check(m.run("cat docs/a.txt") == "hello world\nsecond line\n", "a read-only handle reads")
-    for cmd, err in (("echo x > docs/b", ">: docs/b"), ("mkdir new", "mkdir: new"), ("rm docs/a.txt", "rm: docs/a.txt")):
+    for cmd, err in (("echo x > docs/b", ">: docs/b"), ("mkdir new", "mkdir: new"), ("rm docs/a.txt", "rm: docs/a.txt"),
+                     ("mv docs/a.txt docs/b", "mv: docs/a.txt")):
         out = m.run(cmd)
         check(out == err + ": E_PERM\n", f"{cmd!r} through a read-only handle wasn't refused", out)
     m.run("cd docs")  # opened through the read-only handle: read-only too
@@ -151,6 +154,71 @@ def test_fs_confinement(m, st):
     m.run("cd /")
     m.run(f"close {ro}")
     check(m.run("cat docs/a.txt") == "hello world\nsecond line\n", "nothing was written")
+
+
+WHEN = r"(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)"
+
+
+def when(f, at=1):
+    """Seconds since 1970 of the `WHEN` groups starting at group `at`."""
+    return calendar.timegm(tuple(int(f[at + i]) for i in range(6)))
+
+
+def test_fs_rename_and_times(m, st):
+    """`mv`: a file renamed, moved into a directory and back out (one path
+    from the current directory, one from the root), and over another file,
+    which it replaces; a directory moved with what is in it; and what it
+    refuses. `stat` and `ls -l` say when each node last changed, the
+    CMOS clock's time: a file's when it was written, not when it moved, a
+    directory's when an entry came or went. The times survive an fs
+    server restart."""
+    out = m.run("stat docs/a.txt")
+    f = re.fullmatch(rf"docs/a\.txt: file, 24 bytes, inode \d+, changed {WHEN}\n", out)
+    check(f and abs(when(f) - time.time()) < 600, "stat: when the file changed, by the CMOS clock", out)
+    start = m.run("ls docs")
+    out = m.run("ls -l docs")
+    check(re.search(rf"(?m)^\s+24  {WHEN}  a\.txt$", out), "ls -l", out)
+    m.run("echo moving > docs/n1")
+    m.run("mkdir docs/d")
+    written = m.run("stat docs/n1").split("changed ")[1]
+    time.sleep(1.1)  # so a time stamped by a move differs
+    m.run("mv docs/n1 docs/n2")
+    out = m.run("ls docs")
+    check(re.search(r"(?m)^\s+7  n2$", out) and " n1\n" not in out, "mv renamed it", out)
+    check(m.run("cat docs/n2") == "moving\n", "the renamed file's contents")
+    m.run("mv docs/n2 docs/d/n3")
+    check(m.run("ls docs/d").endswith(" n3\n") and "n2" not in m.run("ls docs"), "mv moved it into a directory")
+    # One path from the current directory, one from the root.
+    m.run("cd docs")
+    out = m.run("mv d/n3 /docs/n4")
+    m.run("cd /")
+    check(out == "" and m.run("cat docs/n4") == "moving\n", "mv from the current directory to the root's path", out)
+    check(m.run("stat docs/n4").split("changed ")[1] == written, "a move doesn't change the file's time")
+    d = re.search(WHEN, m.run("stat docs"))
+    check(d and when(d) > when(re.search(WHEN, written)), "the directory's time is the move's")
+    # Over another file, which goes.
+    m.run("echo old > docs/x")
+    check(m.run("mv docs/n4 docs/x") == "" and m.run("cat docs/x") == "moving\n", "mv over a file replaces it")
+    for cmd, want in (
+        ("mv docs docs/d/in", "mv: docs: E_INVAL"),
+        ("mv docs/x docs/d", "mv: docs/x: E_EXIST"),
+        ("mv docs/d docs/x", "mv: docs/d: E_EXIST"),
+        ("mv docs/none docs/y", "mv: docs/none: E_NOENT"),
+        ("mv docs/x docs/a.txt/y", "mv: docs/x: E_NOENT"),
+        ("mv docs/x", "usage: mv <path> <new path>"),
+    ):
+        out = m.run(cmd)
+        check(out == want + "\n", f"{cmd!r} printed {out!r}, expected {want!r}")
+    # A directory, with what is in it.
+    m.run("mv docs/x docs/d/x")
+    m.run("mv docs/d e")
+    check(m.run("cat e/x") == "moving\n" and "d/" not in m.run("ls docs"), "a directory moved with its file")
+    before = m.run("ls -l docs") + m.run("ls -l e") + m.run("stat e")
+    fs_crash(m)
+    check(m.run("ls -l docs") + m.run("ls -l e") + m.run("stat e") == before, "the times after an fs restart", before)
+    m.run("rm e/x")
+    m.run("rm e")
+    check(m.run("ls docs") == start, "left as it was")
 
 
 def test_fs_restart(m, st):

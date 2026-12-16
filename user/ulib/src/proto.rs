@@ -795,6 +795,18 @@ pub mod fs {
     pub fn unlink(dir: u64, path: &str) -> Result<()> {
         ask(dir, UNLINK, &[], path.as_bytes()).map(|_| ())
     }
+    /// Rename or move `from` to `to`, both below directory `dir` (see
+    /// `RENAME`).
+    pub fn rename(dir: u64, from: &str, to: &str) -> Result<()> {
+        let (f, t) = (from.as_bytes(), to.as_bytes());
+        if f.len() + 1 + t.len() > MSG_DATA || f.contains(&0) || t.contains(&0) {
+            return Err(Error::new(E_INVAL));
+        }
+        let mut buf = [0u8; MSG_DATA];
+        buf[..f.len()].copy_from_slice(f);
+        buf[f.len() + 1..f.len() + 1 + t.len()].copy_from_slice(t);
+        ask(dir, RENAME, &[], &buf[..f.len() + 1 + t.len()]).map(|_| ())
+    }
     /// Line `i` of the volume's report.
     pub fn info(h: u64, i: u64) -> Result<Text> {
         line(h, INFO, i, MS)

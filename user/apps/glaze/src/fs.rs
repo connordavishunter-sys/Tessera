@@ -82,14 +82,52 @@ pub(crate) fn cat_file(path: &str) {
     handle_close(h);
 }
 
-pub(crate) fn ls(path: &str) {
+/// A node's time (`Stat::mtime`, ns since 1970) as `2026-12-16 11:43:53`
+/// (UTC), or `-` if it isn't known.
+pub(crate) struct When(pub u64);
+
+impl core::fmt::Display for When {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.0 == 0 {
+            return f.pad("-");
+        }
+        let c = calendar::Civil::from_secs((self.0 / 1_000_000_000) as i64);
+        let mut b = [0u8; 24];
+        let mut w = Buf { b: &mut b, n: 0 };
+        let _ = core::fmt::Write::write_fmt(
+            &mut w,
+            format_args!("{}-{:02}-{:02} {:02}:{:02}:{:02}", c.year, c.month, c.day, c.hour, c.minute, c.second),
+        );
+        let n = w.n;
+        f.pad(core::str::from_utf8(&b[..n]).unwrap_or("?"))
+    }
+}
+
+/// One line of `ls`: the size (or `dir`), with `long` the time, and the
+/// name.
+fn ls_line(st: &Stat, name: &str, long: bool) {
+    let dir = st.kind == abi::fs::KIND_DIR;
+    if dir {
+        print!("{:>8}  ", "dir");
+    } else {
+        print!("{:>8}  ", st.size);
+    }
+    if long {
+        print!("{:<19}  ", When(st.mtime));
+    }
+    println!("{}{}", name, if dir { "/" } else { "" });
+}
+
+/// `ls [-l] [path]`: a directory's entries (or a file), with `long` when
+/// each last changed.
+pub(crate) fn ls(path: &str, long: bool) {
     let (h, opened) = if path.is_empty() {
         (cwd(), false)
     } else {
         match open(path, false, 0) {
             Ok((h, st)) if st.kind == abi::fs::KIND_DIR => (h, true),
             Ok((h, st)) => {
-                println!("{:>8}  {}", st.size, path);
+                ls_line(&st, path, long);
                 handle_close(h);
                 return;
             }
@@ -98,13 +136,7 @@ pub(crate) fn ls(path: &str) {
     };
     for i in 0.. {
         match proto::fs::list(h, i) {
-            Ok((st, name)) => {
-                if st.kind == abi::fs::KIND_DIR {
-                    println!("{:>8}  {}/", "dir", name);
-                } else {
-                    println!("{:>8}  {}", st.size, name);
-                }
-            }
+            Ok((st, name)) => ls_line(&st, name.as_str(), long),
             Err(e) if e.code == E_NOENT => break,
             Err(e) => {
                 fs_err("ls", path, e);
@@ -124,7 +156,7 @@ pub(crate) fn stat(path: &str) {
             handle_close(f);
             let dir = st.kind == abi::fs::KIND_DIR;
             let (kind, unit) = if dir { ("directory", "entries") } else { ("file", "bytes") };
-            println!("{}: {}, {} {}, inode {}", if path.is_empty() { "." } else { path }, kind, st.size, unit, st.ino);
+            println!("{}: {}, {} {}, inode {}, changed {}", if path.is_empty() { "." } else { path }, kind, st.size, unit, st.ino, When(st.mtime));
         }
         Err(e) => fs_err("stat", path, e),
     }
@@ -186,6 +218,48 @@ pub(crate) fn rm(path: &str) {
     let (h, rest) = resolve(path);
     if let Err(e) = proto::fs::unlink(h, rest) {
         fs_err("rm", path, e);
+    }
+}
+
+/// `path` from the root: as it is if it starts with `/`, else after the
+/// current directory's path (if that is one: not after `cd +slot`).
+fn absolute<'a>(path: &'a str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+    if path.starts_with('/') {
+        return Some(path);
+    }
+    let cwd = cwd_path();
+    if !cwd.is_empty() && !cwd.starts_with('/') {
+        return None;
+    }
+    let mut w = Buf { b: buf, n: 0 };
+    core::fmt::Write::write_fmt(&mut w, format_args!("{}/{}", cwd, path)).ok()?;
+    let n = w.n;
+    core::str::from_utf8(&buf[..n]).ok()
+}
+
+/// `mv from to`: rename or move a file or directory, in one step, on the
+/// volume both are on (a file at `to` is replaced).
+pub(crate) fn mv(from: &str, to: &str) {
+    let (fh, f) = resolve(from);
+    let (th, t) = resolve(to);
+    let r = if fh == th {
+        proto::fs::rename(fh, f, t)
+    } else {
+        // One relative and one from the root: both from the root.
+        let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
+        match (absolute(from, &mut a), absolute(to, &mut b)) {
+            (Some(af), Some(at)) => {
+                let ((fh, f), (th, t)) = (resolve(af), resolve(at));
+                if fh != th {
+                    return println!("mv: {} and {} are on different volumes (cp, then rm)", from, to);
+                }
+                proto::fs::rename(fh, f, t)
+            }
+            _ => Err(proto::Error::new(E_INVAL)),
+        }
+    };
+    if let Err(e) = r {
+        fs_err("mv", from, e);
     }
 }
 

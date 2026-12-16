@@ -63,9 +63,12 @@ fn mounted(d: &mut MemDisk) -> Box<Volume> {
     v
 }
 
-/// Everything visible: (path, kind, contents), depth first.
-fn dump(v: &mut Volume, d: &mut MemDisk) -> Vec<(String, u8, Vec<u8>)> {
-    fn walk(v: &mut Volume, d: &mut MemDisk, dir: u32, prefix: &str, out: &mut Vec<(String, u8, Vec<u8>)>) {
+type Dump = Vec<(String, u8, u64, Vec<u8>)>;
+
+/// Everything visible: (path, kind, time, contents), depth first, after
+/// the root's.
+fn dump(v: &mut Volume, d: &mut MemDisk) -> Dump {
+    fn walk(v: &mut Volume, d: &mut MemDisk, dir: u32, prefix: &str, out: &mut Dump) {
         for i in 0.. {
             let Ok((name, st)) = v.entry(dir, i) else { break };
             let path = format!("{prefix}/{}", String::from_utf8_lossy(name));
@@ -74,13 +77,13 @@ fn dump(v: &mut Volume, d: &mut MemDisk) -> Vec<(String, u8, Vec<u8>)> {
                 data = vec![0; st.size as usize];
                 assert_eq!(v.read(d, st.ino, 0, &mut data), Ok(st.size as usize));
             }
-            out.push((path.clone(), st.kind, data));
+            out.push((path.clone(), st.kind, st.mtime, data));
             if st.kind == KIND_DIR {
                 walk(v, d, st.ino, &path, out);
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = vec![(String::from("/"), KIND_DIR, v.stat(ROOT).unwrap().mtime, Vec::new())];
     walk(v, d, ROOT, "", &mut out);
     out
 }
@@ -399,6 +402,7 @@ enum Op {
     Write(&'static str, u64, usize, u8),
     Trunc(&'static str, u64),
     Unlink(&'static str),
+    Rename(&'static str, &'static str),
     Checkpoint,
 }
 
@@ -422,6 +426,12 @@ fn run_op(v: &mut Volume, d: &mut MemDisk, op: Op) -> Result<(), u64> {
             let f = v.walk(ROOT, path.as_bytes())?;
             v.unlink(d, f)
         }
+        Op::Rename(from, to) => {
+            let f = v.walk(ROOT, from.as_bytes())?;
+            let (dir, name) = split(to);
+            let parent = v.walk(ROOT, dir.as_bytes())?;
+            v.rename(d, f, parent, name.as_bytes())
+        }
         Op::Checkpoint => v.checkpoint(d),
     }
 }
@@ -441,8 +451,18 @@ fn workload() -> Vec<Op> {
             ops.push(Mk("dir/t", KIND_FILE));
             ops.push(Write("dir/t", 1000, 3, b'0' + i % 10));
         }
+        if i % 8 == 2 {
+            // Replaced by a file moved over it, then made again.
+            ops.push(Rename("dir/t", "b"));
+            ops.push(Mk("dir/t", KIND_FILE));
+        }
         if i % 4 == 3 {
             ops.push(Unlink("dir/t"));
+        }
+        if i % 5 == 4 {
+            // Moved into the directory and back, renamed on the way.
+            ops.push(Rename("b", "dir/moved"));
+            ops.push(Rename("dir/moved", "b"));
         }
         if i % 13 == 6 {
             ops.push(Checkpoint);
@@ -464,7 +484,8 @@ fn crash_run(budget: Option<u64>, limit: usize) -> (MemDisk, Box<Volume>, usize)
     let mut v = mounted(&mut d);
     d.budget = budget;
     let mut ok = 0;
-    for op in workload().into_iter().take(limit) {
+    for (k, op) in workload().into_iter().take(limit).enumerate() {
+        v.set_time(1_000_000_000 * (k as u64 + 1));
         match run_op(&mut v, &mut d, op) {
             Ok(()) => ok += 1,
             Err(e) => {
@@ -680,7 +701,7 @@ fn checkpoint_blocks_are_checked() {
         bad.b[b][BLOCK - 1] ^= 1;
         assert_eq!(volume().mount(&mut bad), Err(abi::E_IO), "block {b} corrupted");
     }
-    assert_eq!(dump(&mut mounted(&mut d), &mut d).len(), 40);
+    assert_eq!(dump(&mut mounted(&mut d), &mut d).len(), 41);
 }
 
 #[test]
@@ -711,4 +732,88 @@ fn the_cleaner_moves_indirect_blocks() {
     assert_eq!(contents(&mut v, &mut d, big), &data[..95 * BLOCK]);
     let mut v = mounted(&mut d);
     assert_eq!(contents(&mut v, &mut d, big), &data[..95 * BLOCK]);
+}
+
+#[test]
+fn rename() {
+    let mut d = MemDisk::segs(64);
+    let mut v = mounted(&mut d);
+    let docs = v.create(&mut d, ROOT, b"docs", KIND_DIR).unwrap();
+    let sub = v.create(&mut d, docs, b"sub", KIND_DIR).unwrap();
+    let a = v.create(&mut d, ROOT, b"a", KIND_FILE).unwrap();
+    v.write(&mut d, a, 0, b"alpha").unwrap();
+    // Renamed in place: the same node, under the new name only.
+    v.rename(&mut d, a, ROOT, b"b").unwrap();
+    assert_eq!((v.walk(ROOT, b"b"), v.walk(ROOT, b"a")), (Ok(a), Err(E_NOENT)));
+    // Moved into a directory made after it.
+    v.rename(&mut d, a, sub, b"c").unwrap();
+    assert_eq!(v.walk(ROOT, b"docs/sub/c"), Ok(a));
+    assert_eq!(contents(&mut v, &mut d, a), b"alpha");
+    assert_eq!((v.stat(sub).unwrap().size, v.stat(ROOT).unwrap().size), (1, 1));
+    // Over a file: that one is gone.
+    let x = v.create(&mut d, docs, b"x", KIND_FILE).unwrap();
+    v.write(&mut d, x, 0, &[7; 9000]).unwrap();
+    let live = v.info().live;
+    v.rename(&mut d, a, docs, b"x").unwrap();
+    assert_eq!((v.walk(ROOT, b"docs/x"), v.stat(x)), (Ok(a), Err(E_NOENT)));
+    assert!(v.info().live < live, "the replaced file's blocks died");
+    // Not over a directory, nor a directory over a file.
+    let e = v.create(&mut d, ROOT, b"e", KIND_DIR).unwrap();
+    assert_eq!(v.rename(&mut d, a, ROOT, b"e"), Err(E_EXIST));
+    assert_eq!(v.rename(&mut d, e, docs, b"x"), Err(E_EXIST));
+    // A directory not below itself, the root not at all, names checked.
+    assert_eq!(v.rename(&mut d, docs, sub, b"loop"), Err(E_INVAL));
+    assert_eq!(v.rename(&mut d, docs, docs, b"loop"), Err(E_INVAL));
+    assert_eq!(v.rename(&mut d, ROOT, docs, b"r"), Err(E_INVAL));
+    assert_eq!(v.rename(&mut d, a, ROOT, b".."), Err(E_INVAL));
+    assert_eq!(v.rename(&mut d, a, a, b"y"), Err(E_INVAL), "into a file");
+    assert_eq!(v.rename(&mut d, a, docs, b"x"), Ok(()), "to itself: nothing");
+    // A directory moves with what is in it, below one made after it.
+    v.rename(&mut d, docs, e, b"docs2").unwrap();
+    assert_eq!(v.walk(ROOT, b"e/docs2/sub"), Ok(sub));
+    assert_eq!(v.walk(ROOT, b"e/docs2/x"), Ok(a));
+    // All of it, after a roll-forward and after a checkpoint.
+    let now = dump(&mut v, &mut d);
+    assert_eq!(dump(&mut mounted(&mut d), &mut d), now);
+    v.checkpoint(&mut d).unwrap();
+    assert_eq!(dump(&mut mounted(&mut d), &mut d), now);
+    assert_eq!(v.audit(&mut d), Ok(()));
+}
+
+#[test]
+fn times() {
+    let mut d = MemDisk::segs(64);
+    let mut v = mounted(&mut d);
+    let t = |v: &Volume, ino| v.stat(ino).unwrap().mtime;
+    assert_eq!(t(&v, ROOT), 0, "a new volume's root: not known");
+    v.set_time(100);
+    let dir = v.create(&mut d, ROOT, b"dir", KIND_DIR).unwrap();
+    assert_eq!((t(&v, dir), t(&v, ROOT)), (100, 100), "made, and an entry in the root");
+    v.set_time(200);
+    let f = v.create(&mut d, dir, b"f", KIND_FILE).unwrap();
+    assert_eq!((t(&v, f), t(&v, dir), t(&v, ROOT)), (200, 200, 100), "only its own directory");
+    v.set_time(300);
+    v.write(&mut d, f, 0, b"x").unwrap();
+    assert_eq!((t(&v, f), t(&v, dir)), (300, 200), "written: the file, not its directory");
+    v.set_time(400);
+    v.truncate(&mut d, f, 0).unwrap();
+    assert_eq!(t(&v, f), 400);
+    v.set_time(500);
+    v.rename(&mut d, f, ROOT, b"g").unwrap();
+    assert_eq!((t(&v, f), t(&v, dir), t(&v, ROOT)), (400, 500, 500), "moved: both directories, not the file");
+    v.set_time(600);
+    v.unlink(&mut d, f).unwrap();
+    assert_eq!((t(&v, dir), t(&v, ROOT)), (500, 600));
+    v.set_time(700);
+    let mut big = vec![1u8; 200_000];
+    big[0] = 2;
+    let h = v.create(&mut d, dir, b"big", KIND_FILE).unwrap();
+    v.write(&mut d, h, 0, &big).unwrap();
+    // They survive a roll-forward, a checkpoint and the cleaner.
+    let before = dump(&mut v, &mut d);
+    assert_eq!(dump(&mut mounted(&mut d), &mut d), before);
+    v.checkpoint(&mut d).unwrap();
+    v.compact(&mut d).unwrap();
+    assert_eq!(dump(&mut mounted(&mut d), &mut d), before);
+    assert_eq!(t(&mounted(&mut d), ROOT), 600);
 }

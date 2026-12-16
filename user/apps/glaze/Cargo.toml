@@ -14,6 +14,7 @@ bench = false
 hw.workspace = true
 abi.workspace = true
 ulib.workspace = true
+calendar.workspace = true
 
 [build-dependencies]
 build-support.workspace = true
