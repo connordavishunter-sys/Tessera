@@ -94,6 +94,7 @@ SUITE = [
     gui.test_controls,
     gui.test_taskbar,
     gui.test_desktop,
+    gui.test_terminal,
     drivers.test_usb_poke,
     acpi.test_acpi,
     acpi.test_acpi_sci,

@@ -1,6 +1,8 @@
 # The apps the shell's start menu and desktop show (user/apps/shell).
-# name   program  arguments
+# name     program     arguments
 #
-# Each gets the display server (arg1) and the root directory (arg2).
-Fonts    fonts    200 80
-Demo     demo     320 200 420 160
+# Each gets the display server (arg1) and the root directory (arg2);
+# `-s` before the program lets it start programs of its own.
+Terminal   -s term     80 24 120 60
+Fonts      fonts       200 80
+Demo       demo        320 200 420 160

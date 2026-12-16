@@ -55,7 +55,8 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
      are. Done.
   3. a start menu (the apps, and power off) and icons on the desktop,
      double-clicked to start their apps. Done.
-- **G6. A terminal running glaze** (step 15).
+- **G6. A terminal running glaze** (step 15). Done: `term`, its console a text
+  grid (`gfx::grid`) served on its window's endpoint.
 
 Then: virtio-gpu and virtio-input (steps 10 and 11), limits (step 7) as
 the GUI runs into them, threads (step 8), lifecycle cleanup (step 9).

@@ -75,7 +75,8 @@ make            # builds the ESP in build/esp: the loader, kernel and boot progr
 make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet), serial log here
                 # the GUI: in glaze, `display on`, then
                 # `start -s +display +fs +time +acpi shell` (the desktop: icons,
-                # the taskbar and the start menu, which starts the apps)
+                # the taskbar and the start menu, which starts the apps:
+                # Terminal is glaze in a window)
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
                 # both give QEMU a virtio disk, build/disk.img, made once and kept:
                 # /disk lives there (rm it for a fresh one; DISK=... for another)
@@ -154,7 +155,7 @@ and the programs use:
 | --- | --- |
 | Running in QEMU | guest memory, KVM, the CPU model (the accelerator's default, `max`, or one you name), `make run` without a window |
 | Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme, rng, vblk; the disk fs comes with either disk driver); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
-| File system | the ramdisk's size (2 to 6 MiB, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
+| File system | the ramdisk's size (2 to 16 MiB, 12 by default, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
 | Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
 
 The kernel starts only the boot programs the configuration keeps, and
@@ -474,6 +475,12 @@ the start button opens the menu (which takes no keyboard) and a press on
 the desktop, on another program's window or on the start button closes
 it; a line of the menu starts its app, and the shell says when it ends;
 "Power off", through an ACPI handle without the right, is refused.
+`terminal` starts the terminal from its icon and checks its grid against
+`gfxref`'s for the same bytes: glaze's banner and prompt, then what is
+typed in the window and printed back (`cat etc/apps`, `run hello hi`:
+its glaze may spawn), glaze restarted by the kernel after `exit`, and
+the same lines after the window is maximized and put back; its close
+button ends its glaze too.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -520,8 +527,8 @@ files, that `..` is refused and a copy of the root without `WRITE` (and
 everything opened through it) can't write, that handles from before an fs
 restart still work after it, that a restart rolls forward exactly the
 chunks since the checkpoint, that 9000 overwrites go round the ramdisk
-many times on checkpoints alone, that a 700 KiB file and its copy (more
-than the old limit for all files) go in and out in 256 KiB calls, that deleting
+many times on checkpoints alone, that a 1 MB file and its copy (twice the
+old limit for all files) go in and out in 256 KiB calls, that deleting
 every other small file leaves segments `fs compact` cleans, that a big
 read refuses a missing, read-only or too small buffer, that glaze can read
 but not write the ramdisk or take its storage, that the volume outlives a
@@ -823,7 +830,7 @@ user/        user space, a crate per program
     rng/         the virtio entropy device, on ulib-virtio
     vblk/        the virtio block device, on ulib-virtio and ulib-disk
   services/      the boot programs that serve the rest
-    ramdisk/     memory as a block device (6 MiB by default), its storage shared with fs
+    ramdisk/     memory as a block device (12 MiB by default), its storage shared with fs
     fs/          the fs server: storage::fs over the fs protocol, its log on the ramdisk; also
                  the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
     names/       the name server
@@ -846,6 +853,8 @@ user/        user space, a crate per program
     hello/       the test program, for run and start
     demo/        a display client: a surface in shared memory, still or animated
     fonts/       the toolkit's first program: gfx's sample scene in a window
+    shell/       the desktop: icons, the taskbar, the start menu
+    term/        the terminal: a glaze of its own, its console a text grid in a window
 initrd/      files for the initial ramdisk besides the programs: etc/init
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
 third_party/fonts/ Inter 4.1 and JetBrains Mono 2.304 (OFL), unchanged (see README.md there)
@@ -1690,9 +1699,31 @@ share its display handle), and the menu closes; the shell closes it
 itself for a press on its desktop or taskbar, and the start button
 toggles it. The shell starts an app itself (glaze's `start -s` lets it
 spawn), with its output as the app's console, the display server as
-`arg1` and the root as `arg2`, and says when it ends. "Power off" asks
+`arg1` and the root as `arg2`, and says when it ends; an app whose line
+has `-s` before its program may spawn too (the terminal). "Power off" asks
 the ACPI server, through the handle glaze passed it (glaze's may be
 passed on, for this).
+
+**The terminal.** `term` (Terminal on the desktop; `term [<cols> <rows>
+[<x> <y>]] [clay|ember]`, 80x24 by default) is glaze in a window. Its
+window's endpoint serves the console protocol as well as hearing from
+the display server (`App::serve`: calls come as `Event::Call`), and it
+starts a glaze of its own with a handle to it as glaze's `console`, the
+root as `fs` and the display server as `display`, restartable: `exit`
+or a crash and the kernel starts it again, the window's close button
+ends it. What glaze and the programs it runs print (`WRITE`, `CLEAR`)
+goes into a text grid (`gfx::grid`), which takes the same bytes as the
+console (its escapes for colour, clearing and home), drawn in JetBrains
+Mono at 14 px, the cursor a block in the accent colour (an outline
+without the keyboard); only the rows that changed are drawn, at most a
+frame at a time. Keys typed in the window answer glaze's `READ`s, held
+until it asks, through the US keymap the USB keyboard driver uses (now
+in `abi::keymap`), with the same repeat (half a second, then 30 a
+second, on a tick the toolkit gives an app that asks: `set_tick`). 500
+lines that scroll off the top are kept, and the wheel scrolls back
+through them; a key brings the view back down. Resized, the grid takes
+as many cells as fit, the cursor's line kept on the screen (lines are
+not wrapped again).
 
 **Toolkit.** GUI programs draw with `gfx` (`lib/gfx`): a canvas that is
 a tiny-skia pixmap (anti-aliased shapes: rounded rectangles, outlines),
@@ -1779,7 +1810,7 @@ how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
 **Files.** The file system is two servers. The `ramdisk` holds
-6 MiB of memory, six memory objects of 1 MiB, starting out with the
+12 MiB of memory, twelve memory objects of 1 MiB, starting out with the
 initial ramdisk's volume (see Spawning tasks), and serves it over the
 block protocol: glaze may read it a 128-byte piece at a time. The `fs`
 server serves the fs protocol. It asks the ramdisk for handles
@@ -1992,7 +2023,7 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   the disk has a kiln data partition (the test disk does; the laptop's
   doesn't, and making one there is the next step on real hardware). Each
   volume: at most 4096 nodes and 4 GiB of device, files up to 4 GiB; the
-  ramdisk's 6 MiB fills at about 4 MB of files (0.7 MB of them the fonts), as some segments are
+  ramdisk's 12 MiB fills at about 8 MB of files (4 MB of them the programs and fonts), as some segments are
   kept back for the cleaner and it can't pack a volume tight; names up
   to 48 printable ASCII characters; no rename, links, timestamps or
   permissions beyond the handle's rights. A write of more than 15 blocks

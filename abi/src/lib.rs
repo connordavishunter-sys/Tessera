@@ -10,6 +10,7 @@ pub mod config {
     include!(concat!(env!("OUT_DIR"), "/config.rs"));
 }
 pub mod fs;
+pub mod keymap;
 pub mod pci;
 pub mod proto;
 

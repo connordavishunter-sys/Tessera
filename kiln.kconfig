@@ -132,15 +132,17 @@ menu "File system"
 
 config RAMDISK_MIB
     int "Ramdisk size (MiB)"
-    range 2 6
-    default 6
+    range 2 16
+    default 12
     help
       The ramdisk's memory, in 1 MiB memory objects, which the volume
       in it fills to about two thirds (the rest is kept for the
       cleaner). The initial ramdisk image is made for this size, and
-      holds the programs and the toolkit's fonts (about 0.7 MiB). At
-      most 6: the fs server maps every object, and a task holds at
-      most 8 mappings (one more is for the buffers cp and fill lend).
+      holds the programs (the GUI's, with their drawing, about 0.6 MiB
+      each) and the toolkit's fonts (about 0.7 MiB): about 4 MiB in all.
+      At most 16: the fs server maps every object, within the 32
+      mappings a task may hold (MEM_MAPS), with room for the buffers
+      cp and fill lend.
 
 config FS_CACHE_BLOCKS
     int "Volume block cache (4 KiB blocks)"

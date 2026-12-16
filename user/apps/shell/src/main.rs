@@ -51,6 +51,8 @@ struct App {
     name: String,
     prog: String,
     args: String,
+    /// It may start programs itself (`-s` before the program).
+    may_spawn: bool,
 }
 
 /// One of my surfaces: its window at the display server, what I draw on,
@@ -173,7 +175,8 @@ fn read_file(dir: u64, path: &str) -> Result<Vec<u8>, u64> {
     Ok(data)
 }
 
-/// `/etc/apps`: a line for each app, its name, program and arguments.
+/// `/etc/apps`: a line for each app, its name, program (after `-s` if it
+/// may start programs itself) and arguments.
 fn read_apps(root: u64) -> Vec<App> {
     let Ok(text) = read_file(root, "etc/apps") else { return Vec::new() };
     let text = core::str::from_utf8(&text).unwrap_or("");
@@ -181,12 +184,16 @@ fn read_apps(root: u64) -> Vec<App> {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         // The name and the program are words; the rest are the arguments.
         let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let rest = rest.trim_start();
+        let mut rest = rest.trim_start();
+        let may_spawn = rest.starts_with("-s ");
+        if may_spawn {
+            rest = rest[3..].trim_start();
+        }
         let (prog, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         if prog.is_empty() {
             continue;
         }
-        apps.push(App { name: String::from(name), prog: String::from(prog), args: String::from(args.trim()) });
+        apps.push(App { name: String::from(name), prog: String::from(prog), args: String::from(args.trim()), may_spawn });
     }
     apps
 }
@@ -331,6 +338,9 @@ impl Shell {
             Err(e) => return println!("shell: {}: {}", app.name, err_name(e)),
         };
         let mut a = spawn_args(&image, &app.prog, app.args.as_bytes());
+        if app.may_spawn {
+            a.flags |= SPAWN_MAY_SPAWN;
+        }
         let out = handle_dup(console::output(), R_CALL | R_GRANT);
         let given = [(0, "self"), (if is_err(out) { 0 } else { out }, "console"), (self.disp, "arg1"), (self.root, "arg2")];
         for (k, (h, name)) in given.into_iter().enumerate() {

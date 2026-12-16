@@ -58,6 +58,11 @@ impl Font {
         }
     }
 
+    /// How far the pen moves for `c` at `px`.
+    pub fn advance(&self, c: char, px: f32) -> f32 {
+        self.font.metrics(c, px).advance_width
+    }
+
     /// How wide `s` is at `px`.
     pub fn measure(&self, px: f32, s: &str) -> f32 {
         let mut w = 0.0;

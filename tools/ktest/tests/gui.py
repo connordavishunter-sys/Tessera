@@ -583,7 +583,7 @@ START_X = BAR_PAD + 20
 # around the columns.
 MENU_W, ITEM_H, MENU_PAD, MENU_SEP = 240, 36, 8, 9
 CELL_W, CELL_H, DESK_PAD = 96, 100, 16
-APPS = ("Fonts", "Demo")  # initrd/etc/apps
+APPS = ("Terminal", "Fonts", "Demo")  # initrd/etc/apps
 
 
 def bar_button(w, h, n, i):
@@ -808,12 +808,12 @@ def test_desktop(m, st):
     since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
     check_icons("-", "the desktop's icons")
     # A click selects an icon; a double click starts its app.
-    click(*icon(0))
-    check_icons(0, "an icon selected")
     click(*icon(1))
-    check_icons(1, "another icon selected")
+    check_icons(1, "an icon selected")
+    click(*icon(2))
+    check_icons(2, "another icon selected")
     time.sleep(0.6)  # not a double click with the last
-    _, f, _ = expect_after(lambda: (click(*icon(0), away=False), click(*icon(0))),
+    _, f, _ = expect_after(lambda: (click(*icon(1), away=False), click(*icon(1))),
                            r"shell: started Fonts\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: 'Fonts' focused\n")
     sid = int(f[1])
     wait_info(m, "fonts focused", lambda i: i["focus"] == sid)
@@ -835,12 +835,12 @@ def test_desktop(m, st):
     expect_after(lambda: click(x, 80 + y), r"fonts: closed\n", r"shell: Fonts ended\n")
     # A line of the menu starts its app.
     open_menu()
-    at(*item(0))
+    at(*item(1))
     time.sleep(0.2)
-    rw, rh, ref = gfxref("menu", 0, *APPS)
+    rw, rh, ref = gfxref("menu", 1, *APPS)
     compare_at(st, BAR_PAD, menu_y, rw, rh, ref, "the start menu, its first line under the pointer",
-               skip=lambda x, y: (BAR_PAD + x, menu_y + y) in ((xx, yy) for xx in range(item(0)[0], item(0)[0] + 11) for yy in range(item(0)[1], item(0)[1] + 17)))
-    _, f, _ = expect_after(lambda: click(*item(0)), r"shell: menu closed\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: started Fonts\n")
+               skip=lambda x, y: (BAR_PAD + x, menu_y + y) in ((xx, yy) for xx in range(item(1)[0], item(1)[0] + 11) for yy in range(item(1)[1], item(1)[1] + 17)))
+    _, f, _ = expect_after(lambda: click(*item(1)), r"shell: menu closed\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: started Fonts\n")
     expect_after(lambda: click(x, 80 + y), r"shell: Fonts ended\n")
     # Power off: asked of the ACPI server, which refuses this handle.
     open_menu()
@@ -850,3 +850,110 @@ def test_desktop(m, st):
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the desktop")
+
+
+GLAZE_BANNER = (b"\x1b[1;36mkiln\x1b[0m - a tiny x86_64 microkernel (UEFI), shell: glaze\n"
+                b"Type 'help' for a list of commands.\n\n")
+GLAZE_PROMPT = b"\x1b[1;32mkiln\x1b[0m> "
+TERM_X, TERM_Y, TERM_COLS, TERM_ROWS = 120, 60, 80, 24  # initrd/etc/apps
+TERM_PAD = 8  # gfx::grid::PAD
+
+
+def type_text(st, text):
+    """Type `text` on the USB keyboard."""
+    names = {" ": "spc", "-": "minus", ".": "dot", "/": "slash", "\n": "ret"}
+    sendkeys(st, " ".join(names.get(c, f"shift-{c.lower()}" if c.isupper() else c) for c in text))
+
+
+def test_terminal(m, st):
+    """The terminal, `term`, started from its desktop icon (`-s` in
+    /etc/apps: it may start programs). It runs a glaze of its own whose
+    console is the terminal's window: the banner and prompt, then what is
+    typed in the window (echoed by glaze, through the same keymap as the
+    USB keyboard's) and what its commands print, here `cat etc/apps` from
+    the root it was given, are drawn as the host draws the same bytes.
+    `exit` ends that glaze and the kernel starts it again. Maximized, the
+    grid has more columns and rows, and put back it has its old ones and
+    the same lines. The close button ends the terminal and its glaze."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y, away=True):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        if away:
+            at(w - 1, h - 1)
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    shown = bytearray(GLAZE_BANNER + GLAZE_PROMPT)
+    skip_rows = []  # rows whose text the test can't know
+
+    def check_grid(what, x=TERM_X, y=TERM_Y, focused=True):
+        """The grid on the screen against the host's, after `shown`."""
+        path = "build/test-sample-term.bin"
+        open(path, "wb").write(bytes(shown))
+        rw, rh, ref = gfxref("term", "clay", "focused" if focused else "-", TERM_COLS, TERM_ROWS, path)
+        x0, y0 = x + TERM_PAD, y + TITLE_H + TERM_PAD
+        ch = rh // TERM_ROWS
+        skip = lambda x, y: y // ch in skip_rows
+        for _ in range(30):  # until glaze has said it all
+            _, _, px = shot(st)
+            if all(px(x0 + x, y0 + y) == ref(x, y) for y in range(0, rh, 3) for x in range(0, rw, 2) if not skip(x, y)):
+                break
+            time.sleep(0.1)
+        compare_at(st, x0, y0, rw, rh, ref, what, skip)
+        return rw
+
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    tasks = m.run("ps").count(" glaze ")
+    _, f = expect_after(lambda: (click(DESK_PAD + CELL_W // 2, DESK_PAD + 30, away=False), click(DESK_PAD + CELL_W // 2, DESK_PAD + 30)),
+                        r"shell: started Terminal\n",
+                        rf"term: surface (\d+), {TERM_COLS}x{TERM_ROWS} cells at {TERM_X},{TERM_Y} \(clay\), glaze started\n", timeout=10)
+    sid = int(f[1])
+    wait_info(m, "the terminal focused", lambda i: i["focus"] == sid)
+    check(m.run("ps").count(" glaze ") == tasks + 1, "a second glaze", m.run("ps"))
+    width = check_grid("glaze's banner and prompt") + 2 * TERM_PAD
+    # Typed in the window: echoed by its glaze, which runs it.
+    type_text(st, "cat etc/apps\n")
+    shown += b"cat etc/apps\n" + open(os.path.join(ROOT, "initrd/etc/apps"), "rb").read() + GLAZE_PROMPT
+    check_grid("cat etc/apps, typed in the terminal")
+    # It may start programs (its task number is skipped).
+    type_text(st, "run hello hi\n")
+    shown += b"run hello hi\nhello: hi\n"
+    skip_rows.append(shown.count(b"\n"))
+    shown += b"run: task ?\n" + GLAZE_PROMPT
+    check_grid("run hello, in the terminal")
+    # exit: the kernel starts it again.
+    type_text(st, "exit\n")
+    shown += b"exit\nbye (the kernel will restart me)\n\n\x1b[1;33m[glaze restarted by the kernel, restart #1]\x1b[0m\n" + GLAZE_PROMPT
+    check_grid("glaze restarted after exit")
+    # Maximized: more cells; put back: the same ones, the same lines.
+    title = (TERM_X + 200, TERM_Y + TITLE_H // 2)
+    (f,) = expect_after(lambda: (click(*title, away=False), click(*title)), r"term: (\d+)x(\d+) cells\n")
+    check(int(f[1]) > TERM_COLS and int(f[2]) > TERM_ROWS, "more cells, maximized", f[0])
+    time.sleep(0.6)  # not a double click with the last
+    expect_after(lambda: (click(w // 2, TITLE_H // 2, away=False), click(w // 2, TITLE_H // 2)), rf"term: {TERM_COLS}x{TERM_ROWS} cells\n")
+    check_grid("put back: the same lines")
+    # The close button: the terminal and its glaze end.
+    x, y = control(TERM_X, width, 1)
+    expect_after(lambda: click(x, TERM_Y + y), r"term: closed\n", r"shell: Terminal ended\n")
+    check(m.run("ps").count(" glaze ") == tasks, "its glaze ended too", m.run("ps"))
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the terminal")

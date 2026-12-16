@@ -14,6 +14,10 @@
 //! apps (`hover`: the line under the pointer, `-` none), blended over the
 //! desktop. `gfxref <out.ppm> desktop <w> <h> [<selected>|-] <app>...`:
 //! the desktop with an icon for each app.
+//!
+//! `gfxref <out.ppm> term <clay|ember> <focused|-> <cols> <rows> <file>`:
+//! the terminal's grid (not the space around it) after the bytes in
+//! `file` were written to it.
 
 use gfx::taskbar::{self, Button};
 use gfx::{Canvas, Font, Frame, Rect, Theme, desktop, menu, sample, theme};
@@ -59,6 +63,19 @@ fn main() {
         let apps: Vec<&str> = args[6..].iter().map(|s| s.as_str()).collect();
         let mut cv = Canvas::new(n(3), n(4)).unwrap();
         desktop::draw(&mut cv, &t, &mut inter(), taskbar::H, &apps, sel(&args[5]));
+        return write(out, &cv);
+    }
+    if args.get(2).is_some_and(|a| a == "term") {
+        use gfx::grid::{Grid, Metrics};
+        let t = Theme::by_name(&args[3]).expect("no such theme");
+        let n = |i: usize| args[i].parse::<usize>().expect("not a number");
+        let mut mono = font(&format!("{root}JetBrainsMono-Regular.ttf"));
+        let m = Metrics::new(&mono, t.mono_px);
+        let mut g = Grid::new(n(5), n(6));
+        g.write(&std::fs::read(&args[7]).expect("the bytes"));
+        let mut cv = Canvas::new((n(5) as i32 * m.w) as u32, (n(6) as i32 * m.h) as u32).unwrap();
+        cv.clear(t.window);
+        g.draw(&mut cv, &t, &mut mono, t.mono_px, m, 0, 0, args[4] == "focused");
         return write(out, &cv);
     }
     if args.get(2).is_some_and(|a| a == "taskbar") {

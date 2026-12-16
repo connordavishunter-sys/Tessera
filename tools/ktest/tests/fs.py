@@ -193,26 +193,31 @@ def test_fs_cleaning(m, st):
     check(int(f[1]) == i["since"], f"replayed {f[1]}, {i['since']} were written since the checkpoint")
     check(m.run("cat docs/churn").startswith("pass     9000 of     9000"), "after the restart")
     m.run("rm docs/churn")
-    out = m.run("fs fill docs/big 700", 60)
-    f = re.fullmatch(r"fs fill: 700 KiB written in (\d+) ms, read back in (\d+) ms: ok\n", out)
-    check(f, "a 700 KiB file on the ramdisk", out)
-    st.info.append(f"fs: a 700 KiB file written in {f[1]} ms, read back in {f[2]} ms")
+    out = m.run("fs fill docs/big 1000", 60)
+    f = re.fullmatch(r"fs fill: 1000 KiB written in (\d+) ms, read back in (\d+) ms: ok\n", out)
+    check(f, "a 1 MB file on the ramdisk", out)
+    st.info.append(f"fs: a 1000 KiB file written in {f[1]} ms, read back in {f[2]} ms")
     out = m.run("cp docs/big docs/big2")
-    check(out == "cp: 716800 bytes\n", "cp of a big file", out)
+    check(out == "cp: 1024000 bytes\n", "cp of a big file", out)
     i = fs_info(m)
     check(i["bytes"] > 2_000_000, f"over 2 MB in files: {i}")
     f = fs_crash(m)
-    check(m.run("stat docs/big2").startswith("docs/big2: file, 716800 bytes"), "the copy after a restart")
+    check(m.run("stat docs/big2").startswith("docs/big2: file, 1024000 bytes"), "the copy after a restart")
     m.run("rm docs/big2")
     m.run("rm docs/big")
     # Output into a volume that fills up: the write that doesn't fit is
-    # reported, through cat's own writes and through print!.
-    out = m.run("fs fill docs/big 1000", 60)
-    check(out.startswith("fs fill: 1000 KiB written"), "a 1000 KiB file", out)
+    # reported, through cat's own writes and through print!. A file of
+    # three fifths of the room the live blocks leave fits (the volume keeps
+    # back only a few segments, for a checkpoint and the cleaner); its copy
+    # doesn't.
+    i = fs_info(m)
+    big = (i["segs"] * 128 - i["live"] * 4) * 3 // 5
+    out = m.run(f"fs fill docs/big {big}", 60)
+    check(out.startswith(f"fs fill: {big} KiB written"), f"a {big} KiB file", out)
     out = m.run("cat docs/big > docs/big2", 60)
     check(out == ">: docs/big2: E_FULL\n", "cat into a full volume", out)
     f = re.match(r"docs/big2: file, (\d+) bytes", m.run("stat docs/big2"))
-    check(f and 0 < int(f[1]) < 1024000, "the copy was made, then filled the volume")
+    check(f and 0 < int(f[1]) < big << 10, "the copy was made, then filled the volume")
     # A small append rewrites one block, and the cleaner can often make
     # room for that even after cat's large writes were refused; refill
     # whatever room it found with cat until ls's write is refused too.

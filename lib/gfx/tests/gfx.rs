@@ -328,3 +328,69 @@ fn desktop() {
     assert_eq!(cv.get(b.x0 + 6, b.y0 + 50), t.border, "the selected icon lit");
     assert_eq!(cv.get(a.x0 + 6, a.y0 + 50), t.desktop);
 }
+
+#[test]
+fn grid_writes() {
+    use gfx::grid::{DEFAULT, Grid};
+    let mut g = Grid::new(10, 3);
+    g.write(b"\x1b[1;32mkiln\x1b[0m> ab\x08 \x08\n");
+    assert_eq!(g.text(0), "kiln> a", "colours and backspace leave the text");
+    assert_eq!(g.cursor(), (0, 1));
+    g.write(b"0123456789xy\tz");
+    assert_eq!((g.text(1).as_str(), g.text(2).as_str()), ("0123456789", "xy  z"), "a full line wraps; tab to 4");
+    g.write(b"\n\nlast");
+    assert_eq!((g.history(), g.text(2).as_str()), (2, "last"), "lines scroll into the scrollback");
+    g.scroll(5);
+    assert_eq!((g.view(), g.text(0).as_str()), (2, "kiln> a"), "scrolled back as far as there is");
+    g.write(b"!\n");
+    assert_eq!((g.view(), g.text(0).as_str()), (3, "kiln> a"), "output while scrolled back leaves the view");
+    g.to_bottom();
+    assert_eq!(g.text(1), "last!");
+    g.write(b"\x1b[2J\x1b[Hhi");
+    assert_eq!((g.text(0).as_str(), g.text(2).as_str(), g.history()), ("hi", "", 3), "clear: the screen, not the scrollback");
+    let _ = DEFAULT;
+}
+
+#[test]
+fn grid_resizes() {
+    use gfx::grid::Grid;
+    let mut g = Grid::new(10, 3);
+    g.write(b"a\nb\nc\nd\ne");
+    assert_eq!((g.history(), g.cursor()), (2, (1, 2)));
+    g.resize(10, 5);
+    assert_eq!((0..5).map(|y| g.text(y)).collect::<Vec<_>>(), ["a", "b", "c", "d", "e"], "more rows: from the scrollback");
+    assert_eq!((g.history(), g.cursor()), (0, (1, 4)));
+    g.resize(4, 2);
+    assert_eq!((g.text(0).as_str(), g.text(1).as_str(), g.cursor()), ("d", "e", (1, 1)), "fewer: the cursor's line stays");
+    g.write(b"\x1b[2J\x1b[Hx");
+    g.resize(4, 4);
+    assert_eq!((g.text(0).as_str(), g.text(2).as_str(), g.cursor()), ("b", "x", (1, 2)), "more rows: the scrollback comes down");
+}
+
+#[test]
+fn grid_draws() {
+    use gfx::grid::{Grid, Metrics, palette};
+    let t = theme::CLAY;
+    let mut mono = font("JetBrainsMono-Regular.ttf");
+    let m = Metrics::new(&mono, t.mono_px);
+    assert!(m.w >= 7 && m.w <= 10 && m.h >= 16 && m.h <= 22, "a cell at 14 px: {m:?}");
+    let (w, h) = m.size(4, 2);
+    let mut cv = Canvas::new(w as u32, h as u32).unwrap();
+    cv.clear(0);
+    let mut g = Grid::new(4, 2);
+    g.write(b"\x1b[31m#");
+    assert!(g.draw(&mut cv, &t, &mut mono, t.mono_px, m, 8, 8, true));
+    assert!(!g.draw(&mut cv, &t, &mut mono, t.mono_px, m, 8, 8, true), "nothing changed, nothing drawn");
+    let cell = |cv: &Canvas, c: i32, r: i32| (0..m.h).flat_map(|y| (0..m.w).map(move |x| (x, y))).map(|(x, y)| cv.get(8 + c * m.w + x, 8 + r * m.h + y)).collect::<Vec<_>>();
+    let red = |p: &u32| (p >> 16 & 0xFF) > (p >> 8 & 0xFF) + 60;
+    assert!(cell(&cv, 0, 0).iter().any(red), "'#' in red");
+    assert_eq!(palette(&t)[1], 0xB3261E);
+    assert!(cell(&cv, 1, 0).iter().all(|&p| p == t.accent), "the cursor: a block in the accent");
+    assert!(cell(&cv, 0, 1).iter().all(|&p| p == t.window), "a blank cell: the window");
+    g.write(b"\x08");
+    g.draw(&mut cv, &t, &mut mono, t.mono_px, m, 8, 8, false);
+    assert!(cell(&cv, 1, 0).iter().all(|&p| p == t.window), "the cursor moved off");
+    let c = cell(&cv, 0, 0);
+    assert!(c.contains(&t.accent) && c.iter().any(red), "an outline without the keyboard, the character in it");
+    assert_eq!(m.fit(w, h), (4, 2));
+}

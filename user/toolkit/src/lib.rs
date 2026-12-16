@@ -36,6 +36,12 @@ pub enum Event {
     Resized,
     /// The close button was pressed.
     Close,
+    /// A call to the app's endpoint (an app that `serve`s): the message is
+    /// `App::msg`; answer it with `reply(r, ..)` through this reply handle,
+    /// now or later.
+    Call(u64),
+    /// The tick `set_tick` asked for.
+    Tick,
 }
 
 /// Two presses on the title bar this close (ns, pixels) are a double click.
@@ -96,7 +102,14 @@ pub struct App {
     more: bool,
     x: i32,
     y: i32,
+    /// `set_tick`'s period (us; 0: none), and when the display server was
+    /// last checked on (ns).
+    tick: u64,
+    checked: u64,
 }
+
+/// How often a window checks it is still shown (us).
+const CHECK_US: u64 = 1_000_000;
 
 impl App {
     /// A window called `title` with a `w` x `h` content area, its top left
@@ -120,13 +133,48 @@ impl App {
         let buf = Buffer::new(w, h)?;
         // Once a second: is it the same display server? (A window waiting
         // for input makes no calls that would say.)
-        timer(ep, 1_000_000, 1_000_000);
+        timer(ep, CHECK_US, CHECK_US);
         let none = input::Event::default();
         let min = (160, 80);
-        let mut app = App { canvas, ui, theme, focused: false, frame, title: String::from(title), disp, to, buf, next_buf: None, min, last_press: (0, 0, 0), win: None, ep, m: Message::new(0), evs: [none; input::EVENTS_PER_MSG], next: 0, have: 0, more: false, x, y };
+        let mut app = App { canvas, ui, theme, focused: false, frame, title: String::from(title), disp, to, buf, next_buf: None, min, last_press: (0, 0, 0), win: None, ep, m: Message::new(0), evs: [none; input::EVENTS_PER_MSG], next: 0, have: 0, more: false, x, y, tick: 0, checked: 0 };
         app.frame.draw(&mut app.canvas, &app.theme, &mut app.ui, &app.title, false);
         app.frame.clip(&mut app.canvas);
         Ok(app)
+    }
+
+    /// Serve `protocol` on the window's endpoint as well (before the first
+    /// `present`): calls through the handle this returns (with `rights`
+    /// and `badge`) come as `Event::Call`.
+    pub fn serve(&mut self, protocol: &str, rights: u64, badge: u64) -> Result<u64, u64> {
+        if self.win.is_some() {
+            return Err(E_INVAL);
+        }
+        let ep = ep_create(proto::protocol_index(protocol).ok_or(E_INVAL)?);
+        if is_err(ep) {
+            return Err(ep);
+        }
+        let to = handle_mint(ep, R_SEND | R_GRANT, 0);
+        let client = handle_mint(ep, rights, badge);
+        if is_err(to) || is_err(client) {
+            handle_close(ep);
+            return Err(if is_err(to) { to } else { client });
+        }
+        handle_close(core::mem::replace(&mut self.to, to));
+        handle_close(core::mem::replace(&mut self.ep, ep));
+        self.set_tick(self.tick);
+        Ok(client)
+    }
+
+    /// The message of the last `Event::Call`, for its reply too.
+    pub fn msg(&mut self) -> &mut Message {
+        &mut self.m
+    }
+
+    /// `Event::Tick` every `us` microseconds from now (0: no more).
+    pub fn set_tick(&mut self, us: u64) {
+        self.tick = us;
+        let p = if us == 0 { CHECK_US } else { us };
+        timer(self.ep, p, p);
     }
 
     /// Where the app draws: the window below its title bar.
@@ -232,14 +280,25 @@ impl App {
             if self.next < self.have {
                 continue;
             }
-            if recv(self.ep, &mut self.m) != 0 {
+            let r = recv(self.ep, &mut self.m);
+            if is_err(r) {
                 continue;
             }
+            if r != 0 {
+                return Event::Call(r);
+            }
             if self.m.badge == IRQ_BADGE | TIMER_IRQ {
-                if let Some(w) = self.win.as_mut()
-                    && matches!(w.check(), Ok(true))
-                {
-                    return Event::Shown;
+                let now = now_ns();
+                if now.saturating_sub(self.checked) >= CHECK_US * 1000 - 1_000_000 {
+                    self.checked = now;
+                    if let Some(w) = self.win.as_mut()
+                        && matches!(w.check(), Ok(true))
+                    {
+                        return Event::Shown;
+                    }
+                }
+                if self.tick != 0 {
+                    return Event::Tick;
                 }
             } else if self.m.badge == IRQ_BADGE | NOTIFY_IRQ {
                 let bits = self.m.args[0];

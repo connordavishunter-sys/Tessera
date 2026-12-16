@@ -1,0 +1,19 @@
+[package]
+name = "term"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal: glaze in a window"
+
+[[bin]]
+name = "term"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+toolkit.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

@@ -34,10 +34,10 @@ INIT_SERVICES = [line.split()[0] for line in open(INIT_CONF) if line.strip() and
 INIT_SPAWNERS = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t" and "spawn" in line.split()[3:]]
 BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init", "rng", "vblk", "input", "display")
 # What the initial ramdisk's /bin holds: what init starts, and hello.
-INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello", "demo", "fonts", "shell")
+INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello", "demo", "fonts", "shell", "term")
 # The ramdisk's size (kiln.kconfig's default RAMDISK_MIB), and the log
 # segments (128 KiB) its volume has after the two checkpoint blocks.
-RAMDISK_MIB = 6
+RAMDISK_MIB = 12
 RAMDISK_SEGMENTS = ((RAMDISK_MIB << 10) - 8) // 128
 # The toolkit's fonts, in /fonts (the Makefile's INITRD_FONTS).
 INITRD_FONTS = ("third_party/fonts/Inter-Regular.ttf", "third_party/fonts/JetBrainsMono-Regular.ttf")

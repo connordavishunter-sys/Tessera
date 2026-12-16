@@ -79,9 +79,9 @@ fn dev_info() -> Result<(u64, u64, u64), u64> {
 
 /// Blocks in the window.
 const WINDOW: u64 = 16;
-/// The ramdisk's storage objects, at most (kiln.kconfig's RAMDISK_MIB is 2 to 6:
-/// with a mapping for a lent buffer, that stays within MEM_MAPS).
-const RAM_OBJECTS: usize = 6;
+/// The ramdisk's storage objects, at most (kiln.kconfig's RAMDISK_MIB is 2 to
+/// 16: with the mappings for lent buffers, that stays within MEM_MAPS).
+const RAM_OBJECTS: usize = 16;
 const RAM_OBJECT: u64 = proto::block::OBJECT_PAGES * 4096;
 
 /// The device, through `dev_handle()`.
