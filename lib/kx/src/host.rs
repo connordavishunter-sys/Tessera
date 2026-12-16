@@ -6,7 +6,11 @@
 use crate::format::{self as kx, Error as KxError};
 use crate::format::*;
 
-use std::fmt::Write as _;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 // ---------------------------------------------------------------------------
 // Writing images

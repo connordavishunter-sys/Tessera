@@ -13,6 +13,7 @@ bench = false
 [dependencies]
 abi.workspace = true
 ulib.workspace = true
+tpk.workspace = true
 toolkit.workspace = true
 
 [build-dependencies]

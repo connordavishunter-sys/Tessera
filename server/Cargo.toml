@@ -1,0 +1,20 @@
+[package]
+name = "tpkg-server"
+version = "0.1.0"
+edition = "2024"
+description = "kiln's package server: builds .tpk packages, writes the repository's index, serves it over HTTPS"
+
+# Built on its own (cd server && cargo build --release), not in the main
+# workspace: it uses std and rustls's std features, and a workspace build
+# would switch those on for the no_std programs that use rustls too.
+[workspace]
+
+[dependencies]
+tpk = { path = "../lib/tpk" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = 2

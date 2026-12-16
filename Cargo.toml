@@ -19,6 +19,7 @@ members = [
     "user/ulib",
     "user/ulib-virtio",
     "user/ulib-disk",
+    "user/ulib-http",
     "user/toolkit",
     "user/drivers/*",
     "user/services/*",
@@ -37,6 +38,8 @@ gfx = { path = "lib/gfx" }
 ulib = { path = "user/ulib" }
 ulib-virtio = { path = "user/ulib-virtio" }
 ulib-disk = { path = "user/ulib-disk" }
+ulib-http = { path = "user/ulib-http" }
+tpk = { path = "lib/tpk" }
 toolkit = { path = "user/toolkit" }
 build-support = { path = "user/build-support" }
 
@@ -51,6 +54,10 @@ panic = "abort"
 
 # fetch carries TLS (rustls, ring) and the web's root certificates; for
 # size, so it fits the initrd beside everything else.
+[profile.release.package.ulib-http]
+opt-level = "s"
+[profile.release.package.tpkg]
+opt-level = "s"
 [profile.release.package.fetch]
 opt-level = "s"
 [profile.release.package.rustls]

@@ -1,0 +1,7 @@
+# An HTTP and HTTPS client: run +net +fs fetch <url>.
+name = "fetch"
+version = "1.0"
+description = "Get a web page over HTTP or HTTPS"
+
+[files]
+"bin/fetch.kx" = "build/kx/fetch.kx"

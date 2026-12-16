@@ -1,15 +1,20 @@
 //! shell: the desktop. `shell [clay|ember]`, started with the right to
-//! spawn (`start -s`), given the display server (`arg1`, with `R_SHOW`),
-//! the root directory (`arg2`: the fonts, the apps and `/etc/apps`) and,
-//! if it may, the time service (`arg3`, for the clock) and the ACPI server
-//! (`arg4`, to power off). It shows three surfaces:
+//! spawn (`start -s`), given the display server (with `R_SHOW`), the root
+//! directory (the fonts, the apps and `/etc/apps`) and, if it may, the
+//! time service (for the clock), the ACPI server (to power off) and
+//! `/disk` (for the apps installed packages bring): spawn's `argN`
+//! handles, told apart by protocol, the first fs handle being the root
+//! and the second `/disk` (`start -s +display +fs +time +acpi +diskfs
+//! shell`). It shows three surfaces:
 //!
 //! - the taskbar, a panel along the bottom of the screen: the start
 //!   button, a button for each window in the order they came, and the
 //!   time (hours and minutes). A click on a window's button shows the
 //!   window and gives it the keyboard, or, if it had it, minimizes it;
 //! - the start menu, a popup above the start button while it is open:
-//!   the apps `/etc/apps` lists, then "Power off". A click on an app
+//!   the apps `/etc/apps` lists and those of the installed packages (their
+//!   records' `app` lines, in `/disk/var/tpkg`, read again each time the
+//!   menu opens), then "Power off". A click on an app
 //!   starts it; a click anywhere else, or on the start button again,
 //!   closes the menu;
 //! - the desktop, behind every window: an icon for each app. A click
@@ -46,13 +51,16 @@ struct Entry {
     flags: u32,
 }
 
-/// An app `/etc/apps` lists.
+/// An app `/etc/apps` lists, or an installed package.
+#[derive(PartialEq)]
 struct App {
     name: String,
     prog: String,
     args: String,
     /// It may start programs itself (`-s` before the program).
     may_spawn: bool,
+    /// Its program is in /disk/bin (a package's), not the ramdisk's /bin.
+    on_disk: bool,
 }
 
 /// One of my surfaces: its window at the display server, what I draw on,
@@ -126,6 +134,8 @@ struct Shell {
     disp: u64,
     root: u64,
     power: u64,
+    /// /disk (arg5): where installed packages and their records are; 0 without it.
+    disk: u64,
     to: u64,
     screen: (i32, i32),
     theme: Theme,
@@ -193,8 +203,41 @@ fn read_apps(root: u64) -> Vec<App> {
         if prog.is_empty() {
             continue;
         }
-        apps.push(App { name: String::from(name), prog: String::from(prog), args: String::from(args.trim()), may_spawn });
+        apps.push(App { name: String::from(name), prog: String::from(prog), args: String::from(args.trim()), may_spawn, on_disk: false });
     }
+    apps
+}
+
+/// The apps of the packages installed on `/disk` (none without it): each
+/// record's `app: title | program | arguments` lines.
+fn package_apps(disk: u64) -> Vec<App> {
+    let mut apps = Vec::new();
+    let Ok((dir, _)) = fs::open(disk, "var/tpkg") else { return apps };
+    let mut names = Vec::new();
+    for i in 0.. {
+        match fs::list(dir, i) {
+            Ok((_, name)) => names.push(String::from(name.as_str())),
+            Err(_) => break,
+        }
+    }
+    handle_close(dir);
+    names.sort();
+    for n in names {
+        let mut path = String::from("var/tpkg/");
+        path.push_str(&n);
+        let Ok(text) = read_file(disk, &path) else { continue };
+        for (k, v) in tpk::fields(core::str::from_utf8(&text).unwrap_or("")) {
+            if let (true, Ok(a)) = (k == "app", tpk::App::parse(v)) {
+                apps.push(App { name: a.title, prog: a.program, args: a.args, may_spawn: false, on_disk: true });
+            }
+        }
+    }
+    apps
+}
+
+fn all_apps(root: u64, disk: u64) -> Vec<App> {
+    let mut apps = read_apps(root);
+    apps.extend(package_apps(disk));
     apps
 }
 
@@ -297,7 +340,24 @@ impl Shell {
         }
     }
 
+    /// Read the apps again: a package may have come or gone. If they
+    /// changed, the desktop's icons are drawn again.
+    fn reload_apps(&mut self) {
+        let apps = all_apps(self.root, self.disk);
+        if apps == self.apps {
+            return;
+        }
+        self.apps = apps;
+        self.selected = None;
+        let names: Vec<&str> = self.apps.iter().map(|a| a.name.as_str()).collect();
+        desktop::draw(&mut self.desk.canvas, &self.theme, &mut self.ui, taskbar::H, &names, None);
+        drop(names);
+        self.desk.present();
+        println!("shell: {} apps", self.apps.len());
+    }
+
     fn open_menu(&mut self) {
+        self.reload_apps();
         let (w, h) = menu::size(self.apps.len());
         let x = taskbar::start_rect().x0;
         let y = self.screen.1 - taskbar::H - h - 4;
@@ -333,7 +393,7 @@ impl Shell {
         let mut path = String::from("bin/");
         path.push_str(&app.prog);
         path.push_str(".kx");
-        let image = match read_file(self.root, &path) {
+        let image = match read_file(if app.on_disk { self.disk } else { self.root }, &path) {
             Ok(img) => img,
             Err(e) => return println!("shell: {}: {}", app.name, err_name(e)),
         };
@@ -509,12 +569,32 @@ impl Shell {
     }
 }
 
+/// My `nth` spawn handle (`argN`) that speaks `protocol`, or 0.
+fn arg_handle(protocol: &str, nth: usize) -> u64 {
+    let mut seen = 0;
+    for i in 1..=8u8 {
+        let name = [b'a', b'r', b'g', b'0' + i];
+        let h = handle(core::str::from_utf8(&name).unwrap());
+        if h == 0 {
+            break;
+        }
+        let mut hi = HandleInfo::default();
+        if handle_info(h, &mut hi) == 0 && hi.protocol.split(|&c| c == 0).next() == Some(protocol.as_bytes()) {
+            if seen == nth {
+                return h;
+            }
+            seen += 1;
+        }
+    }
+    0
+}
+
 fn main() {
     let mut buf = [0u8; ARGS_MAX];
     let args = core::str::from_utf8(task_args(&mut buf)).unwrap_or("");
     let name = args.split_whitespace().next().unwrap_or("clay");
     let Some(theme) = Theme::by_name(name) else { return println!("shell: no theme {}", name) };
-    let (disp, root) = (handle("arg1"), handle("arg2"));
+    let (disp, root) = (arg_handle("display", 0), arg_handle("fs", 0));
     let mut ui = match toolkit::load_font(root, "fonts/inter.ttf") {
         Ok(f) => f,
         Err(e) => return println!("shell: fonts/inter.ttf: {}", e),
@@ -525,11 +605,12 @@ fn main() {
         Err(e) => return println!("shell: {}", e),
     };
     let (w, h) = (info.width as i32, info.height as i32);
-    let base = match handle("arg3") {
+    let base = match arg_handle("time", 0) {
         0 => None,
         t => time::now(t).ok().map(|(n, _)| n.secs - (now_ns() / 1_000_000_000) as i64),
     };
-    let apps = read_apps(root);
+    let disk = arg_handle("fs", 1);
+    let apps = all_apps(root, disk);
     // My endpoint, where the display server notifies me.
     let ep = ep_create(proto::protocol_index("ping").unwrap_or(0));
     let to = if is_err(ep) { ep } else { handle_mint(ep, R_SEND | R_GRANT, 0) };
@@ -553,7 +634,8 @@ fn main() {
     let mut sh = Shell {
         disp,
         root,
-        power: handle("arg4"),
+        power: arg_handle("acpi", 0),
+        disk,
         to,
         screen: (w, h),
         theme,

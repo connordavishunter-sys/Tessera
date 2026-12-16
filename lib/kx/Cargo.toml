@@ -2,13 +2,13 @@
 name = "kx"
 version = "0.1.0"
 edition = "2024"
-description = "KX, the kiln executable format: layout and validation; with `std`, writing and elf2kx"
+description = "KX, the kiln executable format: layout and validation; with `host`, writing and elf2kx"
 
 [dependencies]
 
 [features]
-std = []
+host = []
 
 # The tests use the host side.
 [dev-dependencies]
-kx = { path = ".", features = ["std"] }
+kx = { path = ".", features = ["host"] }

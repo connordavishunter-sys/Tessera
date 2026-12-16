@@ -1,0 +1,8 @@
+# The toolkit's first program: its sample scene (text, a button, a field).
+name = "fonts"
+version = "1.0"
+description = "The toolkit's sample scene: text at several sizes, a button, a field"
+apps = ["Fonts | fonts | 200 80"]
+
+[files]
+"bin/fonts.kx" = "build/kx/fonts.kx"

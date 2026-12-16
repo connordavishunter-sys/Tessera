@@ -2,8 +2,6 @@
 # name     program     arguments
 #
 # Each gets the display server (arg1) and the root directory (arg2);
-# `-s` before the program lets it start programs of its own.
+# `-s` before the program lets it start programs of its own. Installed
+# packages add theirs (tpkg install demo, fonts, widgets).
 Terminal   -s term     80 24 120 60
-Fonts      fonts       200 80
-Demo       demo        320 200 420 160
-Widgets    widgets     240 140

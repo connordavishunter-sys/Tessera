@@ -45,6 +45,8 @@ kiln> rng 8
 rng: 8 bytes: 3f 9a 07 c2 51 e8 6d 14
 kiln> net resolve example.com
 example.com: 172.66.147.243
+kiln> tpkg install fetch
+tpkg: installed fetch 1.0 (1 file, 1060828 bytes)
 kiln> run +net fetch -q https://example.com/
 fetch: https://example.com/ 200 OK, 577 bytes over TLS in 90 ms
 kiln> time
@@ -82,9 +84,12 @@ You need:
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet), serial log here
                 # the GUI: in glaze, `display on`, then
-                # `start -s +display +fs +time +acpi shell` (the desktop: icons,
-                # the taskbar and the start menu, which starts the apps:
-                # Terminal is glaze in a window)
+                # `start -s +display +fs +time +acpi +diskfs shell` (the desktop:
+                # icons, the taskbar and the start menu, which starts the apps:
+                # Terminal is glaze in a window; installed packages add theirs)
+make serve-packages # the package server, for tpkg in make run's kiln (another terminal):
+                # then in glaze `tpkg list`, `tpkg install widgets` (or demo,
+                # fonts, fetch), `tpkg remove widgets`; packages go to /disk
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
                 # both give QEMU a virtio disk, build/disk.img, made once and kept:
                 # /disk lives there (rm it for a fresh one; DISK=... for another)
@@ -424,6 +429,20 @@ DNS and fetches https://example.com/ with its real certificate checked
 against the web's roots (skipped, and it says so, when the host is
 offline); `net_restart` crashes the server, which gets its address back and
 serves again.
+
+The package tests run `tpkg-server` on the host, serving a copy of what
+`make packages` built (demo, fonts, widgets, fetch) and two packages the
+test makes: `greet`, which needs demo, and `broken`, changed after the
+index was written. `tpkg_list` lists what the server offers, over HTTPS
+checked against the CA in the image; `tpkg_install` installs greet (demo
+first, as a dependency), checks the records, greet's data and that `run
+greet` finds it in /disk/bin, and that installing it again, a package the
+server hasn't and broken are refused, broken without writing anything;
+`tpkg_remove` is refused demo while greet needs it, removes greet (and its
+directories), then recovers from installs stopped partway: one whose file
+is still `.tpkg-new` is finished, one with a file missing is undone;
+`tpkg_install_all` installs the four packages the GUI and fetch tests use.
+The network tests run after the disk's: tpkg installs to /disk.
 
 The `calendar` crate's host tests check every day from 3000 BC to 3000 AD against a
 calendar counted one day at a time (date, weekday, leap days), known dates
@@ -766,7 +785,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
 | `ps` | tasks, IPC state, CPU share, pages, memory and its limit, restarts, privileges (`d` driver, `p` PCI, `a` ACPI, `s` may spawn) and image base; a task's threads as `name/1`, `name/2`..., with their stacks as their pages |
-| `run [-r] [-s] [-m <MiB>] [+h…] <prog> [args]` | (`-r`: the kernel restarts it if it crashes; `-s`: it may spawn tasks itself, as the shell does; `-m`: it may have at most that much memory, less than the default) reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
+| `run [-r] [-s] [-m <MiB>] [+h…] <prog> [args]` | (`-r`: the kernel restarts it if it crashes; `-s`: it may spawn tasks itself, as the shell does; `-m`: it may have at most that much memory, less than the default) reads `/disk/bin/<prog>.kx` (installed packages) or else `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
 | `start [+h…] <prog> [args]`, `jobs`, `wait <job> [ms]`, `kill <job>` | the same without waiting: the task becomes a job, which `jobs` lists (running or how it ended), `wait` waits for and `kill` ends |
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
 | `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
@@ -797,7 +816,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
 | `net`, `net resolve <name>`, `net connect <host> <port>`, `net crash` | the network server's report: the card (its MAC, interrupt and buffers), the address DHCP gave and the router, the DNS servers, frames in and out, TCP connections; `resolve` asks DNS for a name's IPv4 addresses; `connect` opens a TCP connection and closes it; `crash` kills the server, and the restarted one resets the card and asks DHCP again |
-| `run +net [+rng] [+fs] fetch [-i] [-q] [--ca <file>] [-o <file>] <url>` | gets a web page over HTTP or HTTPS (HTTP/1.1, following redirects) and prints it or writes it to a file; `-i` shows the headers, `-q` only the summary; HTTPS checks the server's certificate against the web's roots, or only `--ca`'s |
+| `tpkg [--server <url>] [--ca <file>] install <package>\|remove <package>\|list` | the package manager (runs `+net +fs +diskfs tpkg`): `install` gets a package and what it needs from the server `/etc/tpkg.conf` names, over HTTPS checked against its CA, checks each against the index and in full, and puts its programs in `/disk/bin` and its data in `/disk/share/<package>`; `remove` takes one away (not while another needs it); `list` shows what is installed and what the server offers |
+| `run +net [+rng] [+fs] fetch [-i] [-q] [--ca <file>] [-o <file>] <url>` | (a package: `tpkg install fetch`) gets a web page over HTTP or HTTPS (HTTP/1.1, following redirects) and prints it or writes it to a file; `-i` shows the headers, `-q` only the summary; HTTPS checks the server's certificate against the web's roots, or only `--ca`'s |
 | `time [<when>]`, `time set <when>`, `time crash` | the time now (and whether it came from the CMOS clock or a `set`); the date of `<when>`, which is seconds since 1970 (any i64, so 292 billion BC to 292 billion AD) or a date, `YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC\|AD]`, shown as seconds; `set` sets the clock (`time set 500 BC`), which runs on from there; `crash` kills the time service, and the restarted one has forgotten |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
@@ -814,7 +834,9 @@ abi/     the contract: what the loader, the kernel and the programs must agree o
   src/fs.rs       what the fs protocol carries: Stat, node kinds, the root, pieces
 lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the kernel and programs
   kx/             KX, the kiln executable format: encodings, SHA-256, validation; with
-                  the std feature, writing images and elf2kx
+                  the host feature, writing images and elf2kx
+  tpk/            tpkg's formats (server/FORMAT.md): packages (.tpk), the index, the
+                  records of what is installed, versions, and the install plan
   storage/        on-disk formats: the file system's volume (fs.rs: a log of chunks,
                   checkpoints, roll-forward, cleaning) and the GUID partition table (gpt.rs)
   calendar/       dates BC and AD for any i64 of seconds, and the CMOS clock's registers
@@ -877,6 +899,8 @@ user/        user space, a crate per program
                  (the heap crate on mem_alloc); arch/x86_64.rs, the syscall instruction, rdtsc,
                  port I/O, the C memory functions
   ulib-virtio/   virtio devices: finding one, setting it up, its split virtqueues
+  ulib-http/     HTTP/1.1 and HTTPS (rustls, ring) over the net server, for fetch and tpkg;
+                 shim.rs, the C calls ring makes
   ulib-disk/     what whole-disk drivers share: the GPT, the kiln partition, lent buffers,
                  the disk protocol
   toolkit/       GUI programs' window, present, event loop and fonts (drawing is lib/gfx)
@@ -913,13 +937,20 @@ user/        user space, a crate per program
     wasm/        the WebAssembly runtime server; samples/, the .wat modules glaze
                  carries and their assembled .wasm
     hello/       the test program, for run and start
-    demo/        a display client: a surface in shared memory, still or animated
-    fonts/       the toolkit's first program: gfx's sample scene in a window
     shell/       the desktop: icons, the taskbar, the start menu
     term/        the terminal: a glaze of its own, its console a text grid in a window
+    tpkg/        the package manager: install, remove, list
+    (packages, built by make packages from server/recipes, not in the image:)
+    demo/        a display client: a surface in shared memory, still or animated
+    fonts/       the toolkit's first program: gfx's sample scene in a window
     widgets/     the toolkit's widgets: gfx's guest book in a window
-    fetch/       HTTP and HTTPS client (rustls and ring; shim.rs, the C calls ring makes)
-initrd/      files for the initial ramdisk besides the programs: etc/init
+    fetch/       HTTP and HTTPS client, on ulib-http
+server/      tpkg-server (built on its own, std): FORMAT.md (the design), recipes/ (a
+             package each), state/ (its CA and certificate, made by the first build;
+             not in git); the repository goes to build/repo
+initrd/      files for the initial ramdisk besides the programs: etc/init, etc/apps,
+             etc/tpkg.conf (the package server; its CA, server/state/ca.pem, goes to
+             /etc/tpkg/ca.pem)
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
 third_party/fonts/ Inter 4.1 and JetBrains Mono 2.304 (OFL), unchanged (see README.md there)
 tools/acpi/        the test SSDT: a battery, an AC adapter and a lid
@@ -960,7 +991,7 @@ build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ra
                                  (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init, the fonts in
                                  /fonts and, in /bin, glaze, ping, filter, time, wasm, hello (wasm
-                                 and hello unless left out), demo, fonts, shell, term and widgets
+                                 and hello unless left out), shell, term and tpkg
 ```
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
@@ -1689,7 +1720,7 @@ connection. CLOSE lets smoltcp send what is buffered and the FIN, and frees
 the connection when that is done. Crashed, the server comes back with no
 connections: it resets the card and asks DHCP again.
 
-`fetch` is an HTTP/1.1 client: it resolves the URL's host, connects, sends
+`fetch` is an HTTP/1.1 client (`ulib-http`, which tpkg uses too): it resolves the URL's host, connects, sends
 a GET and reads until the response is whole (by its Content-Length, its
 last chunk, or the end of the connection). Over `https:` the bytes go
 through rustls, the TLS library (1.3 and 1.2), with ring's cryptography,
@@ -1701,9 +1732,34 @@ and for the URL's host name or address. ring is partly C and assembly; it
 is built without the stack protector (`.cargo/config.toml`: a task has no
 thread pointer for the canary), and its random numbers come through
 getrandom, which on Linux makes a `getrandom` system call. kiln has no C
-library, so `fetch/src/shim.rs` gives it the handful of C calls it makes:
+library, so `ulib-http/src/shim.rs` gives it the handful of C calls it makes:
 the system call is answered from RDRAND (or the entropy driver, with
 `+rng`, on a CPU without it), and the rest fail.
+
+**Packages.** The image holds the base system: the servers, drivers and
+services, glaze, the shell and the terminal. Everything else is a package,
+installed by `tpkg` from a server on `/disk` (the design, with the format,
+is `server/FORMAT.md`). A package (`.tpk`) is a header, its metadata as
+text (name, version, description, what it needs, its apps) and its files,
+each with its SHA-256 and the whole hashed; programs go to `bin/` (and must
+be valid KX images), data to `share/<package>/`, nothing else. The server's
+`/index` lists each package's metadata, file, size and SHA-256. Trust is
+HTTPS: `/etc/tpkg.conf` names the server and the CA it is checked against
+(the build makes one, `server/state/`, and puts it in the image). An
+install plans the packages (what it needs first, a cycle or a missing
+dependency refused before anything is fetched), fetches and checks every
+one against the index and in full, and refuses a file that is there
+already; then, for each, it writes the files as `<path>.tpkg-new`, its
+record (`/disk/var/tpkg/<name>`: the metadata, explicit or a dependency,
+the package's hash and each file's), and renames the files into place.
+Every run first puts right a stop partway: a package whose files are all
+there, some still `.tpkg-new`, is finished; one with a file missing is
+undone. The shell reads the records' `app` lines for its menu and icons
+(again each time the menu opens), and runs those apps from `/disk/bin`, as
+glaze's `run` and init do. `tpkg-server` (`server/`, std, outside the
+workspace) builds packages from recipes (TOML: the metadata and which
+build files go where), writes the index, checks a package, and serves the
+repository over HTTPS (rustls).
 
 **Time.** The kernel reads the CMOS clock once at boot (twice over, until
 two reads agree, so an update between registers can't give a time that

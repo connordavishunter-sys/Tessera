@@ -5,6 +5,6 @@ edition = "2024"
 description = "Host tools: elf2kx and kxinfo (KX images, lib/kx) and mkvol (file-system volumes, lib/storage)"
 
 [dependencies]
-kx = { workspace = true, features = ["std"] }
+kx = { workspace = true, features = ["host"] }
 storage.workspace = true
 abi.workspace = true

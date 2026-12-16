@@ -90,12 +90,19 @@ BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
   $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input display $(call optional,PROG_NET,net)
 # Programs only spawned (by glaze), not started by init.
-SPAWNED    := hello demo fonts shell term widgets fetch
+SPAWNED    := hello demo fonts shell term widgets fetch tpkg
 # The initial ramdisk: a kiln volume with these programs in /bin, the
 # files under initrd/ (such as /etc/init) and the toolkit's fonts in
 # /fonts, made for the configured size.
+# Packages (server/FORMAT.md). tpkg-server is built on its own, outside the
+# workspace (it uses std). The first build makes a CA for the local package
+# server (server/state/, kept out of git); the image trusts it.
+TPKG_SERVER := server/target/release/tpkg-server
+TPKG_CA     := server/state/ca.pem
+TPKG_REPO   := build/repo
+
 INITRD     := build/initrd.img
-INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) demo fonts shell term widgets fetch
+INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) shell term tpkg
 INITRD_FONTS := third_party/fonts/Inter-Regular.ttf=/fonts/inter.ttf third_party/fonts/JetBrainsMono-Regular.ttf=/fonts/mono.ttf
 RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),12) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
@@ -124,7 +131,7 @@ QEMU_ARGS = -machine q35 -accel $(QEMU_ACCEL) -cpu $(QEMU_CPU) -m $(MEMORY) \
 RUN_DISK = -drive if=none,id=disk,format=raw,file=$(DISK) \
   -device virtio-blk-pci,disable-legacy=on,drive=disk,serial=kiln-disk
 
-.PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test um run-um um-test \
+.PHONY: all user kernel boot run run-serial test boot-test check-ovmf clean kx-tools kx-test um run-um um-test packages serve-packages \
   bochs bochs-debug bochs-test \
   config xconfig defconfig kconfig-tool config-note FORCE
 
@@ -151,12 +158,29 @@ FORCE:
 kx-tools:
 	cargo build --release -p kx-tools
 
-user: kx-tools
+user: kx-tools $(TPKG_CA)
 	cargo build --release --workspace
 	mkdir -p build/kx
 	for p in $(PROGRAMS) $(SPAWNED); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
 	$(KX_TOOLS)/mkvol -o $(INITRD) --size $(RAMDISK_BYTES) $(foreach p,$(INITRD_BIN),build/kx/$(p).kx=/bin/$(p).kx) \
-	  $(foreach f,$(shell cd initrd && find . -type f | sort),initrd/$(f:./%=%)=/$(f:./%=%)) $(INITRD_FONTS)
+	  $(foreach f,$(shell cd initrd && find . -type f | sort),initrd/$(f:./%=%)=/$(f:./%=%)) $(INITRD_FONTS) \
+	  $(TPKG_CA)=/etc/tpkg/ca.pem
+
+$(TPKG_SERVER): $(wildcard server/src/*.rs lib/tpk/src/*.rs lib/kx/src/*.rs) server/Cargo.toml
+	cd server && cargo build --release
+
+$(TPKG_CA): | $(TPKG_SERVER)
+	$(TPKG_SERVER) init --state server/state
+
+# Every recipe in server/recipes, built from build/kx, and the index.
+packages: user $(TPKG_SERVER)
+	rm -rf $(TPKG_REPO)/packages
+	$(TPKG_SERVER) build --repo $(TPKG_REPO) server/recipes/*.toml
+	$(TPKG_SERVER) index --repo $(TPKG_REPO)
+
+# Serve them where make run's kiln looks (/etc/tpkg.conf): https://10.0.2.2:8443.
+serve-packages: packages
+	$(TPKG_SERVER) serve --repo $(TPKG_REPO) --state server/state --port 8443
 
 kernel:
 	cd kernel && cargo build --release
@@ -245,7 +269,7 @@ boot-test: all | check-ovmf
 	python3 tools/boot_test.py --qemu $(QEMU) --accel $(QEMU_ACCEL) --cpu $(QEMU_CPU) --memory $(MEMORY) \
 	  --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) --esp $(ESP)
 
-test: config-note all kx-test boot-test | check-ovmf
+test: config-note all kx-test boot-test packages | check-ovmf
 	python3 tools/wat2wasm.py --check
 	mkdir -p build
 	cp $(OVMF_VARS) build/test-OVMF_VARS.fd
@@ -256,4 +280,5 @@ clean:
 	cargo clean
 	cd kernel && cargo clean
 	cd boot && cargo clean
+	cd server && cargo clean
 	rm -rf build

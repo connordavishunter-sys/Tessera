@@ -269,6 +269,15 @@ and ring, certificates checked against webpki-roots). Next for it: UDP
 and listening sockets, IPv6, a fast kernel time call (smoltcp's clock is
 the TSC for now), and post-quantum key exchange (ring has none).
 
+Packages, on the network: *done.* `tpkg install`, `remove` and `list`
+against `tpkg-server` (server/, a Rust host tool) over HTTPS, packages on
+/disk with versions and dependencies (server/FORMAT.md). The image keeps
+the base system (glaze, the shell, the terminal); demo, fonts, widgets and
+fetch are packages. Next for it: upgrades (`tpkg upgrade`), and system
+packages (kernel, drivers) installed beside the running ones, booted on
+trial with a fallback, and signed (Ed25519) rather than trusted for their
+HTTPS alone.
+
 ## The GUI
 
 13. **Compositor / display server.** Owns virtio-gpu and the input server.

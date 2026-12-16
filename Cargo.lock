@@ -177,9 +177,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
- "rustls",
  "ulib",
- "webpki-roots",
+ "ulib-http",
 ]
 
 [[package]]
@@ -524,6 +523,7 @@ dependencies = [
  "abi",
  "build-support",
  "toolkit",
+ "tpk",
  "ulib",
 ]
 
@@ -659,6 +659,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpk"
+version = "0.1.0"
+dependencies = [
+ "kx",
+]
+
+[[package]]
+name = "tpkg"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "build-support",
+ "rustls",
+ "tpk",
+ "ulib",
+ "ulib-http",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -684,6 +703,16 @@ dependencies = [
  "hw",
  "storage",
  "ulib",
+]
+
+[[package]]
+name = "ulib-http"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "rustls",
+ "ulib",
+ "webpki-roots",
 ]
 
 [[package]]

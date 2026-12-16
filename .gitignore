@@ -3,3 +3,5 @@ build/
 .config
 .config.tmp
 __pycache__/
+server/target/
+server/state/

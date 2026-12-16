@@ -583,7 +583,9 @@ START_X = BAR_PAD + 20
 # around the columns.
 MENU_W, ITEM_H, MENU_PAD, MENU_SEP = 240, 36, 8, 9
 CELL_W, CELL_H, DESK_PAD = 96, 100, 16
-APPS = ("Terminal", "Fonts", "Demo", "Widgets")  # initrd/etc/apps
+# initrd/etc/apps's, then the installed packages' (tests.tpkg), by name.
+APPS = ("Terminal", "Demo", "Fonts", "Widgets")
+FONTS = APPS.index("Fonts")
 
 
 def bar_button(w, h, n, i):
@@ -802,18 +804,18 @@ def test_desktop(m, st):
     at(w - 1, h - 1)
     nopower = int(re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run("dup acpi call grant"))[1])
     start = len(m.text())
-    out = m.run(f"start -s +display +fs +time +{nopower} shell")
+    out = m.run(f"start -s +display +fs +time +{nopower} +diskfs shell")
     job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
     check(job, "start shell", out)
     since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
     check_icons("-", "the desktop's icons")
     # A click selects an icon; a double click starts its app.
-    click(*icon(1))
-    check_icons(1, "an icon selected")
-    click(*icon(2))
-    check_icons(2, "another icon selected")
+    click(*icon(FONTS))
+    check_icons(FONTS, "an icon selected")
+    click(*icon(3))
+    check_icons(3, "another icon selected")
     time.sleep(0.6)  # not a double click with the last
-    _, f, _ = expect_after(lambda: (click(*icon(1), away=False), click(*icon(1))),
+    _, f, _ = expect_after(lambda: (click(*icon(FONTS), away=False), click(*icon(FONTS))),
                            r"shell: started Fonts\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: 'Fonts' focused\n")
     sid = int(f[1])
     wait_info(m, "fonts focused", lambda i: i["focus"] == sid)
@@ -835,12 +837,12 @@ def test_desktop(m, st):
     expect_after(lambda: click(x, 80 + y), r"fonts: closed\n", r"shell: Fonts ended\n")
     # A line of the menu starts its app.
     open_menu()
-    at(*item(1))
+    at(*item(FONTS))
     time.sleep(0.2)
-    rw, rh, ref = gfxref("menu", 1, *APPS)
-    compare_at(st, BAR_PAD, menu_y, rw, rh, ref, "the start menu, its first line under the pointer",
-               skip=lambda x, y: (BAR_PAD + x, menu_y + y) in ((xx, yy) for xx in range(item(1)[0], item(1)[0] + 11) for yy in range(item(1)[1], item(1)[1] + 17)))
-    _, f, _ = expect_after(lambda: click(*item(1)), r"shell: menu closed\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: started Fonts\n")
+    rw, rh, ref = gfxref("menu", FONTS, *APPS)
+    compare_at(st, BAR_PAD, menu_y, rw, rh, ref, "the start menu, Fonts's line under the pointer",
+               skip=lambda x, y: (BAR_PAD + x, menu_y + y) in ((xx, yy) for xx in range(item(FONTS)[0], item(FONTS)[0] + 11) for yy in range(item(FONTS)[1], item(FONTS)[1] + 17)))
+    _, f, _ = expect_after(lambda: click(*item(FONTS)), r"shell: menu closed\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: started Fonts\n")
     expect_after(lambda: click(x, 80 + y), r"shell: Fonts ended\n")
     # Power off: asked of the ACPI server, which refuses this handle.
     open_menu()
@@ -916,7 +918,7 @@ def test_terminal(m, st):
         return rw
 
     start = len(m.text())
-    out = m.run("start -s +display +fs +time shell")
+    out = m.run("start -s +display +fs +time +diskfs shell")
     job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
     check(job, "start shell", out)
     since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
@@ -1030,7 +1032,7 @@ def test_widgets(m, st):
 
     at(w - 1, h - 1)
     start = len(m.text())
-    out = m.run("start -s +display +fs +time shell")
+    out = m.run("start -s +display +fs +time +diskfs shell")
     job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
     check(job, "start shell", out)
     since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)

@@ -116,6 +116,13 @@ fn run(cmdline: &str) {
                 _ => println!("usage: serve [-r] <name> <protocol> <program> [args]"),
             }
         }
+        // tpkg with the handles it needs: the network (and the entropy
+        // driver, for a CPU without RDRAND), the root, and /disk.
+        "tpkg" => {
+            let rng = if handle("rng") != 0 { "+rng " } else { "" };
+            let line = ulib::alloc::format!("+net {}+fs +diskfs tpkg {}", rng, cmdline["tpkg".len()..].trim());
+            spawn_cmd(&line, Mode::Run, Opts { flags: 0, mem_pages: 0 });
+        }
         "jobs" => jobs(),
         "wait" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(j) => wait_job(j, parts.next().and_then(|s| s.parse().ok()).unwrap_or(TIMEOUT_NEVER)),
@@ -259,7 +266,8 @@ fn help() {
     println!("                  its self-test, or crash it (QEMU -device virtio-rng-pci)");
     println!("  net [resolve <name> | connect <host> <port> | crash]  the network: the card, the");
     println!("                  address DHCP gave, DNS; a name's addresses; reach a TCP port");
-    println!("  fetch [--ca <file>] [-o <file>] <url>  get a web page (run +net +rng fetch <url>)");
+    println!("  tpkg install <package> | remove <package> | list  packages, into /disk (server/FORMAT.md)");
+    println!("  fetch [--ca <file>] [-o <file>] <url>  get a web page (tpkg install fetch, then run +net fetch <url>)");
     println!("  time [<when>]   the time now, or the date of <when>: seconds since 1970 (any i64)");
     println!("                  or YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD], which it shows as seconds");
     println!("  time set <when>  set the clock (500 BC, say); time crash: crash the time service");

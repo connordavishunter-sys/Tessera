@@ -5,7 +5,7 @@ earlier ones left, in the machine and in `st`), so the order matters.
 um_test.py and bochs.py run the ones that hold there, by name.
 """
 
-from ktest.tests import acpi, boot, clock, disks, drivers, fs, glaze, gui, ipc, memory, net, tasks, threads, trace, wasm
+from ktest.tests import acpi, boot, clock, disks, drivers, fs, glaze, gui, ipc, memory, net, tasks, threads, tpkg, trace, wasm
 
 SUITE = [
     boot.test_boot,
@@ -75,12 +75,6 @@ SUITE = [
     drivers.test_rng,
     drivers.test_rng_clients,
     drivers.test_rng_restart,
-    net.test_net,
-    net.test_tcp,
-    net.test_fetch_http,
-    net.test_fetch_https,
-    net.test_internet,
-    net.test_net_restart,
     clock.test_time,
     clock.test_time_restart,
     clock.test_frames,
@@ -95,6 +89,16 @@ SUITE = [
     disks.test_disk_fs,
     disks.test_disk_fs_restart,
     disks.test_disks_unchanged,
+    net.test_net,  # after /disk: tpkg installs there, and fetch is a package
+    net.test_tcp,
+    tpkg.test_tpkg_list,
+    tpkg.test_tpkg_install,
+    tpkg.test_tpkg_remove,
+    tpkg.test_tpkg_install_all,
+    net.test_fetch_http,
+    net.test_fetch_https,
+    net.test_internet,
+    net.test_net_restart,
     drivers.test_usb,
     drivers.test_usb_keyboard,
     drivers.test_input,

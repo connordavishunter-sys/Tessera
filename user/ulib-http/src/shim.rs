@@ -1,5 +1,5 @@
 //! The C library calls ring makes, through getrandom: kiln has no C
-//! library, so fetch provides them.
+//! library, so this crate provides them (for fetch and tpkg).
 //!
 //! On Linux, getrandom (0.2) asks the kernel with `syscall(SYS_getrandom)`
 //! and falls back to reading `/dev/urandom` (`open`, `poll`, `read`,

@@ -13,8 +13,7 @@ bench = false
 [dependencies]
 abi.workspace = true
 ulib.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
-webpki-roots = "1"
+ulib-http.workspace = true
 
 [build-dependencies]
 build-support.workspace = true

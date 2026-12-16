@@ -1,0 +1,21 @@
+[package]
+name = "tpkg"
+version = "0.1.0"
+edition = "2024"
+description = "kiln's package manager: install, remove and list packages from a tpkg server"
+
+[[bin]]
+name = "tpkg"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+ulib-http.workspace = true
+tpk.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+
+[build-dependencies]
+build-support.workspace = true

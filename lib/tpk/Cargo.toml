@@ -1,0 +1,12 @@
+[package]
+name = "tpk"
+version = "0.1.0"
+edition = "2024"
+description = "tpkg's packages (.tpk): the format, its checks, the repository index, install records and dependency planning"
+
+[dependencies]
+kx = { path = "../kx" }
+
+# The tests make KX images with kx's host side.
+[dev-dependencies]
+kx = { path = "../kx", features = ["host"] }

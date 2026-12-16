@@ -131,7 +131,18 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
         path.push("bin/");
         path.push(prog);
         path.push(".kx");
-        (handle("fs"), path.as_str(), prog)
+        // /disk/bin first (installed packages, and programs put there to
+        // take a ramdisk one's place), as init does; then the ramdisk's.
+        let disk = handle("diskfs");
+        let on_disk = disk != 0
+            && match proto::fs::open(disk, path.as_str()) {
+                Ok((h, _)) => {
+                    handle_close(h);
+                    true
+                }
+                Err(_) => false,
+            };
+        (if on_disk { disk } else { handle("fs") }, path.as_str(), prog)
     };
     let len = match files::read(dir, file, buf) {
         Ok(n) => n,
