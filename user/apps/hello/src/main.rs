@@ -156,6 +156,14 @@ fn main() {
             let e = proto::console::reboot(console::handle());
             println!("hello: reboot through my console handle: {}", e.name());
         }
+        Some("fill") => fill(),
+        Some("eat") => eat(),
+        Some("tight") => tight(num(words.next())),
+        Some("limit") => {
+            let mut me = TaskInfo::default();
+            task_info(TASK_SELF, &mut me);
+            println!("hello: limit: {} pages, {} used", me.mem_limit, me.mem_pages);
+        }
         Some("spawn") => {
             let a = spawn_args(b"KX", "child", b"");
             println!("hello: spawn: {}", err_name(spawn(&a)));
@@ -560,4 +568,91 @@ unsafe fn fpu_round(avx: bool, want: &[u64; 64], got: &mut [u64; 64], spins: u64
         }
     }
     gap
+}
+
+/// `fill` (with `-s` and the root as `arg1`): spawn `hello forever` from
+/// /bin/hello.kx until the kernel refuses, say how many and why, then end
+/// them all. The task slots, filled.
+fn fill() {
+    let mut image = ulib::alloc::vec![0u8; SPAWN_MAX_IMAGE as usize];
+    let len = match files::read(handle("arg1"), "bin/hello.kx", &mut image) {
+        Ok(n) => n,
+        Err(e) => return println!("hello: fill: {}", err_name(e)),
+    };
+    let mut tasks = ulib::alloc::vec::Vec::new();
+    let why = loop {
+        let a = spawn_args(&image[..len], "hello", b"forever");
+        let h = spawn(&a);
+        if is_err(h) {
+            break h;
+        }
+        tasks.push(h);
+    };
+    println!("hello: fill: spawned {}, then {}", tasks.len(), err_name(why));
+    for h in tasks {
+        task_kill(h);
+        handle_close(h);
+    }
+}
+
+/// `eat`: memory up to my limit. A 64-page memory object, then heap 16
+/// pages at a time until the kernel refuses; the object closed, heap again
+/// (its pages are mine again); then an object, refused.
+fn eat() {
+    let me = || {
+        let mut t = TaskInfo::default();
+        task_info(TASK_SELF, &mut t);
+        t
+    };
+    let start = me().mem_pages;
+    let obj = mem_create(64);
+    if is_err(obj) {
+        return println!("hello: eat: {}", err_name(obj));
+    }
+    let heap = |n: &mut u64| loop {
+        let r = mem_alloc(16);
+        if is_err(r) {
+            break r;
+        }
+        *n += 16;
+    };
+    let (mut a, mut b) = (0, 0);
+    let why = heap(&mut a);
+    handle_close(obj);
+    let why2 = heap(&mut b);
+    let last = mem_create(16); // less than 16 pages are left
+    let t = me();
+    println!(
+        "hello: eat: from {} pages, a 64-page object, then {} of heap, then {}; the object closed, {} more, then {}; mem_create: {}; {} of {} pages",
+        start,
+        a,
+        err_name(why),
+        b,
+        err_name(why2),
+        err_name(last),
+        t.mem_pages,
+        t.mem_limit
+    );
+}
+
+/// `tight <pages>` (with `-s` and the root as `arg1`): spawn `hello limit`
+/// with at most `pages` of memory, my console its, and wait for it.
+fn tight(pages: u64) {
+    let mut image = ulib::alloc::vec![0u8; SPAWN_MAX_IMAGE as usize];
+    let len = match files::read(handle("arg1"), "bin/hello.kx", &mut image) {
+        Ok(n) => n,
+        Err(e) => return println!("hello: tight: {}", err_name(e)),
+    };
+    let mut a = spawn_args(&image[..len], "hello", b"limit");
+    a.mem_pages = pages;
+    let out = handle_dup(console::output(), R_CALL | R_GRANT);
+    a.handles[0] = out as u32;
+    a.names[0] = handle_name("console");
+    let h = spawn(&a);
+    handle_close(out);
+    if is_err(h) {
+        return println!("hello: tight {}: {}", pages, err_name(h));
+    }
+    task_wait(h, TIMEOUT_NEVER);
+    handle_close(h);
 }

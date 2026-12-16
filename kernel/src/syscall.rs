@@ -783,6 +783,8 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
             | t.pci as u64 * PRIV_PCI
             | t.acpi as u64 * PRIV_ACPI
             | t.may_spawn as u64 * PRIV_SPAWN,
+        mem_pages: t.mem_used(),
+        mem_limit: t.mem_limit,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }

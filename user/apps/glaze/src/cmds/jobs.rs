@@ -46,24 +46,36 @@ pub(crate) fn image_buf() -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(*va as *mut u8, IMAGE_MAX as usize) })
 }
 
-/// A leading `-r` (spawn it restartable), and the rest.
-/// The flags before the rest: `-r` (`SPAWN_RESTART`) and `-s`
-/// (`SPAWN_MAY_SPAWN`), each on its own, in any order.
-pub(crate) fn restart_flag(mut rest: &str) -> (u64, &str) {
-    let mut flags = 0;
+/// How to spawn: `SPAWN_*` flags, and the memory limit in pages (0: the
+/// kernel's default).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Opts {
+    pub flags: u64,
+    pub mem_pages: u64,
+}
+
+/// The options before the rest: `-r` (`SPAWN_RESTART`), `-s`
+/// (`SPAWN_MAY_SPAWN`) and `-m <MiB>` (its memory limit), each on its
+/// own, in any order.
+pub(crate) fn restart_flag(mut rest: &str) -> (Opts, &str) {
+    let mut o = Opts::default();
     loop {
-        let (f, r) = if let Some(r) = rest.strip_prefix("-r") {
-            (SPAWN_RESTART, r)
-        } else if let Some(r) = rest.strip_prefix("-s") {
-            (SPAWN_MAY_SPAWN, r)
-        } else {
-            return (flags, rest);
-        };
-        if !(r.is_empty() || r.starts_with(' ')) {
-            return (flags, rest);
+        let (word, after) = rest.split_once(' ').unwrap_or((rest, ""));
+        match word {
+            "-r" => o.flags |= SPAWN_RESTART,
+            "-s" => o.flags |= SPAWN_MAY_SPAWN,
+            "-m" => {
+                let (n, more) = after.trim_start().split_once(' ').unwrap_or((after.trim_start(), ""));
+                match n.parse::<u64>() {
+                    Ok(mib) if mib > 0 => o.mem_pages = mib << 8,
+                    _ => return (o, rest),
+                }
+                rest = more.trim_start();
+                continue;
+            }
+            _ => return (o, rest),
         }
-        flags |= f;
-        rest = r.trim_start();
+        rest = after.trim_start();
     }
 }
 
@@ -76,7 +88,7 @@ pub(crate) fn restart_flag(mut rest: &str) -> (u64, &str) {
 /// an endpoint of its own (`self`) and registers a client handle to it. With `-r`
 /// the kernel restarts it when it crashes (`SPAWN_RESTART`); with `-s` it
 /// may spawn tasks itself (`SPAWN_MAY_SPAWN`: the shell starts apps).
-pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, flags: u64) {
+pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
     let wait = mode == Mode::Run;
     let cmd = match mode {
         Mode::Run => "run",
@@ -101,7 +113,7 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, flags: u64) {
     }
     let (prog, args) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
     if prog.is_empty() {
-        println!("usage: {} [-r] [-s] [+h...] <program> [args]", cmd);
+        println!("usage: {} [-r] [-s] [-m <MiB>] [+h...] <program> [args]", cmd);
         return;
     }
     let slot = jobs_table().iter().position(|j| j.h == 0);
@@ -147,7 +159,8 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, flags: u64) {
         }
     }
     let mut a = spawn_args(&buf[..len], svc, args.as_bytes());
-    a.flags |= flags;
+    a.flags |= opts.flags;
+    a.mem_pages = opts.mem_pages;
     let out = output_copy();
     let names = handle_dup(handle("names"), R_CALL | R_GRANT);
     let given = [(ep, "self"), (if is_err(out) { 0 } else { out }, "console"), (if is_err(names) { 0 } else { names }, "names")];

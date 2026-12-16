@@ -342,6 +342,9 @@ pub const E_FULL: u64 = -15i64 as u64;
 /// A device failed the request (an NVMe command came back with an error,
 /// or never came back).
 pub const E_IO: u64 = -16i64 as u64;
+/// The task's memory limit (`TaskInfo::mem_limit`) doesn't leave room for
+/// it.
+pub const E_LIMIT: u64 = -17i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0
@@ -365,6 +368,7 @@ pub fn err_name(v: u64) -> &'static str {
         E_NOTEMPTY => "E_NOTEMPTY",
         E_FULL => "E_FULL",
         E_IO => "E_IO",
+        E_LIMIT => "E_LIMIT",
         _ if is_err(v) => "error",
         _ => "ok",
     }
@@ -380,7 +384,10 @@ pub const SPAWN_HANDLES: usize = 24;
 /// Longest argument string.
 pub const ARGS_MAX: usize = 128;
 /// Largest KX image `spawn` takes.
-pub const SPAWN_MAX_IMAGE: u64 = 1 << 20;
+pub const SPAWN_MAX_IMAGE: u64 = config::SPAWN_IMAGE_MIB << 20;
+/// The memory a spawned task gets unless its spawner asks for less
+/// (`SpawnArgs::mem_pages`), in pages.
+pub const SPAWN_MEM_PAGES: u64 = config::TASK_MEM_MIB << 8;
 /// The child may spawn tasks too (only if the spawner may).
 pub const SPAWN_MAY_SPAWN: u64 = 1;
 /// Restart the child when it crashes (a fault, or `exit` with a nonzero
@@ -413,6 +420,9 @@ pub struct SpawnArgs {
     /// 0: none), which it finds it by (`handle_find`).
     pub names: [u64; SPAWN_HANDLES],
     pub flags: u64,
+    /// The child's memory limit, in pages (0: `SPAWN_MEM_PAGES`); never
+    /// more than the spawner's own.
+    pub mem_pages: u64,
 }
 
 impl SpawnArgs {
@@ -427,6 +437,7 @@ impl SpawnArgs {
             strip: [0; SPAWN_HANDLES],
             names: [0; SPAWN_HANDLES],
             flags: 0,
+            mem_pages: 0,
         }
     }
 }
@@ -491,6 +502,11 @@ pub struct TaskInfo {
     pub base: u64,
     /// What it may do beyond IPC (`PRIV_*`).
     pub privileges: u64,
+    /// Pages of memory counted against its limit: its image and stack,
+    /// its heap, and the memory objects it made that are alive.
+    pub mem_pages: u64,
+    /// The most `mem_pages` may be (`u64::MAX`: a boot task, no limit).
+    pub mem_limit: u64,
 }
 
 /// `TaskInfo::privileges`: a driver (I/O ports, IRQs, the framebuffer).
@@ -589,7 +605,7 @@ pub struct FbMapping {
 // ---------------------------------------------------------------------------
 
 /// Slots per task. Slot 0 is never used, so 0 means "no handle".
-pub const MAX_HANDLES: usize = 48;
+pub const MAX_HANDLES: usize = config::TASK_HANDLES as usize;
 
 pub const HANDLE_FREE: u64 = 0;
 /// May `recv` on an endpoint (and later mint client handles for it).

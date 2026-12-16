@@ -43,7 +43,7 @@ pub const MSIX_VIRT: u64 = 0xFFFF_D040_0000_0000;
 /// The kernel's copy of the image of restartable spawned task `tid` is
 /// mapped at IMAGE_VIRT + tid * IMAGE_STRIDE (see `image_alloc`).
 pub const IMAGE_VIRT: u64 = arch::IMAGE_VIRT;
-const IMAGE_STRIDE: u64 = 2 << 20;
+const IMAGE_STRIDE: u64 = abi::SPAWN_MAX_IMAGE.next_multiple_of(2 << 20);
 
 /// The DMA pool: physically contiguous pages set aside at boot, low enough
 /// for devices that address only 28 bits (QEMU's edu) or 32.
@@ -191,7 +191,9 @@ pub fn init(bi: &BootInfo) {
     assert!(*e & PTE_P == 0, "image windows overlap another kernel mapping");
     *e = alloc_frame().expect("out of memory") | PTE_P | PTE_W;
     for tid in 0..crate::task::MAX_TASKS as u64 {
-        assert!(map_kernel_tables(IMAGE_VIRT + tid * IMAGE_STRIDE), "out of memory");
+        for part in (0..IMAGE_STRIDE).step_by(2 << 20) {
+            assert!(map_kernel_tables(IMAGE_VIRT + tid * IMAGE_STRIDE + part), "out of memory");
+        }
     }
 
     let (free, _) = frame_stats();

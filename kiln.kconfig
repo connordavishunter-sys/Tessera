@@ -172,6 +172,64 @@ config IPC_TRACE_RING
       How many of the last traced IPC events the kernel keeps for
       glaze's `trace` (each is 64 bytes of kernel memory).
 
+menu "Limits"
+
+config KERNEL_TASKS
+    int "Task slots"
+    range 24 128
+    default 64
+    help
+      How many tasks there can be at once: the idle task, the boot
+      tasks, then the ones spawned. Each slot takes a 16 KiB kernel
+      stack, its FPU state and a window for the image of a restartable
+      task (kernel memory, whether or not a task is in it).
+
+config KERNEL_ENDPOINTS
+    int "Endpoints"
+    range 32 512
+    default 128
+    help
+      Endpoints in the kernel's table: the boot tasks' own, then those
+      made at run time (ep_create: servers, and every GUI window's).
+
+config TASK_HANDLES
+    int "Handle slots per task"
+    range 32 256
+    default 64
+    help
+      The size of every task's handle table (slot 0 is never used).
+
+config KERNEL_MEM_OBJECTS
+    int "Shared memory objects"
+    range 64 1024
+    default 256
+    help
+      Memory objects alive at once, every task's together (each task
+      may have made at most 32 of them).
+
+config SPAWN_IMAGE_MIB
+    int "Largest program (MiB)"
+    range 1 16
+    default 4
+    help
+      The largest KX image spawn takes. The kernel keeps a copy of a
+      restartable task's image, and glaze and init a buffer this big
+      to load programs into.
+
+config TASK_MEM_MIB
+    int "A spawned task's memory, by default (MiB)"
+    range 4 1024
+    default 64
+    help
+      How much memory a spawned task may have, unless its spawner asks
+      for less (SpawnArgs::mem_pages): its image and stack, its heap
+      and the memory objects it made that are alive. Past it,
+      mem_alloc and mem_create fail with E_LIMIT, and an image that
+      wouldn't fit isn't loaded. A child never gets more than its
+      spawner has. Boot tasks have no limit.
+
+endmenu
+
 choice KERNEL_LOG
     prompt "Kernel log"
     default KERNEL_LOG_NORMAL

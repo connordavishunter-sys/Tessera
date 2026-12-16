@@ -10,13 +10,14 @@ from ktest.session import PROMPT
 
 
 def ps(m):
-    """Run `ps` and return {name: (tid, state, pages, restarts, base, privileges)}."""
+    """Run `ps` and return {name: (tid, state, pages, restarts, base,
+    privileges, mem, limit)} (limit None: none)."""
     out = m.run("ps")
     rows = {}
     for line in out.split("\n"):
-        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+[\d.]+\s+(\d+)\s+(\d+)\s+([dpas-]{4})\s+0x([0-9a-f]+)\s*$", line)
+        f = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+[\d.]+\s+(\d+)\s+(\d+)\s+(\d+|-)\s+(\d+)\s+([dpas-]{4})\s+0x([0-9a-f]+)\s*$", line)
         if f:
-            rows[f[2]] = (int(f[1]), f[3], int(f[4]), int(f[5]), int(f[7], 16), f[6])
+            rows[f[2]] = (int(f[1]), f[3], int(f[4]), int(f[7]), int(f[9], 16), f[8], int(f[5]), None if f[6] == "-" else int(f[6]))
     check(rows, "ps printed no task rows", out)
     return rows
 

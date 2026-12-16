@@ -15,9 +15,10 @@ shout    pipe      filter   upper
 # may SET it, has a handle.
 time     time      time     restart private self=self
 # The shell: the operator's handles, from init's (@...) and to the servers
-# above, each named for what glaze finds it by. It may spawn tasks, and its
-# console handle may reboot and power off.
-glaze    glaze     glaze    restart private spawn
+# above, each named for what glaze finds it by. It may spawn tasks (each
+# with as much memory as it has, at most), its console handle may reboot
+# and power off, and it may have 256 MiB.
+glaze    glaze     glaze    restart private spawn mem=256
          console=@console/call,grant,trace,POWER  ping=ping/send,call,grant,trace  self=self
          upper=upper/call,grant,trace,WIRE  rev=rev/call,grant,trace,WIRE
          grep=grep/call,grant,trace,WIRE  wc=wc/call,grant,trace,WIRE

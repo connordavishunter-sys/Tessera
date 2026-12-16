@@ -6,6 +6,7 @@ import re
 import time
 
 from ktest.check import check
+from ktest.kiln import MAX_ENDPOINTS, MAX_HANDLES
 from ktest.session import PROMPT
 from ktest.shell import free_kib, new_handle, ps, raw, since, trace_events
 
@@ -156,16 +157,18 @@ def test_shm_surfaces(m, st):
 
 
 def test_endpoint_reuse(m, st):
-    """Endpoints made at run time take slots 10-63; a dead one's slot is
-    reused once no handle names it, so starting and killing services more
-    times than there are slots keeps working."""
+    """Endpoints made at run time take the slots after the boot tasks' (to
+    MAX_ENDPOINTS); a dead one's slot is reused once no handle names it, so
+    starting and killing services more times than there are slots keeps
+    working."""
     before = free_kib(m)
     # A handle to a dead endpoint pins its slot: through all the churn
     # below it must keep naming the dead endpoint, never a new one.
     m.run("serve old pipe filter upper")
     held = re.fullmatch(r"names: 'old' \(pipe\) is in slot (\d+)\n", m.run("names get old"))[1]
     m.run("kill 1")
-    for i in range(60):
+    n = MAX_ENDPOINTS - 4  # more than the run-time slots
+    for i in range(n):
         out = m.run(f"serve s{i} pipe filter upper")
         check(re.search(r"serve: job 1: task \d+ 's\d+'\n$", out), f"serve #{i}", out)
         if i % 20 == 0:
@@ -175,7 +178,7 @@ def test_endpoint_reuse(m, st):
         out = m.run(f"call {held} OPEN 500")
         check("E_DEAD" in out, f"with s{i} running, a handle to a dead endpoint didn't fail with E_DEAD", out)
         check("was killed" in m.run("kill 1"), f"kill #{i}")
-    check(m.run("names") == "names: dropped 's59': its server is gone\n shout            pipe\n", "names after the churn")
+    check(m.run("names") == f"names: dropped 's{n - 1}': its server is gone\n shout            pipe\n", "names after the churn")
     out = m.run(f"call {held} OPEN")
     check("E_DEAD" in out, "a handle to a dead endpoint came to name a new one", out)
     m.run(f"close {held}")
@@ -200,7 +203,7 @@ def test_restart_handles(m, st):
     since(m, start, r"hello: probe 4: E_DEAD")
     m.run(f"close {old}")  # now only the kernel's restart copy names it
     m.run("names")  # drops 'old'
-    for i in range(56):
+    for i in range(MAX_ENDPOINTS - 8):
         out = m.run(f"serve s{i} pipe filter upper")
         f = re.search(r"serve: job (\d+): task \d+ 's\d+'\n$", out)
         check(f, f"serve #{i}", out)
@@ -383,22 +386,25 @@ def test_handle_passing(m, st):
     check(raw(m, "call ping PRINT +31 empty")[0] == "E_BADHANDLE", "an empty slot was passed")
 
     # Fill ping's table, two passed handles at a time. Each call also needs a
-    # slot for its reply handle, so with 46 free slots (48, less slot 0 and
-    # ping's own endpoint) 22 calls fit and the 23rd fails as a whole.
+    # slot for its reply handle, so with MAX_HANDLES - 2 free slots (less
+    # slot 0 and ping's own endpoint; 62 by default) 30 calls fit and the
+    # 31st fails as a whole.
+    free = MAX_HANDLES - 2
+    expect = (free - 1) // 2 * 2
     kept = 0
-    for i in range(30):
+    for i in range(expect // 2 + 5):
         out = m.run("call ping KEEP +ping +ping")
         if ": E_NOSPACE" in out:
             break
         f = re.search(r"reply args\[0\] = (\d+)", out)
         check(f and int(f[1]) == kept + 2, f"KEEP #{i + 1}", out)
         kept += 2
-    check(kept == 44, f"ping's table took {kept} passed handles before E_NOSPACE, expected 44")
+    check(kept == expect, f"ping's table took {kept} passed handles before E_NOSPACE, expected {expect}")
     # Nothing was half-passed: one handle (two slots with the reply) still fits.
     out = m.run("call ping KEEP +ping")
-    check("reply args[0] = 45" in out, "a failed message left a handle behind", out)
+    check(f"reply args[0] = {expect + 1}" in out, "a failed message left a handle behind", out)
     out = m.run("call ping FREE")
-    check("reply args[0] = 45" in out, "FREE", out)
+    check(f"reply args[0] = {expect + 1}" in out, "FREE", out)
 
     # Minting: the owner of glaze's endpoint makes a badged client handle.
     visitor = new_handle(m, "mint self visitor call")

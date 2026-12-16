@@ -58,8 +58,9 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
 - **G6. A terminal running glaze** (step 15). Done: `term`, its console a text
   grid (`gfx::grid`) served on its window's endpoint.
 
-Then: virtio-gpu and virtio-input (steps 10 and 11), limits (step 7) as
-the GUI runs into them, threads (step 8), lifecycle cleanup (step 9).
+Then: limits (step 7, done), threads (step 8), lifecycle cleanup (step
+9). virtio-gpu and virtio-input (steps 10 and 11) wait: the UEFI
+framebuffer and USB input are enough for now.
 
 ## Refactoring, before step 6
 
@@ -213,7 +214,9 @@ source, with its own OVMF build (see the README's "Run in Bochs").
 7. **Limits and accounting.** Grow, or make configurable, the tables:
    tasks (22 spawned), run-time endpoints (55), handles per task (48),
    shared-memory objects (64), and program size (1 MiB). Count each
-   spawned task's memory against a limit.
+   spawned task's memory against a limit. Done: kiln.kconfig's Limits (64
+   tasks, 128 endpoints, 64 handles, 256 objects, 4 MiB programs by
+   default), and a memory limit per spawned task (`E_LIMIT`).
 8. **Threads within a task.** Several schedulable contexts sharing one
    address space and one handle table: a render thread beside the event
    loop. Even on one CPU, ulib's heap then needs a lock, since a thread

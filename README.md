@@ -19,24 +19,27 @@ a reboot. The disk drivers write that partition and nothing else.
 ```
 kiln - a tiny x86_64 microkernel (UEFI), shell: glaze
 kiln> ps
- TID  NAME        STATE           CPU%  PAGES  RESTARTS  PRIV  BASE
-   0  idle        ready           99.7      0         0  ----  0x0
-   1  console     recv-blocked     0.1     53         0  d---  0x1b96f000
-   2  edu         recv-blocked     0.0     21         0  -p--  0x522d9000
+ TID  NAME        STATE           CPU%  PAGES    MEM  LIMIT  RESTARTS  PRIV  BASE
+   0  idle        ready           91.0      0      0      -         0  ----  0x0
+   1  console     recv-blocked     8.0     57     57      -         0  d---  0x7b9c5000
+   2  edu         recv-blocked     0.0     21     21      -         0  -p--  0x5455000
    ...
-   9  init        sleeping         0.0    285         0  ---s  0x2d54f000
-  10  diskfs      recv-blocked     0.0    272         0  ----  0x1933f000
-  11  rng         recv-blocked     0.0      8         0  -p--  0x604b000
-  12  vblk        recv-blocked     0.0     26         0  -p--  0x3c1a5000
-  13  ping        recv-blocked     0.0     20         0  ----  0x4f6cc000
-  14  upper       recv-blocked     0.0     21         0  ----  0x2bda7000
-  ...
-  18  wasm        recv-blocked     0.0    179         0  ----  0x1d2cf000
-  19  shout       recv-blocked     0.0     21         0  ----  0x5fca4000
-  20  time        recv-blocked     0.0     22         0  ----  0x6b27b000
-  21  glaze       running          0.0     56         0  ---s  0x43e46000
+   5  ramdisk     recv-blocked     0.0     19   3091      -         0  ----  0x5f852000
+   6  fs          recv-blocked     0.1    273    273      -         0  ----  0x6d718000
+   ...
+   9  init        sleeping         0.3   1056   1056      -         0  ---s  0x3c0c5000
+  10  diskfs      recv-blocked     0.0    273    289      -         0  ----  0x505b4000
+   ...
+  14  display     recv-blocked     0.0     29   1029      -         0  d---  0x55a52000
+  15  ping        recv-blocked     0.0     21     21  16384         0  ----  0x6c412000
+  16  upper       recv-blocked     0.0     22     22  16384         0  ----  0xd397000
+   ...
+  20  wasm        recv-blocked     0.0    179    179  16384         0  ----  0x57a8000
+  21  shout       recv-blocked     0.0     22     22  16384         0  ----  0x2b173000
+  22  time        recv-blocked     0.0     23     23  16384         0  ----  0x1fd2e000
+  23  glaze       running          0.0     74     74  65536         0  ---s  0x2e846000
 kiln> ps | grep ping | upper
-  13  PING        RECV-BLOCKED     0.0     20         0  ----  0X4F6CC000
+  15  PING        RECV-BLOCKED     0.0     21     21  16384         0  ----  0X6C412000
 kiln> rng 8
 rng: 8 bytes: 3f 9a 07 c2 51 e8 6d 14
 kiln> time
@@ -157,6 +160,7 @@ and the programs use:
 | Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme, rng, vblk; the disk fs comes with either disk driver); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
 | File system | the ramdisk's size (2 to 16 MiB, 12 by default, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
 | Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
+| Kernel, Limits | the tables: task slots (64 by default), endpoints (128), handle slots per task (64), memory objects (256); the largest program (4 MiB); and the memory a spawned task gets unless its spawner asks for less (64 MiB) |
 
 The kernel starts only the boot programs the configuration keeps, and
 doesn't look for the others on the ESP, so calls to their endpoints get
@@ -670,14 +674,22 @@ The spawned-task tests:
   same slot on the same endpoint, its job's task handle still naming it;
   killed for good (its endpoint dead), a `-r` task exiting with 0 not
   restarted, a memory handle refused, and no memory lost;
-- the free spawn slots (13) filling up and being freed;
+- the free task slots (40 by default) filling up, by a few jobs and a
+  `hello fill` that may spawn, and being freed;
+- memory limits (`memory_limit`): `ps` shows none for the boot tasks,
+  256 MiB for glaze and the default for init's other services; `run -m 1
+  hello eat` takes a memory object and then heap up to 1 MiB, gets
+  `E_LIMIT` for more, and gets the object's pages back once it closes it;
+  `hello tight` spawns with a limit of its own, never more than its
+  spawner's, and too small for the image refuses the spawn; no memory is
+  lost;
 - services: init's `shout`, a spawned task looking it up and using it,
   glaze serving another, a name registered twice refused, and a dead
   service's endpoint failing with `E_DEAD` and its name dropped;
-- 60 services started and killed, more than there are endpoint slots,
+- more services started and killed than there are endpoint slots,
   while a handle to a dead endpoint keeps naming it;
-- a restartable task that closes a handle it was given, restarted 56
-  times through that churn: each restart's copy still names the dead
+- a restartable task that closes a handle it was given, restarted
+  through that churn: each restart's copy still names the dead
   endpoint, never a live new one in its slot;
 - a name server restart, which loses the registrations but not the
   services.
@@ -718,7 +730,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
 | `ps` | tasks, IPC state, CPU share, pages, restarts, privileges (`d` driver, `p` PCI, `a` ACPI, `s` may spawn) and image base |
-| `run [-r] [-s] [+h…] <prog> [args]` | (`-r`: the kernel restarts it if it crashes; `-s`: it may spawn tasks itself, as the shell does) reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
+| `run [-r] [-s] [-m <MiB>] [+h…] <prog> [args]` | (`-r`: the kernel restarts it if it crashes; `-s`: it may spawn tasks itself, as the shell does; `-m`: it may have at most that much memory, less than the default) reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
 | `start [+h…] <prog> [args]`, `jobs`, `wait <job> [ms]`, `kill <job>` | the same without waiting: the task becomes a job, which `jobs` lists (running or how it ended), `wait` waits for and `kill` ends |
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
 | `names [get <name>\|crash]` | the services registered with the name server; `get` puts a handle to one in glaze's table; `crash` kills the name server, which loses the registrations |
@@ -1098,7 +1110,8 @@ of data.
 **Handles and endpoints.** Tasks don't name each other by task ID: no IPC
 call takes one, `abi` defines no task numbers, and a server can't choose
 which client to receive from, only which endpoint. Task IDs appear only in
-`ps` and the kernel's log. Each task has a table of 48 handles, and IPC goes
+`ps` and the kernel's log. Each task has a table of 64 handles
+(kiln.kconfig's `TASK_HANDLES`), and IPC goes
 through them:
 
 - an *owner* handle receives on an endpoint;
@@ -1338,7 +1351,7 @@ upper    pipe      filter   restart private self=self  upper
 ...
 shout    pipe      filter   upper
 time     time      time     restart private self=self
-glaze    glaze     glaze    restart private spawn
+glaze    glaze     glaze    restart private spawn mem=256
          console=@console/call,grant,trace,POWER  ping=ping/send,call,grant,trace  self=self
          upper=upper/call,grant,trace,WIRE  ...  diskfs=@diskfs/call,grant,trace,WRITE
          rng=@rng/call,grant,trace  time=time/call,grant,trace,SET  vblk=@vblk/call,trace
@@ -1346,7 +1359,8 @@ glaze    glaze     glaze    restart private spawn
 
 An entry that gives no handles gets its endpoint (`self`), init's console
 (`console`) and the name server without `REGISTER` (`names`), and unless it is `private`, init registers a client
-handle to its endpoint under its name. The `names` server keeps
+handle to its endpoint under its name; `mem=MiB` sets its memory limit
+(see Memory limits). The `names` server keeps
 those handles: `REGISTER` (which needs a right only init and glaze have)
 stores one under a name, and `LOOKUP` hands out a copy. So `/etc/init`'s
 `shout pipe filter upper` starts a fifth filter, in upper-case mode, that
@@ -1357,6 +1371,17 @@ restartable. A restarted init skips the services still running.
 The name server holds the registrations in its own handle table, so a
 restart loses them (whoever registered must again); a name whose endpoint
 has died is dropped the next time anyone asks.
+
+**Memory limits.** Every spawned task has a memory limit
+(`TaskInfo::mem_limit`), which `ps` shows in pages (`LIMIT`, `-` for the
+boot tasks, which have none) beside what counts against it (`MEM`): its
+image and stack, its heap, and the memory objects it made that are
+alive. Past it, `mem_alloc` and `mem_create` fail with `E_LIMIT`, and a
+program whose image and stack wouldn't fit isn't loaded (`spawn`:
+`E_LIMIT`). A spawner sets it (`SpawnArgs::mem_pages`; 0 for
+kiln.kconfig's `TASK_MEM_MIB`, 64 MiB), never higher than its own: init
+gives glaze 256 MiB (`mem=256` in `/etc/init`), glaze its programs the
+default or less (`run -m <MiB>`). A restart starts the count again.
 
 **The heap.** Programs can use `alloc` (`Vec`, `Box`, `String`,
 `BTreeMap`...): ulib's global allocator (`ulib::heap`) is the `heap` crate over
@@ -2043,12 +2068,15 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   partition (virtio before NVMe); the other's partition is left alone.
   User mode has no disk yet.
 - The boot tasks (the drivers, the servers and init), their endpoints and
-  their handles are fixed in the boot manifest, built into the kernel. 22 tasks can be spawned,
-  init's nine among them, from programs of at most 1 MiB (the kernel's
-  limit), with at most 54 run-time endpoints. Spawned tasks are not
-  counted against any memory limit (each may take up to `HEAP_MAX` with
-  `mem_alloc`, and a restartable one's image copy is kernel memory), and
-  outlive their spawner: task handles can't be passed, so once the spawner
+  their handles are fixed in the boot manifest, built into the kernel.
+  The kernel's tables are fixed at build time (kiln.kconfig's Limits:
+  by default 64 task slots, 49 of them for spawned tasks, init's nine
+  among them; 128 endpoints, about 118 for run time; programs of at most
+  4 MiB). A spawned task's memory limit counts what it maps and the
+  objects it made, not the kernel memory it costs (its slot, page
+  tables, a restartable one's image copy), and nothing limits a task's
+  children together: each may have up to its spawner's limit. Boot tasks
+  have none. Spawned tasks outlive their spawner: task handles can't be passed, so once the spawner
   is gone (glaze restarted, say) nothing can end them. A restartable task
   that crashes at once is restarted at once, forever: there is no backoff
   and no limit. The name server forgets its registrations when it
@@ -2070,8 +2098,10 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
 - Shared memory: objects of up to 64 MiB (16384 pages), 256 in the
   system and 32 alive per creating task, up to 32 mappings per task; no
   resizing (make a new object and revoke the old one). Making an object
-  zeroes all of it in the system call. Nothing yet limits the memory a
-  task's objects hold, other than their count (step 7 of PLAN.md).
+  zeroes all of it in the system call. An object counts against the
+  memory limit of the task that made it while it lives, wherever its
+  handles went; once that task ends or restarts, it counts against no
+  one.
 - RAM must lie below 4 GiB, the size of the direct map. (The framebuffer
   may be anywhere.)
 

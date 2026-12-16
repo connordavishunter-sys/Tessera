@@ -119,7 +119,7 @@ const UNUSED: Endpoint =
 /// Endpoints `0..BOOT_EPS` are the boot tasks' (boot.rs); from there on
 /// they are made at run time (`ep_create`).
 pub use boot::BOOT_EPS;
-pub const MAX_ENDPOINTS: usize = 65;
+pub const MAX_ENDPOINTS: usize = abi::config::KERNEL_ENDPOINTS as usize;
 
 /// The boot endpoints, in the order the boot tasks with a protocol come in
 /// the manifest.

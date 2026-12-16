@@ -23,6 +23,9 @@ pub fn mem_alloc(pages: u64) -> u64 {
     if pages == 0 || pages > HEAP_MAX / PAGE || t.heap_used + pages * PAGE > HEAP_MAX {
         return E_NOSPACE;
     }
+    if !t.mem_fits(pages) {
+        return E_LIMIT;
+    }
     // Leave some memory for page tables and restarts.
     if mm::frame_stats().0 < pages + 256 {
         return E_NOSPACE;

@@ -7,7 +7,7 @@ use crate::cap::{self, Handle};
 use crate::trace;
 use abi::{BootInfo, Framebuffer, MAX_MODULES, Message, SpawnArgs, TraceEvent, ARGS_MAX, E_DEAD, E_FULL, E_INVAL, E_NOSPACE, E_TIMEOUT, IRQ_BADGE, KLOG_IRQ, TIMER_IRQ, MAX_HANDLES, MAX_REPLAYS, SPAWN_HANDLES, TR_IRQ, TR_REPLAY};
 
-pub const MAX_TASKS: usize = 35;
+pub const MAX_TASKS: usize = abi::config::KERNEL_TASKS as usize;
 
 // The boot tasks are tasks 1 to `boot::BOOT_TASKS`, in the order the boot
 // manifest (boot.rs) lists them. Only the kernel knows the numbers: tasks
@@ -123,10 +123,26 @@ pub struct Task {
     /// Loaded but not yet run: its first entry is straight into user mode.
     pub fresh: bool,
     pub restarts: u64,
+    /// Pages mapped for it: its image, stack and heap.
     pub user_pages: u64,
+    /// Pages of the memory objects this instance made that are alive.
+    pub obj_pages: u64,
+    /// The most `user_pages + obj_pages` may be (`u64::MAX`: no limit, a
+    /// boot task's).
+    pub mem_limit: u64,
 }
 
 impl Task {
+    /// Pages counted against `mem_limit`.
+    pub fn mem_used(&self) -> u64 {
+        self.user_pages + self.obj_pages
+    }
+
+    /// Whether `pages` more fit within the limit.
+    pub fn mem_fits(&self, pages: u64) -> bool {
+        self.mem_used().checked_add(pages).is_some_and(|n| n <= self.mem_limit)
+    }
+
     const EMPTY: Task = Task {
         state: State::Free,
         name: [0; 16],
@@ -168,6 +184,8 @@ impl Task {
         fresh: false,
         restarts: 0,
         user_pages: 0,
+        obj_pages: 0,
+        mem_limit: u64::MAX,
     };
 }
 
@@ -303,8 +321,11 @@ struct Loaded {
 /// Validate a KX image and load it into `pml4` at a random page-aligned
 /// base. Everything allocated is mapped into `pml4`, so on failure the
 /// caller frees it all at once.
-fn load_kx(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'static str> {
+fn load_kx(pml4: u64, img: &[u8], pages: &mut u64, limit: u64) -> Result<Loaded, &'static str> {
     let k = kx::validate(img).map_err(|e| e.message())?;
+    if (k.image_size as u64).div_ceil(PAGE) + k.stack_pages as u64 > limit {
+        return Err(OVER_LIMIT);
+    }
     let slots = (IMAGE_LIMIT - mm::USER_BASE - k.image_size as u64) / PAGE + 1;
     let base = mm::USER_BASE + arch::random() % slots * PAGE;
     for s in k.segments() {
@@ -408,6 +429,7 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     t.target = NOBODY;
     t.cpu_ns = 0;
     t.user_pages = 0;
+    t.obj_pages = 0; // what the last instance made is no longer counted
     t.pml4 = 0;
     t.base = 0;
     t.mmio_used = 0;
@@ -416,7 +438,7 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     t.phys_used = 0;
     debug_assert!(t.shm_maps.iter().all(|m| m.obj == 0));
     let Some(pml4) = mm::new_address_space() else { return Err("out of memory") };
-    let entry = match build_user_image(pml4, img, &mut t.user_pages) {
+    let entry = match build_user_image(pml4, img, &mut t.user_pages, t.mem_limit) {
         Ok(l) => {
             t.base = l.base;
             l.entry
@@ -436,10 +458,14 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Why an image wasn't loaded: it and its stack are more than the task's
+/// memory limit.
+const OVER_LIMIT: &str = "over its memory limit";
+
 /// Load the program and its stack into `pml4`. Everything allocated is
 /// mapped into `pml4`, so on failure the caller frees it all at once.
-fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64) -> Result<Loaded, &'static str> {
-    let l = load_kx(pml4, img, pages)?;
+fn build_user_image(pml4: u64, img: &[u8], pages: &mut u64, limit: u64) -> Result<Loaded, &'static str> {
+    let l = load_kx(pml4, img, pages, limit)?;
     // From the bottom up, so the pages are usually contiguous (see mm::init).
     for i in (1..=l.stack_pages).rev() {
         let f = mm::alloc_frame().ok_or("out of memory")?;
@@ -498,6 +524,10 @@ pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64
     t.args_len = (a.args_len as usize).min(ARGS_MAX);
     t.args = a.args;
     t.restarts = 0;
+    // As much memory as asked for, or the default; never more than the
+    // spawner's own limit.
+    let asked = if a.mem_pages == 0 { abi::SPAWN_MEM_PAGES } else { a.mem_pages };
+    t.mem_limit = asked.min(k().tasks[parent].mem_limit);
     for (i, &h) in a.handles.iter().enumerate() {
         let given = match h {
             0 => Handle::FREE,
@@ -519,7 +549,11 @@ pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64
             t.own_image = false;
         }
         t.image = &[];
-        return Err(if why == "out of memory" { E_FULL } else { E_INVAL });
+        return Err(match why {
+            "out of memory" => E_FULL,
+            OVER_LIMIT => abi::E_LIMIT,
+            _ => E_INVAL,
+        });
     }
     let kk = k();
     kk.tasks[tid].handle_serial = kk.tasks[tid].serial;

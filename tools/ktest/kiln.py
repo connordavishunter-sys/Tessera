@@ -7,9 +7,22 @@ import re
 # The repository's root (tools/ktest/../..).
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-# The kernel's task slots (slot 0 is idle).
-TASK_RS = os.path.join(ROOT, "kernel", "src", "task.rs")
-MAX_TASKS = int(re.search(r"pub const MAX_TASKS: usize = (\d+);", open(TASK_RS).read())[1])
+
+
+def kconfig_default(name):
+    """kiln.kconfig's default for int option `name` (the tests expect the
+    defaults)."""
+    text = open(os.path.join(ROOT, "kiln.kconfig")).read()
+    return int(re.search(rf"^config {name}\n(?:    .*\n)*?    default (\d+)$", text, re.M)[1])
+
+
+# The kernel's task slots (slot 0 is idle), endpoints, handle slots per
+# task, a spawned task's memory limit (pages) and the largest program.
+MAX_TASKS = kconfig_default("KERNEL_TASKS")
+MAX_ENDPOINTS = kconfig_default("KERNEL_ENDPOINTS")
+MAX_HANDLES = kconfig_default("TASK_HANDLES")
+SPAWN_MEM_PAGES = kconfig_default("TASK_MEM_MIB") << 8
+SPAWN_MAX_IMAGE = kconfig_default("SPAWN_IMAGE_MIB") << 20
 # The boot tasks, in the order of the kernel's boot manifest (tasks 1, 2, ...),
 # and the services init starts, in the order /etc/init lists them (the next
 # tasks). The tests find tasks by name; these say where each should be.
@@ -37,7 +50,7 @@ BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "nam
 INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello", "demo", "fonts", "shell", "term")
 # The ramdisk's size (kiln.kconfig's default RAMDISK_MIB), and the log
 # segments (128 KiB) its volume has after the two checkpoint blocks.
-RAMDISK_MIB = 12
+RAMDISK_MIB = kconfig_default("RAMDISK_MIB")
 RAMDISK_SEGMENTS = ((RAMDISK_MIB << 10) - 8) // 128
 # The toolkit's fonts, in /fonts (the Makefile's INITRD_FONTS).
 INITRD_FONTS = ("third_party/fonts/Inter-Regular.ttf", "third_party/fonts/JetBrainsMono-Regular.ttf")

@@ -59,6 +59,7 @@ SUITE = [
     ipc.test_events,
     tasks.test_restartable,
     tasks.test_task_slots,
+    tasks.test_memory_limit,
     tasks.test_services,
     ipc.test_endpoint_reuse,
     ipc.test_restart_handles,

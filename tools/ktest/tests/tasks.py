@@ -5,7 +5,7 @@ import re
 import time
 
 from ktest.check import check
-from ktest.kiln import MAX_TASKS
+from ktest.kiln import MAX_TASKS, SPAWN_MEM_PAGES
 from ktest.session import PROMPT
 from ktest.shell import expect_new_glaze_base, free_kib, ps, raw, since
 
@@ -159,15 +159,49 @@ def test_task_slots(m, st):
     before = free_kib(m)
     last = max(row[0] for row in ps(m).values())
     free = MAX_TASKS - 1 - last
-    for j in range(1, free + 1):
+    # A few as glaze's jobs, the rest by a hello that may spawn, which
+    # takes a slot itself, until the kernel refuses.
+    jobs = 4
+    for j in range(1, jobs + 1):
         out = m.run("start hello forever")
         check(out.endswith(f"start: job {j}: task {last + j} 'hello'\n"), f"start {j}", out)
-    out = m.run("start hello forever")
-    check(out == "start: hello: E_NOSPACE\n", f"spawned task {free + 1} of {free}", out)
-    for j in range(1, free + 1):
+    out = m.run("run -s +fs hello fill", 20)
+    check(re.search(rf"^hello: fill: spawned {free - jobs - 1}, then E_NOSPACE\n", out, re.M), f"{free} free slots filled", out)
+    for j in range(1, jobs + 1):
         check("was killed" in m.run(f"kill {j}"), f"kill {j}")
     check(m.run("run hello exit 1").endswith("exited with 1\n"), "spawning after the slots were freed")
     check(free_kib(m) == before, "spawned tasks leaked memory")
+
+
+def test_memory_limit(m, st):
+    """A spawned task's memory is counted against a limit: its image and
+    stack, its heap and the memory objects it made that are alive. Past
+    it, mem_alloc and mem_create fail with E_LIMIT, and a closed object
+    gives its pages back. Boot tasks have none; init gives glaze 256 MiB
+    (/etc/init's mem=256), glaze's children kiln.kconfig's default unless
+    `-m` asks for less, and a child never more than its spawner. An image
+    bigger than the limit isn't loaded."""
+    rows = ps(m)
+    check(rows["init"][7] is None and rows["fs"][7] is None, "boot tasks have no limit", rows["init"])
+    check(rows["glaze"][7] == 256 << 8, "glaze's 256 MiB", rows["glaze"])
+    check(rows["ping"][7] == SPAWN_MEM_PAGES, "init's other services: the default", rows["ping"])
+    check(0 < rows["glaze"][6] <= rows["glaze"][7], "glaze's memory, counted", rows["glaze"])
+    before = free_kib(m)
+    out = m.run("run -m 1 hello eat")
+    f = re.search(r"^hello: eat: from (\d+) pages, a 64-page object, then (\d+) of heap, then E_LIMIT; "
+                  r"the object closed, 64 more, then E_LIMIT; mem_create: E_LIMIT; (\d+) of 256 pages\n", out, re.M)
+    check(f, "eating 1 MiB", out)
+    start, heap, used = int(f[1]), int(f[2]), int(f[3])
+    check(start + 64 + heap <= 256 < start + 64 + heap + 16 and used == start + heap + 64, "up to the limit, not past it", out)
+    out = m.run("run hello limit")
+    check(re.search(rf"^hello: limit: {SPAWN_MEM_PAGES} pages, ", out, re.M), "the default for glaze's", out)
+    out = m.run("run -m 8 -s +fs hello tight 1000000")
+    check(re.search(rf"^hello: limit: {8 << 8} pages, ", out, re.M), "no more than the spawner's", out)
+    out = m.run("run -s +fs hello tight 100")
+    check(re.search(r"^hello: limit: 100 pages, ", out, re.M), "less, when asked", out)
+    out = m.run("run -s +fs hello tight 10")
+    check(re.search(r"^hello: tight 10: E_LIMIT\n", out, re.M), "an image bigger than the limit", out)
+    check(free_kib(m) == before, "memory left behind", (free_kib(m), before))
 
 
 def test_services(m, st):

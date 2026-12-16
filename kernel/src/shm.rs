@@ -25,10 +25,10 @@
 use crate::KCell;
 use crate::mm::{self, PAGE};
 use crate::task;
-use abi::{E_BADHANDLE, E_FULL, E_INVAL, E_NOSPACE, MEM_GUARD, MEM_MAPS, MEM_MAX_PAGES, MEM_OBJECTS};
+use abi::{E_BADHANDLE, E_FULL, E_INVAL, E_LIMIT, E_NOSPACE, MEM_GUARD, MEM_MAPS, MEM_MAX_PAGES, MEM_OBJECTS};
 
 /// Objects in the system at once.
-pub const MAX_OBJECTS: usize = 256;
+pub const MAX_OBJECTS: usize = abi::config::KERNEL_MEM_OBJECTS as usize;
 /// Frame numbers in a page of an object's frame list.
 const PER_LIST: usize = (PAGE / 8) as usize;
 const LIST_PAGES: usize = (MEM_MAX_PAGES as usize).div_ceil(PER_LIST);
@@ -98,6 +98,9 @@ pub fn create(tid: usize, pages: u64) -> Result<usize, u64> {
     if objects().iter().filter(|o| o.refs > 0 && o.creator == me).count() >= MEM_OBJECTS {
         return Err(E_FULL);
     }
+    if !task::k().tasks[tid].mem_fits(pages) {
+        return Err(E_LIMIT);
+    }
     let Some(i) = objects().iter().position(|o| o.refs == 0) else { return Err(E_NOSPACE) };
     let o = &mut objects()[i];
     for l in 0..(pages as usize).div_ceil(PER_LIST) {
@@ -121,6 +124,8 @@ pub fn create(tid: usize, pages: u64) -> Result<usize, u64> {
     o.pages = pages as usize;
     o.refs = 1;
     o.creator = me;
+    // Counted against its maker's limit while it lives.
+    task::k().tasks[tid].obj_pages += pages;
     Ok(i)
 }
 
@@ -138,6 +143,13 @@ pub fn release(i: usize) {
     o.refs -= 1;
     if o.refs == 0 {
         let n = o.pages;
+        // No longer counted against its maker, if that is still the same
+        // instance (a restart or a new task in the slot starts at 0).
+        let (tid, serial) = o.creator;
+        let t = &mut task::k().tasks[tid];
+        if t.serial == serial {
+            t.obj_pages = t.obj_pages.saturating_sub(n as u64);
+        }
         free_frames(o, n);
     }
 }

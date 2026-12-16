@@ -19,6 +19,8 @@
 //!   keeping its endpoint, so calls the dead instance took are replayed.
 //! - `spawn`: it may spawn tasks.
 //! - `private`: don't register it with the name server.
+//! - `mem=MiB`: how much memory it may have, instead of kiln.kconfig's
+//!   `TASK_MEM_MIB` (`SpawnArgs::mem_pages`).
 //! - `NAME=HANDLE` or `NAME=HANDLE/rights`: give it HANDLE, with only the
 //!   rights named (comma separated, as glaze's `handles` shows them), as a
 //!   handle called NAME (at most 8 bytes), which it finds it by
@@ -44,7 +46,7 @@ ulib::entry!(main);
 
 const CONF_MAX: usize = 4096;
 const ENTRIES: usize = 16;
-const OPTIONS: usize = 24;
+const OPTIONS: usize = 32;
 
 /// One service of `/etc/init`, and what init has made for it.
 #[derive(Clone, Copy)]
@@ -91,13 +93,18 @@ impl<'a> Entry<'a> {
         self.opts().contains(&flag)
     }
 
+    /// Its `mem=MiB` option, in pages (0: none).
+    fn mem_pages(&self) -> u64 {
+        self.opts().iter().find_map(|o| o.strip_prefix("mem=")?.parse::<u64>().ok()).map_or(0, |mib| mib << 8)
+    }
+
     /// Its `NAME=HANDLE[/rights]` options: (slot, name, handle, rights),
     /// slots numbered from 1 in order.
     fn slots(&self) -> impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)> + '_ {
         self.opts()
             .iter()
             .filter_map(|o| {
-                let (n, h) = o.split_once('=')?;
+                let (n, h) = o.split_once('=').filter(|(n, _)| *n != "mem")?;
                 let (h, rights) = h.split_once('/').map_or((h, None), |(h, r)| (h, Some(r)));
                 Some((n, h, rights))
             })
@@ -337,6 +344,7 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
     if e.has("spawn") {
         a.flags |= SPAWN_MAY_SPAWN;
     }
+    a.mem_pages = e.mem_pages();
     // The client handle to register, made while the endpoint is still ours.
     let public = ep != 0 && !e.has("private");
     let client = if public { handle_mint(ep, R_CLIENT, BADGE_INIT) } else { 0 };

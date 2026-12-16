@@ -7,7 +7,7 @@ use crate::*;
 pub(crate) fn ps() {
     let mut si = SysInfo::default();
     sysinfo(&mut si);
-    println!("\x1b[1m TID  NAME        STATE           CPU%  PAGES  RESTARTS  PRIV  BASE\x1b[0m");
+    println!("\x1b[1m TID  NAME        STATE           CPU%  PAGES    MEM  LIMIT  RESTARTS  PRIV  BASE\x1b[0m");
     for tid in 0..si.max_tasks {
         let mut t = TaskInfo::default();
         if task_info(tid, &mut t) != 0 || t.state == TASK_FREE {
@@ -23,17 +23,28 @@ pub(crate) fn ps() {
             }
         }
         println!(
-            " {:>3}  {:<10}  {:<14} {:>3}.{}  {:>5}  {:>8}  {}  {:#x}",
+            " {:>3}  {:<10}  {:<14} {:>3}.{}  {:>5}  {:>5}  {:>5}  {:>8}  {}  {:#x}",
             tid,
             name,
             task_state_name(t.state),
             pct / 10,
             pct % 10,
             t.user_pages,
+            t.mem_pages,
+            Limit(t.mem_limit),
             t.restarts,
             core::str::from_utf8(&privs).unwrap_or("?"),
             t.base
         );
+    }
+}
+
+/// A memory limit in pages, `-` for none.
+struct Limit(u64);
+
+impl core::fmt::Display for Limit {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.0 == u64::MAX { "-".fmt(f) } else { self.0.fmt(f) }
     }
 }
 
