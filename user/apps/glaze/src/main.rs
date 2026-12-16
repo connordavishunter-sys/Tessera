@@ -214,7 +214,8 @@ fn help() {
     println!("                  PRIV: d driver, p PCI, a ACPI, s may spawn)");
     println!("  run [-r] [-s] [-m MiB] [+h...] <prog> [args]  spawn /bin/<prog>.kx (or a path) and wait");
     println!("                  for it to end; it gets my output and the name server, and my handle h");
-    println!("                  for each +h; with -r the kernel restarts it if it crashes (all three);");
+    println!("                  for each +h (+%j: job j's task handle); with -r the kernel restarts");
+    println!("                  it if it crashes (all three);");
     println!("                  with -s it may spawn tasks too (the shell, which starts apps);");
     println!("                  -m: at most this much memory (the default: kiln.kconfig's)");
     println!("  start [+h...] <prog> [args]  the same, without waiting: it becomes a job");
@@ -236,7 +237,7 @@ fn help() {
     println!("  call <h> <label> [ms]  call through handle h with any label (name or number)");
     println!("  send <h> <label>       the same as a one-way send");
     println!("                         (both also take =n for args[0], +h to pass a handle, and text)");
-    println!("  dup <h> <rights>       copy a client handle with fewer rights");
+    println!("  dup <h> <rights>       copy a client, memory or task handle with fewer rights");
     println!("  mint <h> <badge> <rights>  make a client handle for the endpoint I own in h");
     println!("  close <h>              free a handle (h: a slot, or a name 'handles' shows)");
     println!("  trace <command>        run a command and show the IPC it caused (console, ping, filters)");

@@ -99,6 +99,10 @@ pub(crate) fn raw(is_call: bool, mut args: core::str::SplitWhitespace) {
 /// A handle argument: a slot number, or the name of one of my handles
 /// (`handles` shows them).
 pub(crate) fn slot_arg(s: &str) -> Option<u64> {
+    if let Some(j) = s.strip_prefix('%') {
+        // `%N`: job N's task handle.
+        return crate::cmds::jobs::job_handle(j.parse().ok()?);
+    }
     s.parse().ok().or_else(|| match handle(s) {
         0 => None,
         h => Some(h),
@@ -120,7 +124,7 @@ pub(crate) fn dup(mut args: core::str::SplitWhitespace) {
         return;
     };
     let Some(rights) = parse_rights(args) else {
-        println!("dup: rights are send, call, grant, trace, POWER, WIRE, WRITE, REVOKE or none");
+        println!("dup: rights are send, call, grant, trace, POWER, WIRE, WRITE, REVOKE, WAIT, KILL or none");
         return;
     };
     show_new("dup", handle_dup(h, rights));
@@ -194,6 +198,12 @@ pub(crate) fn handles() {
         }
         if hi.kind == HANDLE_MEMORY && hi.rights & R_MEM_REVOKE != 0 {
             print!(" REVOKE");
+        }
+        if hi.kind == HANDLE_TASK && hi.rights & R_TASK_WAIT != 0 {
+            print!(" WAIT");
+        }
+        if hi.kind == HANDLE_TASK && hi.rights & R_TASK_KILL != 0 {
+            print!(" KILL");
         }
         println!();
     }

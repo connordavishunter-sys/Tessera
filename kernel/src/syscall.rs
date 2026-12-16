@@ -694,6 +694,7 @@ fn handle_info(h: u64, uptr: u64) -> u64 {
         dead: match hd.kind {
             Kind::Owner | Kind::Client => !cap::endpoint(hd.object as usize).alive as u64,
             Kind::Task => (hd.state == cap::TASK_ENDED) as u64,
+            Kind::Reply => !cap::reply_live(task::me(), &hd) as u64,
             _ => 0,
         },
         exit: if hd.kind == Kind::Task && hd.state == cap::TASK_ENDED { hd.via as u64 } else { 0 },
@@ -894,6 +895,10 @@ fn spawn(uptr: u64) -> u64 {
             // The kernel would have to keep the object for the restarts.
             Kind::Memory if restart => return E_INVAL,
             Kind::Memory => {}
+            // A copy kept for the restarts wouldn't learn when its task ends.
+            Kind::Task if hd.rights as u64 & R_GRANT == 0 => return E_PERM,
+            Kind::Task if restart => return E_INVAL,
+            Kind::Task => {}
             // Only a run-time endpoint changes hands: a boot endpoint's owner
             // gets it back from the manifest when it restarts, and a kept
             // one's from what it was spawned with.
@@ -913,15 +918,16 @@ fn spawn(uptr: u64) -> u64 {
     match task::spawn_task(cur, &a, img) {
         Ok(tid) => {
             let serial = task::k().tasks[tid].handle_serial;
-            cap::put(cur, Handle { kind: Kind::Task, rights: 0, object: tid as u16, badge: serial, state: 0, via: 0, name: 0 })
+            cap::put(cur, Handle::task(tid, serial, R_TASK_WAIT | R_TASK_KILL | R_GRANT))
         }
         Err(e) => e,
     }
 }
 
-/// The task handle in slot `h` of the current task.
-fn task_handle(h: u64) -> Result<Handle, u64> {
+/// The task handle in slot `h` of the current task, if it has `right`.
+fn task_handle(h: u64, right: u64) -> Result<Handle, u64> {
     match cap::get(task::me(), h) {
+        Some(hd) if hd.kind == Kind::Task && hd.rights as u64 & right == 0 => Err(E_PERM),
         Some(hd) if hd.kind == Kind::Task => Ok(hd),
         _ => Err(E_BADHANDLE),
     }
@@ -930,7 +936,7 @@ fn task_handle(h: u64) -> Result<Handle, u64> {
 /// Wait up to `ms` milliseconds for the task behind task handle `h` to end;
 /// returns its exit status.
 fn task_wait(h: u64, ms: u64) -> u64 {
-    let hd = match task_handle(h) {
+    let hd = match task_handle(h, R_TASK_WAIT) {
         Ok(hd) => hd,
         Err(e) => return e,
     };
@@ -954,7 +960,7 @@ fn task_wait(h: u64, ms: u64) -> u64 {
 
 /// End the task behind task handle `h` (it may be the caller itself).
 fn task_kill(h: u64) -> u64 {
-    let hd = match task_handle(h) {
+    let hd = match task_handle(h, R_TASK_KILL) {
         Ok(hd) => hd,
         Err(e) => return e,
     };
@@ -987,7 +993,7 @@ fn thread_create(entry: u64, arg: u64, pages: u64) -> u64 {
     match task::thread_create(entry, arg, pages) {
         Ok(tid) => {
             let serial = task::k().tasks[tid].handle_serial;
-            cap::put(me, Handle { kind: Kind::Task, rights: 0, object: tid as u16, badge: serial, state: 0, via: 0, name: 0 })
+            cap::put(me, Handle::task(tid, serial, R_TASK_WAIT | R_TASK_KILL))
         }
         Err(e) => e,
     }

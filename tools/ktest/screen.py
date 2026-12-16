@@ -111,8 +111,9 @@ def check_screen(m, st, what):
     cols, rows = w // CW, h // CH
     stream = m.raw[m.raw.rindex("\x1b[2J\x1b[H"):]
     # The kernel's log lines (a task killed and restarted) go to serial
-    # only once the console has the screen.
-    stream = re.sub(r"(?m)^kiln: [^\n]*\n", "", stream)
+    # only once the console has the screen. One can land after glaze's
+    # prompt: a restart a crash loop put off comes after the prompt.
+    stream = re.sub(r"(?m)(^|(?<=> ))kiln: [^\n]*\n", "", stream)
     cells, (curx, cury) = model_terminal(stream, cols, rows)
     font = load_font()
     bg = bytes(SCREEN_BG)

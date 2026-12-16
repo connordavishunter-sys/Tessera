@@ -204,17 +204,20 @@ pub const SYS_PCI_ADDR_CONFIG: u64 = 30;
 /// with: let it through again. The kernel masks such a line when it fires.
 pub const SYS_IRQ_DONE: u64 = 31;
 /// `spawn(&SpawnArgs)`: start a task from a KX image in the caller's
-/// memory. Returns a task handle (`HANDLE_TASK`) for `task_wait` and
-/// `task_kill`. Only tasks given the right may spawn. With
+/// memory. Returns a task handle (`HANDLE_TASK`, with `R_TASK_WAIT`,
+/// `R_TASK_KILL` and `R_GRANT`) for `task_wait` and `task_kill`, which can be
+/// copied (`handle_dup`, with fewer rights) and passed on, so a session
+/// manager can end apps it didn't start. Only tasks given the right may spawn. With
 /// `SPAWN_RESTART` the kernel keeps a copy of the image and of the handles
 /// it was given, and restarts the task from them when it crashes, as it
 /// does a boot task.
 pub const SYS_SPAWN: u64 = 32;
 /// `task_wait(h, ms)`: wait (at most `ms` milliseconds; 0: don't block)
-/// for the task behind task handle `h` to end. Returns its exit status:
+/// for the task behind task handle `h` (`R_TASK_WAIT`) to end. Returns its exit status:
 /// the code it passed to `exit` (0-255), `EXIT_FAULT` or `EXIT_KILLED`.
 pub const SYS_TASK_WAIT: u64 = 33;
-/// `task_kill(h)`: end the task behind task handle `h` (`EXIT_KILLED`).
+/// `task_kill(h)`: end the task behind task handle `h` (`R_TASK_KILL`) with
+/// `EXIT_KILLED`. A killed task is not restarted.
 pub const SYS_TASK_KILL: u64 = 34;
 /// `task_args(buf, len)`: copy the argument string this task was spawned
 /// with into `buf`; returns its length (0 for boot tasks).
@@ -283,7 +286,8 @@ pub const SYS_TIMER: u64 = 44;
 /// stack of its own of `stack_pages` pages (at most
 /// `THREAD_STACK_MAX_PAGES`) that the kernel maps with an unmapped guard
 /// below it. It shares the task's memory, handles, memory limit and
-/// privileges. Returns a task handle (`HANDLE_TASK`) naming the thread:
+/// privileges. Returns a task handle (`HANDLE_TASK`, with `R_TASK_WAIT` and
+/// `R_TASK_KILL` but not `R_GRANT`: a thread's handle stays in its task) naming the thread:
 /// `task_wait` waits for it to end, `task_kill` ends it alone. At most
 /// `MAX_THREADS` threads besides the first; each takes a task slot.
 /// `E_LIMIT` if the stack is over the task's memory limit.
@@ -428,8 +432,9 @@ pub struct SpawnArgs {
     pub name: [u8; 16],
     pub args_len: u64,
     pub args: [u8; ARGS_MAX],
-    /// Slots in the caller's table (0: none). A client or memory handle
-    /// needs `R_GRANT` and is copied; an owner handle of an endpoint made with
+    /// Slots in the caller's table (0: none). A client, memory or task
+    /// handle needs `R_GRANT` and is copied (a memory or task handle only to
+    /// a task spawned without `SPAWN_RESTART`); an owner handle of an endpoint made with
     /// `ep_create` is moved, so the child receives on it.
     pub handles: [u32; SPAWN_HANDLES],
     /// Rights the child's copy of `handles[i]` goes without (0: it gets
@@ -485,8 +490,9 @@ pub struct Message {
     pub badge: u64,
     pub label: u64,
     pub args: [u64; 4],
-    /// Client handles to pass (slots in the sender's table; 0 = none). The
-    /// receiver sees them rewritten to slots in its own table.
+    /// Handles to pass (slots in the sender's table; 0 = none): client,
+    /// memory or task handles with `R_GRANT`, copied. The receiver sees them
+    /// rewritten to slots in its own table.
     pub handles: [u32; 2],
     pub len: u64,
     pub data: [u8; MSG_DATA],
@@ -639,7 +645,8 @@ pub const HANDLE_OWNER: u64 = 1;
 pub const HANDLE_CLIENT: u64 = 2;
 /// Answers one call; made by `recv`, used up by `reply` or `handle_close`.
 pub const HANDLE_REPLY: u64 = 3;
-/// Names a spawned task: wait for it to end, or end it.
+/// Names a spawned task (or a thread): wait for it to end (`R_TASK_WAIT`),
+/// or end it (`R_TASK_KILL`).
 pub const HANDLE_TASK: u64 = 4;
 /// Names a memory object (`mem_create`): map it. `HandleInfo::badge` is
 /// its size in pages, `object` its number.
@@ -670,6 +677,10 @@ pub const R_TRACE: u64 = 1 << 5;
 pub const R_MEM_WRITE: u64 = 1 << 8;
 /// A memory handle's: may take the object back from everyone (`mem_revoke`).
 pub const R_MEM_REVOKE: u64 = 1 << 9;
+/// A task handle's: may wait for the task to end (`task_wait`).
+pub const R_TASK_WAIT: u64 = 1 << 8;
+/// A task handle's: may end the task (`task_kill`).
+pub const R_TASK_KILL: u64 = 1 << 9;
 /// All protocol rights (the high 8 bits).
 pub const R_PROTOCOL: u64 = 0xFF00;
 /// Rights a client handle can have (what `handle_mint` accepts).
@@ -696,7 +707,8 @@ pub struct HandleInfo {
     /// effects a dead instance may already have had.
     pub replays: u64,
     /// Owner, client: the endpoint's owner is gone for good. Task: the
-    /// task has ended.
+    /// task has ended. Reply: its caller has stopped waiting (it timed out
+    /// or died), so a reply would get `E_NOT_WAITING`.
     pub dead: u64,
     /// Task: its exit status, once it has ended.
     pub exit: u64,

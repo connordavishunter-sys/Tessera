@@ -151,6 +151,71 @@ def test_restartable(m, st):
     check(free_kib(m) == before, "restartable tasks leaked memory")
 
 
+def test_task_handles_passed(m, st):
+    """A task handle can be copied with fewer rights (WAIT, KILL, grant)
+    and passed on, as a session manager would get the apps it is to end:
+    the task given it may end the task only if the handle carries KILL,
+    and can't be given it at all without grant."""
+    before = free_kib(m)
+    out = m.run("start hello forever")
+    f = re.search(r"start: job (\d+): task (\d+) 'hello'\n$", out)
+    check(f, "start hello forever", out)
+    job, tid = f[1], f[2]
+    row = [l for l in m.run("handles").splitlines() if re.match(r"\s*\d+\s+-\s+task\s", l)]
+    check(len(row) == 1 and row[0].endswith(" grant WAIT KILL"), "a spawned task's handle: grant WAIT KILL", row)
+    # Without KILL: hello may wait, but not end it.
+    d = re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup %{job} grant wait"))
+    check(d, "dup a task handle")
+    out = m.run(f"run +{d[1]} hello end", timeout=20)
+    check(f"hello: arg1 is task {tid}\n" in out and "hello: kill: E_PERM\n" in out and "hello: wait: E_TIMEOUT\n" in out,
+          "a task handle without KILL", out)
+    m.run(f"close {d[1]}")
+    # Without grant it isn't passed.
+    d = re.fullmatch(r"dup: new handle in slot (\d+)\n", m.run(f"dup %{job} wait kill"))
+    out = m.run(f"run +{d[1]} hello end")
+    check(out == "run: hello: E_PERM\n", "a task handle without grant was passed", out)
+    m.run(f"close {d[1]}")
+    # The job's own handle: hello ends the task, and glaze's handle sees it.
+    out = m.run(f"run +%{job} hello end")
+    check("hello: kill: ok\n" in out and f"hello: task {tid} was killed\n" in out, "ending a task through a passed handle", out)
+    check(re.search(rf"^ {job}  task\s+{tid}  hello\s+killed$", m.run("jobs"), re.M), "the job after another task ended it")
+    out = m.run(f"wait {job}")
+    check(re.fullmatch(rf"wait: task {tid} 'hello' was killed\n", out), "wait", out)
+    # The kernel won't keep a task handle for a restartable task's restarts.
+    out = m.run("start hello forever")
+    job = re.search(r"start: job (\d+)", out)[1]
+    out = m.run(f"start -r +%{job} hello")
+    check(out == "start: hello: E_INVAL\n", "a task handle to a restartable task", out)
+    check("was killed" in m.run(f"kill {job}"), "kill")
+    check(free_kib(m) == before, "leaked memory")
+
+
+def test_restart_backoff(m, st):
+    """A restartable task that keeps dying soon after it starts is in a
+    crash loop: the kernel waits before each restart (RESTART_BACKOFF_MS),
+    twice as long each time. Killing it while it waits ends it for good."""
+    before = free_kib(m)
+    start = len(m.text())
+    out = m.run("start -r hello crash")
+    f = re.search(r"start: job (\d+): task (\d+) 'hello'\n", out)
+    check(f, "start -r hello crash", out)
+    job, tid = f[1], f[2]
+    times = []
+    for ms in (50, 100, 200, 400, 800):
+        since(m, start, rf"kiln: task {tid} 'hello' died within 500 ms of starting; restarting it in {ms} ms\n")
+        times.append(time.monotonic())
+    # The waits grow: the last gap is about 400 ms (some of it may have
+    # passed before this saw the line).
+    check(times[-1] - times[0] > 0.5, "the restarts weren't slowed down", times)
+    mark = len(m.text())
+    out = m.run(f"kill {job}")
+    check(re.fullmatch(rf"kill: task {tid} 'hello' was killed\n", out), "kill a task waiting to restart", out)
+    time.sleep(1.2)
+    check(not re.search(rf"kiln: restarted task {tid} 'hello'", m.text()[mark:]), "a killed task was restarted")
+    check("hello" not in ps(m), "a killed crash loop came back")
+    check(free_kib(m) == before, "leaked memory")
+
+
 def test_task_slots(m, st):
     """The kernel has MAX_TASKS task slots: slot 0 is idle, then the boot
     tasks (some not loaded: user mode has no device drivers), then what

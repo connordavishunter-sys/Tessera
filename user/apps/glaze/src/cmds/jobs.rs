@@ -237,6 +237,12 @@ pub(crate) fn job(j: u64) -> Option<(usize, Job)> {
     Some((i, job))
 }
 
+/// Job `j`'s task handle, if there is such a job.
+pub(crate) fn job_handle(j: u64) -> Option<u64> {
+    let job = *jobs_table().get((j as usize).checked_sub(1)?)?;
+    (job.h != 0).then_some(job.h)
+}
+
 pub(crate) fn jobs() {
     let mut any = false;
     for (i, job) in jobs_table().iter().enumerate().filter(|(_, j)| j.h != 0) {

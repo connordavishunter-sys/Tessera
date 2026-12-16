@@ -733,6 +733,11 @@ pub mod names {
     pub fn crash(h: u64) -> Result<()> {
         simple(h, CRASH, TIMEOUT_NEVER)
     }
+    /// Wait for as long as this instance of the name server lives: `E_DEAD`
+    /// when it dies (its registrations went with it). Needs `R_REGISTER`.
+    pub fn watch(h: u64) -> Result<()> {
+        simple(h, WATCH, TIMEOUT_NEVER)
+    }
 }
 
 pub mod fs {

@@ -15,9 +15,10 @@
 //!
 //! An owner mints badged client handles (`handle_mint`), a client handle can
 //! be copied with fewer rights (`handle_dup`), and a message can pass up to
-//! two client handles that carry `GRANT` (`check_pass`, then `transfer` at
-//! delivery). Passing copies: the sender keeps its handle. Every copy starts
-//! a fresh protocol session in state 0.
+//! two client, memory or task handles that carry `GRANT` (`check_pass`, then
+//! `transfer` at delivery). Passing copies: the sender keeps its handle. Every
+//! client copy starts a fresh protocol session in state 0; a task copy says
+//! whether its task has ended, as the original does.
 
 use crate::KCell;
 use crate::boot::{self, BOOT};
@@ -30,8 +31,9 @@ pub enum Kind {
     Owner,
     Client,
     Reply,
-    /// A spawned task: `object` is its slot, `badge` its serial number.
-    /// `state` becomes 1 when it ends, with its exit status in `via`.
+    /// A spawned task or a thread: `object` is its slot, `badge` its serial
+    /// number. `state` becomes 1 when it ends, with its exit status in `via`.
+    /// Every copy, in any table, is marked (`task_ended`).
     Task,
     /// A memory object (shm.rs): `object` is its number, `badge` its size
     /// in pages. Each one holds a reference to the object, unless `state`
@@ -64,6 +66,18 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// A new handle to task (or thread) `tid`, whose handles name serial
+    /// `serial`.
+    pub fn task(tid: usize, serial: u64, rights: u64) -> Handle {
+        Handle { kind: Kind::Task, rights: rights as u16, object: tid as u16, badge: serial, state: 0, via: 0, name: 0 }
+    }
+
+    /// What a copy of this handle starts with: a client's fresh protocol
+    /// session; a task handle keeps whether its task has ended.
+    pub fn fresh_state(&self) -> u8 {
+        if self.kind == Kind::Task { self.state } else { 0 }
+    }
+
     pub const FREE: Handle = Handle { kind: Kind::Free, rights: 0, object: 0, badge: 0, state: 0, via: 0, name: 0 };
 
     /// A memory handle that holds a reference (one `mem_revoke` hasn't
@@ -426,12 +440,12 @@ pub fn alloc(tid: usize, hd: Handle) -> Option<u64> {
 }
 
 /// Check the handles message `msg` from `tid` passes: each nonzero slot must
-/// hold a client or memory handle with `GRANT`. Done before anything is
-/// delivered.
+/// hold a client, memory or task handle with `GRANT`. Done before anything
+/// is delivered.
 pub fn check_pass(tid: usize, msg: &Message) -> Result<(), u64> {
     for &h in msg.handles.iter().filter(|&&h| h != 0) {
         let hd = get(tid, h as u64).ok_or(E_BADHANDLE)?;
-        if !matches!(hd.kind, Kind::Client | Kind::Memory) {
+        if !matches!(hd.kind, Kind::Client | Kind::Memory | Kind::Task) {
             return Err(E_BADHANDLE);
         }
         if hd.rights as u64 & R_GRANT == 0 {
@@ -468,7 +482,7 @@ pub fn transfer(from: usize, to: usize, msg: &mut Message, reply: Option<Handle>
         } else if hd.revoked() {
             MEM_REVOKED as u8
         } else {
-            0
+            hd.fresh_state()
         };
         *slot = put(to, Handle { state, name: 0, ..hd }) as u32;
     }
@@ -492,18 +506,18 @@ pub fn mint(tid: usize, h: u64, rights: u64, badge: u64) -> u64 {
     alloc(tid, new).unwrap_or(E_NOSPACE)
 }
 
-/// A copy of client or memory handle `h` with at most `rights` (rights only
-/// shrink). A client copy keeps the badge and starts a fresh protocol
-/// session.
+/// A copy of client, memory or task handle `h` with at most `rights`
+/// (rights only shrink). A client copy keeps the badge and starts a fresh
+/// protocol session; a task copy names the same task.
 pub fn dup(tid: usize, h: u64, rights: u64) -> u64 {
     let Some(hd) = get(tid, h) else { return E_BADHANDLE };
-    if !matches!(hd.kind, Kind::Client | Kind::Memory) {
+    if !matches!(hd.kind, Kind::Client | Kind::Memory | Kind::Task) {
         return E_BADHANDLE;
     }
     if hd.revoked() {
         return E_DEAD;
     }
-    let new = Handle { rights: hd.rights & rights as u16, state: 0, name: 0, ..hd };
+    let new = Handle { rights: hd.rights & rights as u16, state: hd.fresh_state(), name: 0, ..hd };
     match alloc(tid, new) {
         Some(slot) => {
             if hd.kind == Kind::Memory {

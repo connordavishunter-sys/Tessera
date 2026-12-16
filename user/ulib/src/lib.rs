@@ -170,10 +170,11 @@ pub fn ep_create(protocol: u64) -> u64 {
 
 /// Generic rights, then protocol rights by protocol (bit 8 is the console's
 /// POWER and the pipe's WIRE). A memory handle's rights are WRITE (bit 8,
-/// found as fs's) and REVOKE (listed here as "memory"'s).
+/// found as fs's) and REVOKE (listed here as "memory"'s); a task handle's
+/// are WAIT and KILL (listed as "task"'s).
 pub const RIGHT_NAMES: [(u64, &str); 6] =
     [(R_SEND, "send"), (R_CALL, "call"), (R_RECV, "recv"), (R_MINT, "mint"), (R_GRANT, "grant"), (R_TRACE, "trace")];
-pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 13] = [
+pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 15] = [
     ("console", proto::console::R_POWER, "POWER"),
     ("console", proto::console::R_INPUT, "INPUT"),
     ("console", proto::console::R_SCREEN, "SCREEN"),
@@ -187,6 +188,8 @@ pub const PROTOCOL_RIGHTS: [(&str, u64, &str); 13] = [
     ("input", proto::input::R_FEED, "FEED"),
     ("display", proto::display::R_SHOW, "SHOW"),
     ("memory", R_MEM_REVOKE, "REVOKE"),
+    ("task", R_TASK_WAIT, "WAIT"),
+    ("task", R_TASK_KILL, "KILL"),
 ];
 
 /// Rights by name ("call grant POWER"); "none" for no rights.

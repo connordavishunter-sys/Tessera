@@ -164,6 +164,32 @@ config KERNEL_TIMESLICE_MS
       How long a task runs before the next ready one of its priority
       gets the CPU.
 
+config RESTART_BACKOFF_MS
+    int "Restart backoff: first delay (ms)"
+    range 0 1000
+    default 50
+    help
+      A restartable task that dies within RESTART_STABLE_MS of
+      starting is in a crash loop: it is restarted after this long,
+      then after twice as long each time it dies that soon again, up
+      to RESTART_BACKOFF_MAX_MS. One that ran longer is restarted at
+      once. 0 turns the backoff off.
+
+config RESTART_BACKOFF_MAX_MS
+    int "Restart backoff: longest delay (ms)"
+    range 10 60000
+    default 5000
+    help
+      The most a crash loop waits between restarts.
+
+config RESTART_STABLE_MS
+    int "Restart backoff: a run that ends a crash loop (ms)"
+    range 10 60000
+    default 500
+    help
+      How long a restarted task must run for its next death not to
+      count as part of a crash loop.
+
 config IPC_TRACE_RING
     int "IPC trace ring (events)"
     range 16 4096

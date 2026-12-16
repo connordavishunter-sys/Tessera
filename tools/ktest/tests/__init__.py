@@ -58,6 +58,8 @@ SUITE = [
     tasks.test_jobs,
     ipc.test_events,
     tasks.test_restartable,
+    tasks.test_task_handles_passed,
+    tasks.test_restart_backoff,
     tasks.test_task_slots,
     tasks.test_memory_limit,
     threads.test_threads,

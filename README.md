@@ -1077,8 +1077,8 @@ struct definitions. It does the following:
 | 26 | `dma_alloc(pages, out)` | contiguous, zeroed DMA memory from the pool: its address and physical address; freed when the task dies |
 | 27–31 | `mem_alloc`, `phys_map`, `port_io`, `pci_addr_config`, `irq_done` | a heap that only grows (anyone); the rest for the ACPI server |
 | 32 | `spawn(args)` | starts a task from a KX image in the caller's memory, with a name, an argument string and up to 24 handles (each with rights it may go without); returns a task handle. With `SPAWN_RESTART` the kernel keeps a copy of the image and the handles, and restarts the task when it crashes. Tasks given the right only (init, and glaze, which init lets spawn) |
-| 33 | `task_wait(h, ms)` | waits for the task behind task handle `h` to end; its exit status: the code, `EXIT_FAULT` or `EXIT_KILLED` |
-| 34 | `task_kill(h)` | ends the task behind `h`, for good: a restartable task isn't restarted |
+| 33 | `task_wait(h, ms)` | waits for the task behind task handle `h` (`WAIT`) to end; its exit status: the code, `EXIT_FAULT` or `EXIT_KILLED` |
+| 34 | `task_kill(h)` | ends the task behind `h` (`KILL`), for good: a restartable task isn't restarted |
 | 35 | `task_args(buf, len)` | the argument string the caller was spawned with |
 | 36 | `initrd_read(offset, buf, len)` | bytes of the initial ramdisk image; anyone |
 | 37 | `mem_create(pages)` | a memory object of up to 16384 zeroed pages (64 MiB), and a handle to it with `grant`, `WRITE` and `REVOKE` (see Shared memory) |
@@ -1272,11 +1272,15 @@ the new task receives on it. Nothing else reaches it: a spawned task is
 never a driver, a PCI or ACPI task, and may spawn only if its spawner may
 and asks. It goes into a slot after the boot tasks' (theirs are never
 handed out), and its caller gets a *task handle*, which `task_wait`
-waits on, with a timeout, for the exit status, and `task_kill` uses to end
-the task, wherever it is blocked. When a spawned task ends, the kernel marks
-every task handle to it with how, so a later wait still gets the status,
-and the slot's serial number changes, so a stale handle never names its
-next tenant.
+waits on (it needs `WAIT`), with a timeout, for the exit status, and
+`task_kill` (`KILL`) uses to end the task, wherever it is blocked. A task
+handle with `grant` can be copied with fewer rights (`handle_dup`) and
+passed on, in a message or to a task being spawned, so a session manager
+can end apps another task started: in glaze, `run +%1 hello end` gives
+hello job 1's handle, and hello kills it. When a spawned task ends, the
+kernel marks every task handle to it, in any table, with how, so a later
+wait still gets the status, and the slot's serial number changes, so a
+stale handle never names its next tenant.
 
 A spawned task isn't restarted when it dies, unless its spawner asks for
 `SPAWN_RESTART`. Then the kernel copies the image into memory of its own
@@ -1288,8 +1292,17 @@ their epoch goes up, clients' handles keep working and calls the dead
 instance took are replayed. Its task handles name it through the restarts.
 It ends for good when it exits with 0 or is killed (or can't be restarted);
 then the kernel frees the copy and its kept endpoints die. Such a task
-can't be given memory handles (the kernel would have to keep the object
-too), and a kept endpoint's owner handle can't be moved on.
+can't be given memory or task handles (the kernel would have to keep the
+object too, or a copy that never learns its task ended), and a kept
+endpoint's owner handle can't be moved on.
+
+**Crash loops.** A restartable task (boot or spawned) that dies within
+`RESTART_STABLE_MS` (500 ms) of starting is in a crash loop: the kernel
+frees what it held at once but waits `RESTART_BACKOFF_MS` (50 ms) before
+restarting it, and twice as long each time it dies that soon again, up to
+`RESTART_BACKOFF_MAX_MS` (5 s), saying so in its log. One that ran longer
+is restarted at once. Callers wait meanwhile, as for any restart, and
+killing it while it waits ends it for good.
 
 `ep_create` makes an endpoint for any protocol. It belongs to its creator,
 or to the task its owner handle is moved to, and dies with it: whoever is
@@ -1385,8 +1398,12 @@ runs plain programs with `run` and `start`; `-r` makes any of them
 restartable. A restarted init skips the services still running.
 
 The name server holds the registrations in its own handle table, so a
-restart loses them (whoever registered must again); a name whose endpoint
-has died is dropped the next time anyone asks.
+restart loses them; a name whose endpoint has died is dropped the next time
+anyone asks. A registrar learns of a restart with `WATCH`, a call the
+server never answers: when the instance dies, the kernel fails it with
+`E_DEAD` (it isn't replayed). init keeps the handles it registered and
+watches, so after `names crash` it registers its services again; what
+glaze registered with `serve` is lost.
 
 **Memory limits.** Every spawned task has a memory limit
 (`TaskInfo::mem_limit`), which `ps` shows in pages (`LIMIT`, `-` for the
@@ -2115,13 +2132,14 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   objects it made, not the kernel memory it costs (its slot, page
   tables, a restartable one's image copy), and nothing limits a task's
   children together: each may have up to its spawner's limit. Boot tasks
-  have none. Spawned tasks outlive their spawner: task handles can't be passed, so once the spawner
-  is gone (glaze restarted, say) nothing can end them. A restartable task
-  that crashes at once is restarted at once, forever: there is no backoff
-  and no limit. The name server forgets its registrations when it
-  restarts, and init doesn't notice: it starts its services once (a
-  restarted init skips those still running, and can't give a new one a
-  handle to a service it didn't start this time).
+  have none. Spawned tasks outlive their spawner: once it is gone (glaze
+  restarted, say) only a task it passed their handles to can end them. A
+  crash loop is slowed down, never stopped: there is no limit on
+  restarts. Only init registers again after the name server restarts,
+  and a restarted init has nothing to register again for the services it
+  skipped. init starts its services once (a restarted init skips those
+  still running, and can't give a new one a handle to a service it didn't
+  start this time).
   Programs come from the initial ramdisk the build makes, or files written
   later, on `/disk` too. WebAssembly modules run in
   the one `wasm` server, one at a time, without floats or tables.
@@ -2138,8 +2156,8 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   each taking a task slot; stacks of at most 1 MiB, fixed at creation; no
   thread-local storage. Only ulib's heap and console are safe from any
   thread: a program's own statics, and the toolkit's `App`, are the
-  program's to guard. A task handle to a thread can't be passed, like any
-  task handle.
+  program's to guard. A task handle to a thread can't be passed (it has
+  no `grant`).
 - Shared memory: objects of up to 64 MiB (16384 pages), 256 in the
   system and 32 alive per creating task, up to 32 mappings per task; no
   resizing (make a new object and revoke the old one). Making an object

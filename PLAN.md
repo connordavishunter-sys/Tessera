@@ -59,7 +59,7 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
   grid (`gfx::grid`) served on its window's endpoint.
 
 Then: limits (step 7, done), threads (step 8, done), lifecycle cleanup
-(step 9). virtio-gpu and virtio-input (steps 10 and 11) wait: the UEFI
+(step 9, done). virtio-gpu and virtio-input (steps 10 and 11) wait: the UEFI
 framebuffer and USB input are enough for now.
 
 ## Refactoring, before step 6
@@ -229,6 +229,13 @@ source, with its own OVMF build (see the README's "Run in Bochs").
    - A restart backoff for crash loops.
    - The name server keeping its registrations across a restart, or init
      re-registering its services.
+   Done: task handles have `WAIT`, `KILL` and `grant` (a thread's no
+   `grant`), and pass by `handle_dup`, in messages and at spawn; a task
+   that dies within `RESTART_STABLE_MS` of starting waits
+   `RESTART_BACKOFF_MS`, doubling up to `RESTART_BACKOFF_MAX_MS`, before
+   its restart; init WATCHes the name server (a call never answered, so it
+   fails with `E_DEAD` when the server dies) and registers its services
+   again.
 10. **virtio-input.** Keyboard (all keys, layouts), mouse and tablet
     events, through an input server that clients subscribe to.
 11. **virtio-gpu (2D).** Mode setting, resources backed by shared memory,

@@ -195,8 +195,9 @@ def test_restart_handles(m, st):
     old = re.fullmatch(r"names: 'old' \(pipe\) is in slot (\d+)\n", m.run("names get old"))[1]
     check("was killed" in m.run("kill 1"), "kill old")
     start = len(m.text())
-    # It probes, closes its copy, and crashes 100 ms later, over and over.
-    out = m.run(f"start -r +{old} hello probe 4 100")
+    # It probes, closes its copy, and crashes 500 ms later, over and over
+    # (no sooner: that would be a crash loop, which the kernel slows down).
+    out = m.run(f"start -r +{old} hello probe 4 500")
     f = re.search(r"start: job (\d+): task \d+ 'hello'\n", out)
     check(f, "start -r hello probe", out)
     job = f[1]
@@ -219,17 +220,20 @@ def test_restart_handles(m, st):
 
 def test_names_restart(m, st):
     """The name server keeps its registrations in its handle table: a
-    restart loses them (whoever registered has to again), but the services
-    run on."""
+    restart loses them, but init, which WATCHes the name server, registers
+    its services again. The services run on throughout."""
     start = len(m.text())
     out = m.run("names crash")
-    check(out.endswith("names crash: E_DEAD\n"), "names crash", out)
+    check("names crash: E_DEAD\n" in out, "names crash", out)  # init's line may come after it
     since(m, start, r"kiln: restarted task \d+ 'names'")
-    check(m.run("names") == "names: nothing is registered\n", "registrations survived a restart")
+    since(m, start, r"init: registered 'shout' again\n")
+    out = m.run("names")
+    check(re.fullmatch(r" shout\s+pipe\n", out), "init's registrations after a restart", out)
     check(ps(m)["shout"][1] == "recv-blocked", "shout died with the name server")
+    check(m.run("echo again | shout") == "AGAIN\n", "shout, found again")
     out = m.run("serve shout pipe filter upper")
-    check(re.search(r"serve: job 1: task \d+ 'shout'\n$", out), "registering again", out)
-    check(m.run("echo again | shout") == "AGAIN\n", "the new shout")
+    check("registering 'shout': E_EXIST" in out, "registering a name init registered again", out)
+    m.run("kill " + re.search(r"serve: job (\d+)", out)[1])
 
 
 def test_handles(m, st):

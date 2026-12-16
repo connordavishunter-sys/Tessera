@@ -8,7 +8,10 @@
 //!
 //! A name whose endpoint has died (its owner ended) is dropped the next
 //! time anyone asks. The registrations live only in this task's handle
-//! table, so a restart loses them: whoever registered has to again.
+//! table, so a restart loses them: whoever registered has to again. A
+//! registrar learns of a restart by a WATCH call, which is never answered:
+//! when this instance dies the kernel fails it with `E_DEAD` (init watches,
+//! and registers its services again).
 #![no_std]
 #![no_main]
 
@@ -135,6 +138,9 @@ fn text(b: &[u8]) -> &str {
 
 fn main() {
     let mut names = Names { entries: [Entry::EMPTY; MAX_NAMES], count: 0 };
+    // The reply handles of WATCH calls, held unanswered. A watcher that
+    // stopped waiting leaves a dead one, which a new WATCH replaces.
+    let mut watchers = [0u64; proto::names::WATCHERS];
     let mut m = Message::new(0);
     loop {
         let r = recv(service(), &mut m);
@@ -144,6 +150,26 @@ fn main() {
         if r == 0 {
             for &h in m.handles.iter().filter(|&&h| h != 0) {
                 handle_close(h as u64); // only calls come here
+            }
+            continue;
+        }
+        if m.label == proto::names::WATCH {
+            for &h in m.handles.iter().filter(|&&h| h != 0) {
+                handle_close(h as u64);
+            }
+            let mut hi = HandleInfo::default();
+            let free = watchers.iter().position(|&w| w == 0 || handle_info(w, &mut hi) != 0 || hi.dead != 0);
+            match free {
+                Some(i) => {
+                    if watchers[i] != 0 {
+                        handle_close(watchers[i]);
+                    }
+                    watchers[i] = r;
+                }
+                None => {
+                    m = Message::new(E_NOSPACE);
+                    reply(r, &m);
+                }
             }
             continue;
         }

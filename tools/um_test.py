@@ -49,7 +49,7 @@ def test_um_ps(m, st):
     check_task_layout(m, rows)
     expect = {
         "idle": "ready", "console": "recv-blocked", "ramdisk": "recv-blocked", "fs": "recv-blocked",
-        "names": "recv-blocked", "init": "sleeping", "ping": "recv-blocked", "upper": "recv-blocked",
+        "names": "recv-blocked", "init": "reply-blocked", "ping": "recv-blocked", "upper": "recv-blocked",
         "wc": "recv-blocked", "wasm": "recv-blocked", "shout": "recv-blocked", "time": "recv-blocked",
         "glaze": "running", "input": "recv-blocked", "display": "recv-blocked",
     }
@@ -79,7 +79,7 @@ SHARED = [
     "int80_is_gone", "ipc_after_restarts", "no_leak_across_restarts", "ping_restart", "replay", "trace",
     "pipelines", "wasm", "fs", "fs_redirect_pipelines", "fs_confinement", "fs_restart", "fs_cleaning",
     "fs_ramdisk", "fs_trace", "spawn", "spawn_confined", "handle_names", "shm", "shm_surfaces", "spawn_bad_images", "jobs", "events", "restartable",
-    "task_slots", "threads", "thread_ends", "services", "endpoint_reuse", "restart_handles", "names_restart", "time", "time_restart",
+    "task_handles_passed", "restart_backoff", "task_slots", "threads", "thread_ends", "services", "endpoint_reuse", "restart_handles", "names_restart", "time", "time_restart",
 ]
 
 

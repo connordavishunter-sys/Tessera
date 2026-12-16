@@ -77,7 +77,7 @@ def test_ps(m, st):
         # The boot tasks: drivers and servers, and init.
         "console": "recv-blocked",
         "names": "recv-blocked",
-        "init": "sleeping",
+        "init": "reply-blocked",  # in its WATCH of the name server
         "diskfs": "recv-blocked",
         "rng": "recv-blocked",
         "vblk": "recv-blocked",

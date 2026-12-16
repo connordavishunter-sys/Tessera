@@ -7,6 +7,9 @@
 //! - `crash`: fault;
 //! - `sleep <ms>`: sleep, then end;
 //! - `forever`: sleep until killed; `spin`: run until killed;
+//! - `end`: end the task behind the task handle glaze passed first
+//!   (`arg1`; say `run +%1 hello end`), and wait for it, saying what the
+//!   kernel allowed (each needs its right: KILL, WAIT);
 //! - `handles`: list the handles it was given (slot, name, kind and
 //!   protocol);
 //! - `find <name>`: say which slot its handle called name is in;
@@ -96,6 +99,7 @@ fn main() {
         Some("forever") => loop {
             sleep(TIMEOUT_NEVER);
         },
+        Some("end") => end_task(),
         Some("spin") => loop {
             core::hint::spin_loop();
         },
@@ -937,4 +941,24 @@ fn threads(arg: Option<&str>) {
         spins,
         if after == before { "as it was" } else { "grew" }
     );
+}
+
+/// `end`: kill the task behind my handle `arg1`, then wait for it.
+fn end_task() {
+    let h = handle("arg1");
+    let mut hi = HandleInfo::default();
+    if h == 0 || handle_info(h, &mut hi) != 0 || hi.kind != HANDLE_TASK {
+        println!("hello: end: no task handle called arg1");
+        return;
+    }
+    println!("hello: arg1 is task {}{}", hi.object, if hi.dead != 0 { ", which has ended" } else { "" });
+    let r = task_kill(h);
+    println!("hello: kill: {}", if is_err(r) { err_name(r) } else { "ok" });
+    let status = task_wait(h, 1000);
+    match status {
+        EXIT_KILLED => println!("hello: task {} was killed", hi.object),
+        EXIT_FAULT => println!("hello: task {} was killed by a fault", hi.object),
+        s if is_err(s) => println!("hello: wait: {}", err_name(s)),
+        s => println!("hello: task {} exited with {}", hi.object, s),
+    }
 }

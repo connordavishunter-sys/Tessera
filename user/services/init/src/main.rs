@@ -34,9 +34,12 @@
 //!
 //! The first word that is not an option starts the arguments: the rest of
 //! that line. A service with an endpoint that isn't `private` is registered
-//! with the name server under its name, so anyone can look it up.
+//! with the name server under its name, so anyone can look it up. init
+//! keeps its copy of each handle it registered, and WATCHes the name server:
+//! when it restarts (losing every registration), init registers them again.
 //!
-//! If init is restarted, it skips the services that are still running.
+//! If init is restarted, it skips the services that are still running (and
+//! has nothing to register again for them).
 #![no_std]
 #![no_main]
 
@@ -66,6 +69,9 @@ struct Entry<'a> {
     /// Its endpoint (owner handle in init's table until the spawn moves
     /// it), once init is starting it.
     ep: u64,
+    /// The client handle init registered with the name server (0: none),
+    /// kept to register it again after the name server restarts.
+    client: u64,
     started: bool,
 }
 
@@ -82,6 +88,7 @@ impl<'a> Entry<'a> {
         names: [0; SPAWN_HANDLES],
         made: [false; SPAWN_HANDLES],
         ep: 0,
+        client: 0,
         started: false,
     };
 
@@ -146,7 +153,32 @@ fn main() {
     for i in 0..entries.len() {
         start(image, entries, i);
     }
-    idle();
+    watch_names(entries);
+}
+
+/// Wait for the name server to die (`proto::names::watch`) and register
+/// the services again once it is back, for good.
+fn watch_names(entries: &[Entry]) -> ! {
+    loop {
+        match proto::names::watch(handle("names")) {
+            Err(e) if e.code == E_DEAD => {}
+            r => {
+                // Not watching (no right, no room): nothing more to do.
+                if let Err(e) = r {
+                    println!("init: can't watch the name server: {}", e.name());
+                }
+                idle();
+            }
+        }
+        for e in entries.iter().filter(|e| e.client != 0) {
+            // Waits for the restart (the kernel holds calls to a task it
+            // is restarting).
+            match proto::names::register(handle("names"), e.name, e.client) {
+                Ok(()) => println!("init: registered '{}' again", e.name),
+                Err(err) => println!("init: registering '{}' again: {}", e.name, err.name()),
+            }
+        }
+    }
 }
 
 /// Read `/etc/init` into `entries`; returns how many there are.
@@ -361,6 +393,9 @@ fn start(image: &mut [u8], entries: &mut [Entry], i: usize) {
     let mut hi = HandleInfo::default();
     handle_info(task, &mut hi);
     let registered = if public { register(name, client) } else { "" };
+    if registered == "registered" {
+        entries[i].client = client;
+    }
     // One message, so what the new task prints can't land inside the line.
     use core::fmt::Write;
     let mut w = console::Writer::new();
@@ -423,17 +458,19 @@ fn give(e: &mut Entry, slot: usize, hname: &str, h: u64, want: u64, made: bool) 
     e.made[s] = made;
 }
 
-/// Register `client` (a handle in init's table, closed here: the name
-/// server keeps its own copy) under `name`. What became of it, to print.
+/// Register `client` (a handle in init's table, which init keeps if it
+/// is registered, to register again; closed if not) under `name`. What
+/// became of it, to print.
 fn register(name: &str, client: u64) -> &'static str {
     if is_err(client) {
         return err_name(client);
     }
-    let r = proto::names::register(handle("names"), name, client);
-    handle_close(client);
-    match r {
+    match proto::names::register(handle("names"), name, client) {
         Ok(()) => "registered",
-        Err(e) => e.name(),
+        Err(e) => {
+            handle_close(client);
+            e.name()
+        }
     }
 }
 

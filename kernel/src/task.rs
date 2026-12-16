@@ -123,6 +123,14 @@ pub struct Task {
     /// Loaded but not yet run: its first entry is straight into user mode.
     pub fresh: bool,
     pub restarts: u64,
+    /// When this instance was loaded (ns since boot).
+    pub started_ns: u64,
+    /// The delay before its last restart, in ms (0: it was restarted at
+    /// once). It doubles each time an instance dies before it has run for
+    /// `RESTART_STABLE_MS`: a crash loop slows down instead of spinning.
+    pub backoff_ms: u64,
+    /// A zombie to be restarted: not before this (ns since boot; 0: at once).
+    pub restart_at: u64,
     /// Pages mapped for it: its image, stack and heap.
     pub user_pages: u64,
     /// Pages of the memory objects this instance made that are alive.
@@ -198,6 +206,9 @@ impl Task {
         cpu_ns: 0,
         fresh: false,
         restarts: 0,
+        started_ns: 0,
+        backoff_ms: 0,
+        restart_at: 0,
         user_pages: 0,
         obj_pages: 0,
         mem_limit: u64::MAX,
@@ -227,6 +238,9 @@ pub struct Kernel {
     /// (Only a task blocked in `recv` is woken this way, so a task that
     /// keeps the CPU busy never gets ahead by it.)
     pub prefer: usize,
+    /// A restart a crash loop put off is due: `reap` it at the next
+    /// interrupt, not when the running task next blocks.
+    pub restart_due: bool,
     pub timer_irqs: u64,
     /// Interrupts on the ACPI SCI's line (a storm shows here).
     pub sci_irqs: u64,
@@ -253,6 +267,7 @@ static K: KCell<Kernel> = KCell::new(Kernel {
     timer_at: NEVER,
     next_deadline: NEVER,
     prefer: 0,
+    restart_due: false,
     timer_irqs: 0,
         sci_irqs: 0,
     ctx_switches: 0,
@@ -501,6 +516,8 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     t.ksp = init_kstack(tid, tf);
     t.fresh = true;
     t.state = State::Ready;
+    t.started_ns = arch::now_ns();
+    t.restart_at = 0;
     cap::install_handles(tid);
     Ok(())
 }
@@ -571,6 +588,7 @@ pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64
     t.args_len = (a.args_len as usize).min(ARGS_MAX);
     t.args = a.args;
     t.restarts = 0;
+    t.backoff_ms = 0;
     // As much memory as asked for, or the default; never more than the
     // spawner's own limit.
     let asked = if a.mem_pages == 0 { abi::SPAWN_MEM_PAGES } else { a.mem_pages };
@@ -580,7 +598,7 @@ pub fn spawn_task(parent: usize, a: &SpawnArgs, img: &[u8]) -> Result<usize, u64
             0 => Handle::FREE,
             h => {
                 let hd = k().tasks[parent].handles[h as usize];
-                Handle { state: 0, rights: hd.rights & !a.strip[i], name: a.names[i], ..hd }
+                Handle { state: hd.fresh_state(), rights: hd.rights & !a.strip[i], name: a.names[i], ..hd }
             }
         };
         k().tasks[tid].spawn_handles[i] = given;
@@ -777,7 +795,7 @@ pub fn timer_interrupt() {
     kk.timer_at = NEVER;
     let now = arch::now_ns();
     expire_timeouts(now);
-    if kk.current == 0 || now >= kk.slice_end || kk.prefer != 0 {
+    if kk.current == 0 || now >= kk.slice_end || kk.prefer != 0 || core::mem::take(&mut kk.restart_due) {
         schedule();
     }
 }
@@ -816,6 +834,13 @@ pub fn program_timer() {
 fn expire_timeouts(now: u64) {
     let kk = k();
     kk.next_deadline = cap::expire_timers(now);
+    for t in kk.tasks.iter_mut().filter(|t| t.state == State::Zombie && t.restart && t.restart_at != 0) {
+        if t.restart_at <= now {
+            kk.restart_due = true;
+        } else {
+            kk.next_deadline = kk.next_deadline.min(t.restart_at);
+        }
+    }
     for t in kk.tasks.iter_mut() {
         let blocked = matches!(t.state, State::Sending | State::Receiving | State::WaitReply | State::Sleeping | State::Waiting);
         if t.deadline == 0 || !blocked {
@@ -983,11 +1008,43 @@ fn died(tid: usize, status: u64) {
         t.restart = false;
     }
     if t.restart {
+        back_off(tid);
         wake_blocked_on(tid, false);
         cap::owner_gone(tid, false); // its other run-time endpoints don't come back
         return;
     }
     gone_for_good(tid);
+}
+
+/// Restart backoff (kiln.kconfig): the first delay, the longest, and how
+/// long an instance must run for its death not to count as a crash loop.
+const BACKOFF_FIRST_MS: u64 = abi::config::RESTART_BACKOFF_MS;
+const BACKOFF_MAX_MS: u64 = abi::config::RESTART_BACKOFF_MAX_MS;
+const STABLE_NS: u64 = abi::config::RESTART_STABLE_MS * 1_000_000;
+
+/// Task `tid` died and will be restarted: when. An instance that ran for
+/// `RESTART_STABLE_MS` is restarted at once; one that died sooner waits
+/// `RESTART_BACKOFF_MS`, then twice as long each time, up to
+/// `RESTART_BACKOFF_MAX_MS`. Senders and replayed calls wait meanwhile, as
+/// they do for any restart.
+fn back_off(tid: usize) {
+    let kk = k();
+    let now = arch::now_ns();
+    let t = &mut kk.tasks[tid];
+    t.backoff_ms = if now.saturating_sub(t.started_ns) >= STABLE_NS || BACKOFF_FIRST_MS == 0 {
+        0
+    } else if t.backoff_ms == 0 {
+        BACKOFF_FIRST_MS
+    } else {
+        (t.backoff_ms * 2).min(BACKOFF_MAX_MS)
+    };
+    if t.backoff_ms == 0 {
+        t.restart_at = 0;
+        return;
+    }
+    t.restart_at = now + t.backoff_ms * 1_000_000;
+    kk.next_deadline = kk.next_deadline.min(t.restart_at);
+    kprintln!("kiln: task {} '{}' died within {} ms of starting; restarting it in {} ms", tid, name(tid), STABLE_NS / 1_000_000, t.backoff_ms);
 }
 
 /// Task `tid` (a zombie) won't run again: fail what waits on it, and let
@@ -1013,14 +1070,21 @@ fn reap() {
             continue;
         }
         // Its devices first: once they can't write to memory any more, its
-        // DMA pages can go back to the pool.
-        crate::pci::release(tid);
-        crate::pci::dma_release(tid);
-        crate::shm::task_gone(tid);
-        mm::free_address_space(kk.tasks[tid].pml4);
-        kk.tasks[tid].pml4 = 0;
-        cap::clear(tid); // reinstalled on restart
+        // DMA pages can go back to the pool. (Done already if it is waiting
+        // out a restart backoff.)
+        if kk.tasks[tid].pml4 != 0 {
+            crate::pci::release(tid);
+            crate::pci::dma_release(tid);
+            crate::shm::task_gone(tid);
+            mm::free_address_space(kk.tasks[tid].pml4);
+            kk.tasks[tid].pml4 = 0;
+            cap::clear(tid); // reinstalled on restart
+        }
+        if kk.tasks[tid].restart && kk.tasks[tid].restart_at > arch::now_ns() {
+            continue; // a crash loop: not yet (`expire_timeouts` says when)
+        }
         if kk.tasks[tid].restart {
+            kk.tasks[tid].restart_at = 0;
             kk.tasks[tid].restarts += 1;
             if load_user(tid) {
                 cap::owner_restarted(tid);
