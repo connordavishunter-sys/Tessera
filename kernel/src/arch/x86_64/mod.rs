@@ -118,6 +118,7 @@ pub fn page_table_changed(_pml4: u64) {}
 pub fn kernel_page_mapped(_va: u64, _pa: u64) {}
 #[inline(always)]
 pub fn address_space_freed(_pml4: u64) {}
+pub fn thread_gone(_pml4: u64, _tid: usize) {}
 
 // ---------------------------------------------------------------------------
 // Port I/O and control registers

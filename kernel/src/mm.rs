@@ -34,8 +34,19 @@ pub const MMIO_VADDR: u64 = 0x2_0000_0000;
 pub const DMA_VADDR: u64 = 0x3_0000_0000;
 pub const HEAP_VADDR: u64 = 0x4_0000_0000;
 pub const PHYS_VADDR: u64 = 0x5_0000_0000;
+/// Thread stacks (`thread_create`): thread `i`'s ends at
+/// `THREAD_STACKS_VADDR + (i + 1) * THREAD_STRIDE`, with at least 1 MiB
+/// left unmapped below it. In the heap window's upper half, which
+/// `mem_alloc` never reaches.
+pub const THREAD_STACKS_VADDR: u64 = HEAP_VADDR + WINDOW_SIZE / 2;
+pub const THREAD_STRIDE: u64 = 2 << 20;
 /// Each window above is 4 GiB.
 pub const WINDOW_SIZE: u64 = 1 << 32;
+const _: () = assert!(
+    abi::HEAP_MAX <= WINDOW_SIZE / 2
+        && THREAD_STRIDE >= abi::THREAD_STACK_MAX_PAGES * PAGE + (1 << 20)
+        && abi::MAX_THREADS as u64 * THREAD_STRIDE <= WINDOW_SIZE / 2
+);
 pub const ECAM_VIRT: u64 = 0xFFFF_D000_0000_0000;
 /// Device `i`'s MSI-X table is mapped in the 4 MiB at MSIX_VIRT + i * 4 MiB
 /// (the 2 MiB pages around it).

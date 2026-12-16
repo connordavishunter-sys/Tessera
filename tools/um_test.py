@@ -79,7 +79,7 @@ SHARED = [
     "int80_is_gone", "ipc_after_restarts", "no_leak_across_restarts", "ping_restart", "replay", "trace",
     "pipelines", "wasm", "fs", "fs_redirect_pipelines", "fs_confinement", "fs_restart", "fs_cleaning",
     "fs_ramdisk", "fs_trace", "spawn", "spawn_confined", "handle_names", "shm", "shm_surfaces", "spawn_bad_images", "jobs", "events", "restartable",
-    "task_slots", "services", "endpoint_reuse", "restart_handles", "names_restart", "time", "time_restart",
+    "task_slots", "threads", "thread_ends", "services", "endpoint_reuse", "restart_handles", "names_restart", "time", "time_restart",
 ]
 
 

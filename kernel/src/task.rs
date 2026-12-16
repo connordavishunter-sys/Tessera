@@ -130,6 +130,21 @@ pub struct Task {
     /// The most `user_pages + obj_pages` may be (`u64::MAX`: no limit, a
     /// boot task's).
     pub mem_limit: u64,
+
+    // Threads. A thread is a slot of its own (its registers, kernel stack,
+    // FPU state, IPC state and CPU time are here) that runs in its task's
+    // address space, with its task's handles, memory and privileges: those
+    // fields are only looked at in the task's own slot, `leader`.
+    /// The slot of the task this thread belongs to: its own, for a task.
+    pub leader: usize,
+    /// 0 for a task's first thread; else which thread stack is its (1 to
+    /// `MAX_THREADS`, `mm::THREAD_STACKS_VADDR`).
+    pub thread: u8,
+    /// A thread: the serial number of its task's load it belongs to, so
+    /// it is never mistaken for a thread of a later one.
+    pub leader_serial: u64,
+    /// A task: the thread stacks in use (bit `i` for thread `i + 1`).
+    pub threads: u32,
 }
 
 impl Task {
@@ -186,6 +201,10 @@ impl Task {
         user_pages: 0,
         obj_pages: 0,
         mem_limit: u64::MAX,
+        leader: 0,
+        thread: 0,
+        leader_serial: 0,
+        threads: 0,
     };
 }
 
@@ -250,8 +269,33 @@ pub fn k() -> &'static mut Kernel {
     K.get()
 }
 
+/// The running thread's slot.
 pub fn current() -> usize {
     k().current
+}
+
+/// The task thread `tid` belongs to (`tid` itself for a task's first
+/// thread): whose handles, memory and privileges it uses.
+pub fn owner(tid: usize) -> usize {
+    k().tasks[tid].leader
+}
+
+/// The running thread's task.
+pub fn me() -> usize {
+    owner(current())
+}
+
+/// The thread of task `task` receiving on endpoint `ep`, if one is.
+pub fn receiver(task: usize, ep: u16) -> Option<usize> {
+    let kk = k();
+    let on = |t: &Task| t.state == State::Receiving && t.blocked_ep == ep;
+    if on(&kk.tasks[task]) {
+        return Some(task);
+    }
+    if kk.tasks[task].threads == 0 {
+        return None;
+    }
+    (FIRST_SPAWNED..MAX_TASKS).find(|&i| i != task && kk.tasks[i].leader == task && kk.tasks[i].thread != 0 && on(&kk.tasks[i]))
 }
 
 pub fn name(tid: usize) -> &'static str {
@@ -436,6 +480,9 @@ fn load_image(tid: usize, img: &[u8]) -> Result<(), &'static str> {
     t.dma_used = 0;
     t.heap_used = 0;
     t.phys_used = 0;
+    t.leader = tid;
+    t.thread = 0;
+    t.threads = 0;
     debug_assert!(t.shm_maps.iter().all(|m| m.obj == 0));
     let Some(pml4) = mm::new_address_space() else { return Err("out of memory") };
     let entry = match build_user_image(pml4, img, &mut t.user_pages, t.mem_limit) {
@@ -826,14 +873,14 @@ pub fn post(ep: u16, irq: u8, may_schedule: bool) {
         let badge = IRQ_BADGE | irq as u64;
         trace::log(TraceEvent { kind: TR_IRQ, server: e.owner as u8, ep, badge, label: irq as u64, ..TraceEvent::EMPTY });
     }
-    let t = &mut kk.tasks[e.owner];
-    if t.state == State::Receiving && t.blocked_ep == ep {
+    if let Some(r) = receiver(e.owner, ep) {
+        let t = &mut kk.tasks[r];
         t.msg = cap::event_message(e, irq as u64);
         t.status = 0;
         t.recv_ret = 0;
         t.state = State::Ready;
         if irq as u64 == TIMER_IRQ {
-            kk.prefer = e.owner;
+            kk.prefer = r;
         }
         if kk.current == 0 && may_schedule {
             schedule(); // run the driver now (otherwise it waits for the slice to end)
@@ -851,18 +898,72 @@ pub fn post(ep: u16, irq: u8, may_schedule: bool) {
 /// task's resources are released later (by `reap`, running on another
 /// task's stack).
 pub fn exit_current(status: u64) -> ! {
-    died(k().current, status);
+    died(me(), status);
     schedule();
     unreachable!("zombie task was rescheduled");
 }
 
-/// End task `tid`, which is not the current one, with `EXIT_KILLED`. It is
-/// parked inside `schedule` (only the current task runs), so it holds
-/// nothing: its kernel stack is just abandoned. A killed task is not
-/// restarted.
+/// End the current thread alone (from a task's first thread: the task).
+pub fn exit_thread(status: u64) -> ! {
+    let cur = current();
+    if k().tasks[cur].thread == 0 {
+        exit_current(status);
+    }
+    thread_died(cur, status);
+    schedule();
+    unreachable!("zombie thread was rescheduled");
+}
+
+/// End task `tid` with `EXIT_KILLED`, or only thread `tid` if it is one
+/// that `thread_create` made. Its threads are parked inside `schedule`
+/// (only the current thread runs), so they hold nothing: their kernel
+/// stacks are just abandoned. If the current thread is one of them, the
+/// caller must `schedule` away. A killed task is not restarted.
 pub fn kill(tid: usize) {
+    if k().tasks[tid].thread != 0 {
+        thread_died(tid, abi::EXIT_KILLED);
+        return;
+    }
     k().tasks[tid].restart = false;
     died(tid, abi::EXIT_KILLED);
+}
+
+/// Thread `tid` (one `thread_create` made) ended with `status`: it becomes a
+/// zombie, for `reap`, and its task handles, and whoever waits on one,
+/// learn how it ended. Nothing else waits on a thread: IPC waits on its
+/// task (a call it received may be answered by any of the task's threads).
+fn thread_died(tid: usize, status: u64) {
+    let t = &mut k().tasks[tid];
+    t.state = State::Zombie;
+    t.exit_code = status;
+    ended(tid);
+}
+
+/// Task `tid`'s threads (other than its first) end with `status`.
+fn threads_died(tid: usize, status: u64) {
+    if k().tasks[tid].threads == 0 {
+        return;
+    }
+    for i in FIRST_SPAWNED..MAX_TASKS {
+        let t = &k().tasks[i];
+        if i != tid && t.leader == tid && t.thread != 0 && !matches!(t.state, State::Free | State::Zombie) {
+            thread_died(i, status);
+        }
+    }
+}
+
+/// Slot `tid` won't run again: its task handles record how it ended, and
+/// whoever waits on one wakes up with it.
+fn ended(tid: usize) {
+    let kk = k();
+    let (serial, status) = (kk.tasks[tid].handle_serial, kk.tasks[tid].exit_code);
+    cap::task_ended(tid, serial, status);
+    for w in kk.tasks.iter_mut() {
+        if w.state == State::Waiting && w.target == tid as u64 && w.wait_serial == serial {
+            w.status = status;
+            w.state = State::Ready;
+        }
+    }
 }
 
 /// Task `tid` ended with `status`: it becomes a zombie, for `reap`. Callers
@@ -874,6 +975,7 @@ pub fn kill(tid: usize) {
 /// whoever waits for it wakes up with it. A restartable spawned task that
 /// exits with 0 is done: it is not restarted.
 fn died(tid: usize, status: u64) {
+    threads_died(tid, status); // not restarted: a new instance starts with one
     let t = &mut k().tasks[tid];
     t.state = State::Zombie;
     t.exit_code = status;
@@ -891,25 +993,23 @@ fn died(tid: usize, status: u64) {
 /// Task `tid` (a zombie) won't run again: fail what waits on it, and let
 /// its task handles, and whoever waits on one, know how it ended.
 fn gone_for_good(tid: usize) {
-    let kk = k();
-    let (serial, status) = (kk.tasks[tid].handle_serial, kk.tasks[tid].exit_code);
     wake_blocked_on(tid, true);
     release_irqs(tid);
     cap::owner_gone(tid, true);
-    cap::task_ended(tid, serial, status);
-    for w in kk.tasks.iter_mut() {
-        if w.state == State::Waiting && w.target == tid as u64 && w.wait_serial == serial {
-            w.status = status;
-            w.state = State::Ready;
-        }
-    }
+    ended(tid);
 }
 
 /// Clean up zombies (never the current task, whose stack we are on).
 fn reap() {
     let kk = k();
     for tid in 1..MAX_TASKS {
-        if tid == kk.current || kk.tasks[tid].state != State::Zombie {
+        // Not the current thread's task either: its address space is the
+        // current one (a thread that ended its task is still on it).
+        if tid == kk.current || tid == owner(kk.current) || kk.tasks[tid].state != State::Zombie {
+            continue;
+        }
+        if kk.tasks[tid].thread != 0 {
+            reap_thread(tid);
             continue;
         }
         // Its devices first: once they can't write to memory any more, its
@@ -941,6 +1041,120 @@ fn reap() {
         }
         t.state = State::Free;
     }
+}
+
+/// Free thread `tid`'s slot and its stack. If its task ended (or was
+/// restarted) the stack went with the address space.
+fn reap_thread(tid: usize) {
+    let kk = k();
+    let t = &kk.tasks[tid];
+    let (l, idx, pages, of) = (t.leader, t.thread as u64, t.user_pages, t.leader_serial);
+    let task = &mut kk.tasks[l];
+    if task.serial == of && !matches!(task.state, State::Free | State::Zombie) {
+        let top = mm::THREAD_STACKS_VADDR + idx * mm::THREAD_STRIDE;
+        for i in 1..=pages {
+            let va = top - i * PAGE;
+            if let Some(pte) = mm::lookup(task.pml4, va) {
+                mm::unmap_user_page(task.pml4, va);
+                mm::free_frame(mm::pte_addr(pte));
+            }
+        }
+        task.user_pages -= pages;
+        task.threads &= !(1 << (idx - 1));
+    }
+    arch::thread_gone(kk.tasks[tid].pml4, tid);
+    let t = &mut kk.tasks[tid];
+    t.pml4 = 0;
+    t.user_pages = 0;
+    t.thread = 0;
+    t.leader = tid;
+    t.state = State::Free;
+}
+
+/// Start a thread in the current task at `entry`, with `arg` in its first
+/// argument register and a new stack of `pages` pages. Returns its slot.
+pub fn thread_create(entry: u64, arg: u64, pages: u64) -> Result<usize, u64> {
+    // Threads that just ended (killed, then joined without the caller
+    // blocking) give their slots and stacks back first.
+    reap();
+    let kk = k();
+    let me = me();
+    if pages == 0 || pages > abi::THREAD_STACK_MAX_PAGES || entry >= mm::USER_TOP {
+        return Err(E_INVAL);
+    }
+    let used = kk.tasks[me].threads;
+    let idx = used.trailing_ones() as u64; // the lowest free stack
+    if idx as usize >= abi::MAX_THREADS {
+        return Err(E_NOSPACE);
+    }
+    let Some(tid) = (FIRST_SPAWNED..MAX_TASKS).find(|&i| kk.tasks[i].state == State::Free) else { return Err(E_NOSPACE) };
+    if !kk.tasks[me].mem_fits(pages) {
+        return Err(abi::E_LIMIT);
+    }
+    // Thread i + 1's stack ends at the top of stride i + 1; stride 0 stays
+    // unmapped, under the first stack.
+    let pml4 = kk.tasks[me].pml4;
+    let top = mm::THREAD_STACKS_VADDR + (idx + 1) * mm::THREAD_STRIDE;
+    for i in 1..=pages {
+        let va = top - i * PAGE;
+        let ok = match mm::alloc_frame() {
+            Some(f) if mm::map(pml4, va, f, PTE_U | PTE_W | mm::nx()) => true,
+            Some(f) => {
+                mm::free_frame(f);
+                false
+            }
+            None => false,
+        };
+        if !ok {
+            for j in 1..i {
+                let va = top - j * PAGE;
+                let pte = mm::lookup(pml4, va).expect("just mapped");
+                mm::unmap_user_page(pml4, va);
+                mm::free_frame(mm::pte_addr(pte));
+            }
+            return Err(E_FULL);
+        }
+    }
+    kk.serial += 1;
+    let serial = kk.serial;
+    let leader_serial = kk.tasks[me].serial;
+    let (name, base, driver) = (kk.tasks[me].name, kk.tasks[me].base, kk.tasks[me].driver);
+    kk.tasks[me].user_pages += pages;
+    kk.tasks[me].threads |= 1 << idx;
+    let t = &mut kk.tasks[tid];
+    debug_assert!(t.handles.iter().all(|h| h.kind == cap::Kind::Free));
+    t.name = name;
+    t.pml4 = pml4;
+    t.base = base;
+    t.driver = driver; // its I/O port access: the TSS follows the running slot
+    t.pci = false;
+    t.acpi = false;
+    t.may_spawn = false;
+    t.restart = false;
+    t.restarts = 0;
+    t.image = &[];
+    t.own_image = false;
+    t.args_len = 0;
+    t.leader = me;
+    t.thread = idx as u8 + 1;
+    t.leader_serial = leader_serial;
+    t.serial = serial;
+    t.handle_serial = serial;
+    t.exit_code = 0;
+    t.msg = Message::new(0);
+    t.target = NOBODY;
+    t.call_seq = 0;
+    t.deadline = 0;
+    t.cpu_ns = 0;
+    t.user_pages = pages; // its stack (counted in its task's)
+    t.obj_pages = 0;
+    t.mem_limit = 0;
+    let mut tf = arch::user_frame(entry, top - 8);
+    tf.rdi = arg;
+    t.ksp = init_kstack(tid, tf);
+    t.fresh = true;
+    t.state = State::Ready;
+    Ok(tid)
 }
 
 /// Is `tid` dead but about to be restarted by `reap`?

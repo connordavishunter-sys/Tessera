@@ -15,6 +15,9 @@ pub(crate) fn ps() {
         }
         let len = t.name.iter().position(|&c| c == 0).unwrap_or(16);
         let name = core::str::from_utf8(&t.name[..len]).unwrap_or("?");
+        // A thread: its task's name and which thread it is. Its pages are
+        // its stack; the rest is its task's.
+        let name = Name(name, t.thread);
         let pct = t.cpu_ns * 1000 / si.uptime_ns.max(1);
         let mut privs = [b'-'; 4];
         for (i, (bit, c)) in PRIV_LETTERS.iter().enumerate() {
@@ -36,6 +39,33 @@ pub(crate) fn ps() {
             core::str::from_utf8(&privs).unwrap_or("?"),
             t.base
         );
+    }
+}
+
+/// A task's name, or a thread's (`name/n`), without the heap.
+struct Name<'a>(&'a str, u64);
+
+impl core::fmt::Display for Name<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.1 == 0 {
+            return f.pad(self.0);
+        }
+        let mut buf = [0u8; 24];
+        let mut w = Buf(&mut buf, 0);
+        let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{}/{}", self.0, self.1));
+        let n = w.1;
+        f.pad(core::str::from_utf8(&buf[..n]).unwrap_or("?"))
+    }
+}
+
+struct Buf<'a>(&'a mut [u8], usize);
+
+impl core::fmt::Write for Buf<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.0.len() - self.1);
+        self.0[self.1..self.1 + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.1 += n;
+        Ok(())
     }
 }
 

@@ -35,7 +35,8 @@
 //!     `read_cr3`/`write_cr3` (the current address space's top table),
 //!     `invlpg`, `nx_enabled`, `user_addr` and `user_access` (the kernel's
 //!     way into the current task's memory) and the hooks `page_table_changed`,
-//!     `kernel_page_mapped` and `address_space_freed`.
+//!     `kernel_page_mapped`, `address_space_freed` and `thread_gone` (a
+//!     thread's slot is freed while its address space lives on).
 //!   * The PC platform devices the kernel uses: port I/O (`inb`...`outl`),
 //!     the early console (`console_init`, `console_putc`), and `power`.
 //!   * `random`, `halt` (stop for good), `qemu_exit`, `BARE_METAL`.

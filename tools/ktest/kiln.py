@@ -23,6 +23,8 @@ MAX_ENDPOINTS = kconfig_default("KERNEL_ENDPOINTS")
 MAX_HANDLES = kconfig_default("TASK_HANDLES")
 SPAWN_MEM_PAGES = kconfig_default("TASK_MEM_MIB") << 8
 SPAWN_MAX_IMAGE = kconfig_default("SPAWN_IMAGE_MIB") << 20
+ABI_RS = os.path.join(ROOT, "abi", "src", "lib.rs")
+MAX_THREADS = int(re.search(r"^pub const MAX_THREADS: usize = (\d+);$", open(ABI_RS).read(), re.M)[1])
 # The boot tasks, in the order of the kernel's boot manifest (tasks 1, 2, ...),
 # and the services init starts, in the order /etc/init lists them (the next
 # tasks). The tests find tasks by name; these say where each should be.

@@ -4,25 +4,24 @@
 //! The heap takes memory from the kernel 64 KiB or more at a time, and
 //! never gives it back; a task's memory goes when it ends (or restarts),
 //! at most `HEAP_MAX` of it, shared with the program's own `mem_alloc`
-//! calls. A task has one thread, so the heap needs no lock.
+//! calls. A task's threads share it, behind a lock (`thread::Lock`, which
+//! yields while another thread holds it).
 //!
 //! Running out: `Vec::try_reserve` and the other `try_` methods return an
 //! error; anything else panics with "memory allocation of N bytes failed",
 //! which ends the task.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
 
 use ::heap::Heap;
 pub use ::heap::Stats;
 
-struct Global(UnsafeCell<Heap>);
+use crate::thread::Lock;
 
-// One thread per task.
-unsafe impl Sync for Global {}
+struct Global(Lock<Heap>);
 
 #[global_allocator]
-static HEAP: Global = Global(UnsafeCell::new(Heap::new()));
+static HEAP: Global = Global(Lock::new(Heap::new()));
 
 fn grow(pages: usize) -> Option<usize> {
     let r = crate::mem_alloc(pages as u64);
@@ -31,11 +30,11 @@ fn grow(pages: usize) -> Option<usize> {
 
 unsafe impl GlobalAlloc for Global {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        unsafe { (*self.0.get()).alloc(l.size(), l.align(), &mut grow) }
+        self.0.with(|h| unsafe { h.alloc(l.size(), l.align(), &mut grow) })
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { (*self.0.get()).dealloc(p, l.size(), l.align()) }
+        self.0.with(|h| unsafe { h.dealloc(p, l.size(), l.align()) })
     }
 
     /// Memory from `mem_alloc` comes zeroed, but blocks are reused.
@@ -67,5 +66,5 @@ unsafe impl GlobalAlloc for Global {
 
 /// What the heap holds now.
 pub fn stats() -> Stats {
-    unsafe { (*HEAP.0.get()).stats }
+    HEAP.0.with(|h| h.stats)
 }

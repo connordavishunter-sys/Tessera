@@ -5,7 +5,7 @@ earlier ones left, in the machine and in `st`), so the order matters.
 um_test.py and bochs.py run the ones that hold there, by name.
 """
 
-from ktest.tests import acpi, boot, clock, disks, drivers, fs, glaze, gui, ipc, memory, tasks, trace, wasm
+from ktest.tests import acpi, boot, clock, disks, drivers, fs, glaze, gui, ipc, memory, tasks, threads, trace, wasm
 
 SUITE = [
     boot.test_boot,
@@ -60,6 +60,8 @@ SUITE = [
     tasks.test_restartable,
     tasks.test_task_slots,
     tasks.test_memory_limit,
+    threads.test_threads,
+    threads.test_thread_ends,
     tasks.test_services,
     ipc.test_endpoint_reuse,
     ipc.test_restart_handles,

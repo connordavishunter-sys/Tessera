@@ -106,7 +106,8 @@ faster).
 
 How it works: physical memory is a memfd. Each address space is a Linux
 process (the same binary, run as `kiln --um-task`) that maps its pages
-from the memfd, and runs the unchanged x86_64 user programs. Their
+from the memfd, and runs the unchanged x86_64 user programs (each of a
+task's threads is a process of its own, mapping the same memory). Their
 `syscall` instructions reach the kernel through syscall user dispatch
 (as SIGSYS); faults arrive as signals with the x86 vector and error code;
 `in` and `out` fault and are emulated, with the same port permissions as
@@ -683,6 +684,18 @@ The spawned-task tests:
   `hello tight` spawns with a limit of its own, never more than its
   spawner's, and too small for the image refuses the spawn; no memory is
   lost;
+- threads (`threads`): four threads churn the heap at once for 300 ms,
+  each checking its own blocks (the heap's lock); two answer 200 calls
+  the first thread makes on an endpoint of their own task; one sleeps
+  while the first runs; the heap and free memory end as they began;
+- thread ends (`thread_ends`): a fault and an `exit` in a thread end the
+  task; running off a thread's stack faults in the guard below it; a
+  thread killed in `recv` and one killed spinning end alone, and the task
+  starts another; 16 threads, then `E_NOSPACE`, then 16 again once they
+  end; too big a stack refused (`E_INVAL`, and `E_LIMIT` under `-m 1`);
+  `ps` listing a task's threads, which end with it; a restartable task
+  crashed by one of its threads, restarted, whose new threads keep their
+  stacks; no memory lost;
 - services: init's `shout`, a spawned task looking it up and using it,
   glaze serving another, a name registered twice refused, and a dead
   service's endpoint failing with `E_DEAD` and its name dropped;
@@ -729,7 +742,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `wasm [list]` | the WebAssembly modules glaze carries: `hello`, `fib`, `primes`, `traps` (ways to fail) and `ops` (374 integer operations checked against V8's answers) |
 | `wasm run <module>[.<function>] [args…] [fuel=n]` | sends a module to the wasm server and runs an export (`main` by default) with up to three integer arguments, printing its result and the instructions it used, or its trap. Its output is glaze's output, so `wasm run primes 1000 \| wc` works |
 | `wasm load`, `wasm call [<function>] [args…] [fuel=n]` | paste a module as base64 (`tools/wat2wasm.py prog.wat --base64`), ending with an empty line, then run it: programs added at run time, with no new image in the kernel |
-| `ps` | tasks, IPC state, CPU share, pages, restarts, privileges (`d` driver, `p` PCI, `a` ACPI, `s` may spawn) and image base |
+| `ps` | tasks, IPC state, CPU share, pages, memory and its limit, restarts, privileges (`d` driver, `p` PCI, `a` ACPI, `s` may spawn) and image base; a task's threads as `name/1`, `name/2`..., with their stacks as their pages |
 | `run [-r] [-s] [-m <MiB>] [+h…] <prog> [args]` | (`-r`: the kernel restarts it if it crashes; `-s`: it may spawn tasks itself, as the shell does; `-m`: it may have at most that much memory, less than the default) reads `/bin/<prog>.kx` (or a path) from the file system, spawns it with a copy of glaze's output as `console` (so `run hello \| upper` and `run hello > f` work), the name server without `REGISTER` as `names`, and glaze's handle `h` for each `+h` as `arg1`, `arg2`, ..., and waits for it to end: `run hello exit 7` prints the exit status 7, `run hello crash` the fault |
 | `start [+h…] <prog> [args]`, `jobs`, `wait <job> [ms]`, `kill <job>` | the same without waiting: the task becomes a job, which `jobs` lists (running or how it ended), `wait` waits for and `kill` ends |
 | `serve <name> <protocol> <prog> [args]` | starts a program as a service: glaze makes an endpoint speaking the protocol, gives the task its owner handle and registers a client handle with the name server. `serve loud pipe filter rev`, then `echo abc \| loud` |
@@ -753,6 +766,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `regs [n]` | checks that `n` system calls preserve every register except `rax`, `rcx` and `r11` |
 | `run hello heap [oom]` | uses the heap (vectors, strings, a map, random boxes), checks it all and says what the heap holds; `oom` asks for more than a task may have |
 | `run hello fpu <seed> <rounds> <spins>` | (or `start`) fills the SSE or AVX registers, MXCSR and the x87 control word, and checks after each round of spinning and yielding or sleeping that they are still its own |
+| `run hello threads [crash\|exit\|overflow\|kill\|many\|big\|hold\|restart]` | threads: four churning the heap at once, two answering calls from the first, one sleeping; or a thread that faults, exits, runs off its stack, is killed; as many as a task may have; stacks too big; three that sleep (for `ps`); with `-r`, a task one of its threads crashes |
 | `pci`, `pci claim <n>` | the PCI devices: address, vendor:device, what it is, memory BARs, MSI/MSI-X and the task that claimed it; `claim` shows glaze (not a PCI task) being refused |
 | `acpi [check]` | the ACPI server's report: S5's sleep type, the power button, the embedded controller, the lid, the AC adapter, each battery (charge, capacity, rate, model) and how often the SCI fired; `check` has the server try what the kernel must refuse it |
 | `usb [poke]` | the xHCI controllers (MSI, MSI-X with its vector, or polled) and the devices on their ports: vendor:device, speed, what it is, and for a keyboard or pointer (absolute or relative) how many reports it has sent; `poke` has the driver write its MSI-X table, which kills it, and the kernel restarts it |
@@ -1016,8 +1030,8 @@ struct definitions. It does the following:
   FXSAVE, x87 and SSE. A task starts, and restarts, with FNINIT's state and
   MXCSR 0x1F80 (every exception masked); one that unmasks an exception and
   raises it gets #MF or #XM, and is killed like any other fault. Under user
-  mode each task is a Linux process of its own, which Linux gives its own
-  registers. The `fpu` test runs tasks that fill every register with
+  mode each thread is a Linux process of its own, which Linux gives its own
+  registers. Threads (see Threads) have save areas of their own too. The `fpu` test runs tasks that fill every register with
   values of their own and check them after each yield and sleep, then two
   that spin at once and are preempted mid-spin (the TSC jumps in a loop
   with no system calls), and checks that each started with the default
@@ -1075,6 +1089,8 @@ struct definitions. It does the following:
 | 42 | `klog_serial(h)` | the kernel stops writing its log to COM1 and sends `IRQ_BADGE \| KLOG_IRQ` (32) to the endpoint behind owner handle `h` when the log grows; returns the log's end, to relay from. A panic, or the task's death, gives the port back to the kernel; drivers only (the console) |
 | 43 | `notify(h, bits)` | needs a client handle with `R_SEND`; never blocks: ORs `bits` into the endpoint's pending ones, which its owner receives all at once as `IRQ_BADGE \| NOTIFY_IRQ` (33) with the bits in `args[0]` |
 | 44 | `timer(h, first_us, period_us)` | arms the endpoint behind owner handle `h` to receive `IRQ_BADGE \| TIMER_IRQ` (34) after `first_us`, then every `period_us` (0: once; at least 100 µs), with the ticks since the last such message in `args[0]`, when the last of them was due in `args[1]` and when the next is in `args[2]` (ns since boot); the owner runs next when a tick wakes it; `TIMEOUT_NEVER` disarms it, as does the owner's death |
+| 45 | `thread_create(entry, arg, stack_pages)` | another thread in the caller's task, at `entry` with `arg` in its first argument register, on a stack of its own (at most 256 pages, a guard below it); returns a task handle naming the thread (see Threads) |
+| 46 | `thread_exit(code)` | ends the calling thread; from a task's first thread, the task |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -1383,6 +1399,28 @@ kiln.kconfig's `TASK_MEM_MIB`, 64 MiB), never higher than its own: init
 gives glaze 256 MiB (`mem=256` in `/etc/init`), glaze its programs the
 default or less (`run -m <MiB>`). A restart starts the count again.
 
+**Threads.** A task may run up to 16 more threads (`MAX_THREADS`) beside
+its first: `thread_create` starts one at an address with one argument,
+on a stack of up to 1 MiB that the kernel maps with at least 1 MiB
+unmapped below it (in the upper half of the heap window, where
+`mem_alloc` never reaches), so running off it faults. A thread is a
+task slot of its own: its registers, kernel stack, FPU state, IPC state
+and CPU time are its own, and the scheduler runs it like a task (there
+is one CPU, so a task's threads take turns). Everything else is its
+task's: the address space, the handle table, the memory limit (stacks
+count against it), the privileges. Any thread may receive on the task's
+endpoints and answer the calls another received; a call may go to an
+endpoint of the caller's own task, when another of its threads can
+receive it. `thread_create` returns a task handle naming the thread:
+`task_wait` waits for it, and `task_kill` ends that thread alone. A
+thread ends by `thread_exit` (or returning, in ulib); `exit`, a fault or
+a panic in any thread ends the task, and every thread with it, and a
+restartable task restarts with one. `ulib::thread::spawn(pages, closure)`
+runs a closure in a new thread and `join` waits for its status;
+`thread::Lock` guards shared data (a thread that finds it taken yields,
+since the holder may have been preempted), and ulib's heap is behind
+one.
+
 **The heap.** Programs can use `alloc` (`Vec`, `Box`, `String`,
 `BTreeMap`...): ulib's global allocator (`ulib::heap`) is the `heap` crate over
 `mem_alloc`, the system call that grows a task's memory (zeroed pages from
@@ -1395,7 +1433,8 @@ the size of a block when it frees it, so blocks carry no header. The heap
 grows by at least 64 KiB at a time and never gives memory back: the
 kernel frees it when the task ends. `try_reserve` and the like report
 running out; anything else panics, and a panic ends the task with exit
-status 101 (Rust's). The ACPI server keeps uACPI's namespace on it.
+status 101 (Rust's). A task's threads share it, behind a lock. The ACPI
+server keeps uACPI's namespace on it.
 
 **WebAssembly tasks.** The `wasm` task is a runtime server that runs WebAssembly modules sent
 to it over IPC. A client sends a module in 192-byte `CHUNK`s after a
@@ -2094,7 +2133,13 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   with every lookup.
 - The heap: memory goes back to the kernel only when the task ends, and
   pages carved for small blocks stay with their size class; no alignment
-  above a page; one thread per task, so no lock.
+  above a page; one lock for all of a task's threads.
+- Threads: one CPU, so a task's threads never run at once; 16 per task,
+  each taking a task slot; stacks of at most 1 MiB, fixed at creation; no
+  thread-local storage. Only ulib's heap and console are safe from any
+  thread: a program's own statics, and the toolkit's `App`, are the
+  program's to guard. A task handle to a thread can't be passed, like any
+  task handle.
 - Shared memory: objects of up to 64 MiB (16384 pages), 256 in the
   system and 32 alive per creating task, up to 32 mappings per task; no
   resizing (make a new object and revoke the old one). Making an object

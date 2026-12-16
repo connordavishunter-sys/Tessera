@@ -37,10 +37,12 @@ struct Proc {
     dirty: bool,
 }
 
-/// The process of each address space (by its top page table).
-static PROCS: KCell<Option<HashMap<u64, Proc>>> = KCell::new(None);
+/// The process of each thread: by its address space (top page table) and
+/// its slot. A task's threads each have a process of their own, with its
+/// own registers, mapping the same memory.
+static PROCS: KCell<Option<HashMap<(u64, usize), Proc>>> = KCell::new(None);
 
-fn procs() -> &'static mut HashMap<u64, Proc> {
+fn procs() -> &'static mut HashMap<(u64, usize), Proc> {
     PROCS.get().get_or_insert_with(HashMap::new)
 }
 
@@ -177,7 +179,7 @@ pub fn page_table_changed(pml4: u64) {
     if let Some(view) = views().of.get_mut(&pml4) {
         view.stale = true;
     }
-    if let Some(p) = procs().get_mut(&pml4) {
+    for (_, p) in procs().iter_mut().filter(|((space, _), _)| *space == pml4) {
         p.dirty = true;
     }
 }
@@ -192,7 +194,19 @@ pub fn address_space_freed(pml4: u64) {
     if v.current.0 == pml4 {
         v.current = (u64::MAX, 0);
     }
-    if let Some(p) = procs().remove(&pml4) {
+    let gone: Vec<(u64, usize)> = procs().keys().filter(|(space, _)| *space == pml4).copied().collect();
+    for key in gone {
+        end(key);
+    }
+}
+
+/// Thread `tid` of address space `pml4` is gone: so is its process.
+pub fn thread_gone(pml4: u64, tid: usize) {
+    end((pml4, tid));
+}
+
+fn end(key: (u64, usize)) {
+    if let Some(p) = procs().remove(&key) {
         unsafe {
             libc::kill(p.pid, libc::SIGKILL);
             libc::close(p.fd);
@@ -256,8 +270,9 @@ static RESUME: KCell<Option<Box<Resume>>> = KCell::new(None);
 static RUNS: KCell<Vec<Run>> = KCell::new(Vec::new());
 
 /// Send the process its registers, and its mappings if they changed.
-fn resume(pml4: u64, tf: &TrapFrame) {
-    let p = procs().get_mut(&pml4).unwrap();
+fn resume(key: (u64, usize), tf: &TrapFrame) {
+    let pml4 = key.0;
+    let p = procs().get_mut(&key).unwrap();
     let msg = RESUME.get().get_or_insert_with(|| Box::new(Resume::EMPTY));
     msg.regs = *tf;
     msg.runs = u64::MAX;
@@ -305,16 +320,16 @@ const DRIVER_PORTS: &[(u16, u16)] = &[(0x3F8, 0x3FF), (0x60, 0x60), (0x64, 0x64)
 /// Run the current task (address space CR3) until it traps: on return
 /// `tf` is its trap frame, as the CPU would have pushed it.
 pub fn run_user(tf: &mut TrapFrame) {
-    let pml4 = super::read_cr3();
-    if !procs().contains_key(&pml4) {
+    let key = (super::read_cr3(), crate::task::current());
+    if !procs().contains_key(&key) {
         let p = spawn();
-        procs().insert(pml4, p);
+        procs().insert(key, p);
     }
-    if procs()[&pml4].waiting {
-        resume(pml4, tf);
+    if procs()[&key].waiting {
+        resume(key, tf);
     }
     loop {
-        let fd = procs()[&pml4].fd;
+        let fd = procs()[&key].fd;
         if let Some(vector) = super::wait_event(Some(fd)) {
             // An interrupt while the task runs: it carries on in its
             // process, and `tf`'s registers aren't looked at.
@@ -327,12 +342,12 @@ pub fn run_user(tf: &mut TrapFrame) {
             kprintln!("kiln: task {} '{}' killed: its Linux process ended", tid, crate::task::name(tid));
             crate::task::exit_current(abi::EXIT_FAULT);
         };
-        let p = procs().get_mut(&pml4).unwrap();
+        let p = procs().get_mut(&key).unwrap();
         p.waiting = true;
         match ev.kind {
             EV_START => {
                 // Its first entry: the registers the task starts with.
-                resume(pml4, tf);
+                resume(key, tf);
             }
             EV_SYSCALL => {
                 *tf = ev.regs;
@@ -359,7 +374,7 @@ pub fn run_user(tf: &mut TrapFrame) {
                     tf.rax = if size == 4 { v as u64 } else { tf.rax & !mask | v as u64 & mask };
                 }
                 tf.rip += len;
-                resume(pml4, tf);
+                resume(key, tf);
             }
             EV_FAULT => {
                 *tf = ev.regs;

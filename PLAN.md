@@ -58,8 +58,8 @@ GUI": R7 to R9, and steps 7 to 11, wait until after it.
 - **G6. A terminal running glaze** (step 15). Done: `term`, its console a text
   grid (`gfx::grid`) served on its window's endpoint.
 
-Then: limits (step 7, done), threads (step 8), lifecycle cleanup (step
-9). virtio-gpu and virtio-input (steps 10 and 11) wait: the UEFI
+Then: limits (step 7, done), threads (step 8, done), lifecycle cleanup
+(step 9). virtio-gpu and virtio-input (steps 10 and 11) wait: the UEFI
 framebuffer and USB input are enough for now.
 
 ## Refactoring, before step 6
@@ -220,7 +220,10 @@ source, with its own OVMF build (see the README's "Run in Bochs").
 8. **Threads within a task.** Several schedulable contexts sharing one
    address space and one handle table: a render thread beside the event
    loop. Even on one CPU, ulib's heap then needs a lock, since a thread
-   can be preempted mid-allocation.
+   can be preempted mid-allocation. Done: `thread_create` (a thread is a task slot
+   sharing its task's address space, handles, memory limit and
+   privileges; stacks with guards), `ulib::thread` and a heap behind
+   `thread::Lock`.
 9. **Lifecycle cleanup.**
    - Task handles that can be passed, so a session manager can end apps.
    - A restart backoff for crash loops.

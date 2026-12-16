@@ -302,6 +302,12 @@ pub fn install_handles(tid: usize) {
     }
 }
 
+/// `tid`'s handle table: its task's, which its threads share.
+fn table(tid: usize) -> &'static mut [Handle; MAX_HANDLES] {
+    let k = task::k();
+    &mut k.tasks[k.tasks[tid].leader].handles
+}
+
 pub fn clear(tid: usize) {
     for h in 1..MAX_HANDLES as u64 {
         free(tid, h);
@@ -313,7 +319,7 @@ pub fn find(tid: usize, name: u64) -> u64 {
     if name == 0 {
         return E_INVAL;
     }
-    let table = &task::k().tasks[tid].handles;
+    let table = &table(tid);
     (1..MAX_HANDLES).find(|&i| table[i].kind != Kind::Free && table[i].name == name).map_or(E_NOENT, |i| i as u64)
 }
 
@@ -322,13 +328,13 @@ pub fn get(tid: usize, h: u64) -> Option<Handle> {
     if h == 0 || h >= MAX_HANDLES as u64 {
         return None;
     }
-    let hd = task::k().tasks[tid].handles[h as usize];
+    let hd = table(tid)[h as usize];
     (hd.kind != Kind::Free).then_some(hd)
 }
 
 /// Empty slot `h` (a memory handle gives up its reference).
 pub fn free(tid: usize, h: u64) {
-    let slot = &mut task::k().tasks[tid].handles[h as usize];
+    let slot = &mut table(tid)[h as usize];
     if slot.holds_memory() {
         crate::shm::release(slot.object as usize);
     }
@@ -363,26 +369,32 @@ pub fn check(hd: &Handle, label: u64, is_call: bool) -> Result<(u8, bool), u64> 
 /// A call through client handle `h` of `tid` was delivered but never
 /// answered. In a protocol with more than one state the server may or may not
 /// have acted on it, so the handle's state is no longer known.
-pub fn mark_uncertain(tid: usize, h: u64) {
-    let hd = &mut task::k().tasks[tid].handles[h as usize];
-    if hd.kind == Kind::Client && endpoint(hd.object as usize).protocol.states.len() > 1 {
+pub fn mark_uncertain(tid: usize, h: u64, ep: u16) {
+    let hd = &mut table(tid)[h as usize];
+    if hd.kind == Kind::Client && hd.object == ep && endpoint(hd.object as usize).protocol.states.len() > 1 {
         hd.state = ST_UNCERTAIN;
     }
 }
 
-pub fn set_state(tid: usize, h: u64, st: u8) {
-    task::k().tasks[tid].handles[h as usize].state = st;
+/// Move client handle `h` of `tid` (on endpoint `ep`) to state `st`. A thread
+/// calls this once its message went: if another thread of its task closed
+/// the handle meanwhile, whatever is in the slot now stays as it is.
+pub fn set_state(tid: usize, h: u64, ep: u16, st: u8) {
+    let hd = &mut table(tid)[h as usize];
+    if hd.kind == Kind::Client && hd.object == ep {
+        hd.state = st;
+    }
 }
 
-/// Is the caller named by reply handle `hd` (held by `server`) still
-/// waiting in the very call it was made for?
+/// Is the caller named by reply handle `hd` (held by `server`, or a thread
+/// of its task) still waiting in the very call it was made for?
 pub fn reply_live(server: usize, hd: &Handle) -> bool {
     let t = &task::k().tasks[hd.object as usize];
-    t.state == State::WaitReply && t.target == server as u64 && t.call_seq == hd.badge
+    t.state == State::WaitReply && t.target == task::owner(server) as u64 && t.call_seq == hd.badge
 }
 
 fn free_slots(tid: usize) -> usize {
-    task::k().tasks[tid].handles[1..].iter().filter(|h| h.kind == Kind::Free).count()
+    table(tid)[1..].iter().filter(|h| h.kind == Kind::Free).count()
 }
 
 /// Make sure `tid` has `n` free slots. If not, first drop reply handles whose
@@ -393,7 +405,7 @@ pub fn reserve(tid: usize, n: usize) -> bool {
         return true;
     }
     for i in 1..MAX_HANDLES {
-        let h = task::k().tasks[tid].handles[i];
+        let h = table(tid)[i];
         if h.kind == Kind::Reply && !reply_live(tid, &h) {
             free(tid, i as u64);
         }
@@ -403,7 +415,7 @@ pub fn reserve(tid: usize, n: usize) -> bool {
 
 /// Put `hd` in a free slot of `tid`'s table (call `reserve` first).
 pub fn put(tid: usize, hd: Handle) -> u64 {
-    let table = &mut task::k().tasks[tid].handles;
+    let table = &mut table(tid);
     let i = (1..MAX_HANDLES).find(|&i| table[i].kind == Kind::Free).expect("reserved slot");
     table[i] = hd;
     i as u64
@@ -447,7 +459,7 @@ pub fn transfer(from: usize, to: usize, msg: &mut Message, reply: Option<Handle>
         return Err(E_NOSPACE);
     }
     for slot in msg.handles.iter_mut().filter(|h| **h != 0) {
-        let hd = task::k().tasks[from].handles[*slot as usize];
+        let hd = table(from)[*slot as usize];
         // Revoked while the sender waited (it was checked before): it
         // arrives revoked, holding nothing.
         let state = if hd.holds_memory() {

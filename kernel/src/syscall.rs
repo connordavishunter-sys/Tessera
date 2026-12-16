@@ -41,15 +41,15 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_SYSINFO => sysinfo(a),
         SYS_MAP_FRAMEBUFFER => map_framebuffer(a),
         SYS_SLEEP => sleep(a),
-        SYS_HANDLE_MINT => cap::mint(task::current(), a, b, c),
-        SYS_HANDLE_DUP => cap::dup(task::current(), a, b),
+        SYS_HANDLE_MINT => cap::mint(task::me(), a, b, c),
+        SYS_HANDLE_DUP => cap::dup(task::me(), a, b),
         SYS_HANDLE_CLOSE => handle_close(a),
-        SYS_MEM_CREATE => cap::mem_create(task::current(), a),
-        SYS_MEM_MAP => cap::mem_map(task::current(), a, b, c),
-        SYS_MEM_UNMAP => crate::shm::unmap(task::current(), a),
-        SYS_MEM_REVOKE => cap::mem_revoke(task::current(), a),
+        SYS_MEM_CREATE => cap::mem_create(task::me(), a),
+        SYS_MEM_MAP => cap::mem_map(task::me(), a, b, c),
+        SYS_MEM_UNMAP => crate::shm::unmap(task::me(), a),
+        SYS_MEM_REVOKE => cap::mem_revoke(task::me(), a),
         SYS_HANDLE_INFO => handle_info(a, b),
-        SYS_HANDLE_FIND => cap::find(task::current(), a),
+        SYS_HANDLE_FIND => cap::find(task::me(), a),
         SYS_TRACE => trace_ctl(a, b),
         SYS_TRACE_READ => trace_read(a, b, c),
         SYS_POWER => power(a),
@@ -69,12 +69,14 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_PORT_IO => crate::firmware::port_io(a, b),
         SYS_PCI_ADDR_CONFIG => crate::firmware::pci_addr_config(a, b),
         SYS_IRQ_DONE => irq_done(a),
-        SYS_EP_CREATE => cap::ep_create(task::current(), a),
+        SYS_EP_CREATE => cap::ep_create(task::me(), a),
         SYS_SPAWN => spawn(a),
         SYS_TASK_WAIT => task_wait(a, b),
         SYS_TASK_KILL => task_kill(a),
         SYS_TASK_ARGS => task_args(a, b),
         SYS_INITRD_READ => initrd_read(a, b, c),
+        SYS_THREAD_CREATE => thread_create(a, b, c),
+        SYS_THREAD_EXIT => task::exit_thread(a & 0xFF),
         _ => E_INVAL,
     };
     f.set_syscall_result(ret);
@@ -139,7 +141,8 @@ fn valid_peer(tid: usize) -> bool {
 
 fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     let k = task::k();
-    let cur = k.current;
+    let cur = k.current; // this thread; its task's handles
+    let me = task::owner(cur);
     if is_call && timeout == 0 {
         return E_INVAL; // a call always waits for its reply
     }
@@ -155,8 +158,8 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         return E_DEAD; // its owner is gone for good
     }
     let dst = cap::endpoint(ep as usize).owner;
-    if dst == cur {
-        return E_INVAL;
+    if dst == me && k.tasks[me].threads == 0 {
+        return E_INVAL; // only another thread of this task could receive it
     }
     // An owner that crashed and is being restarted still counts: the sender
     // blocks below and the new instance picks the message up.
@@ -190,7 +193,8 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     k.tasks[cur].delivered = false;
     k.tasks[cur].blocked_ep = ep;
 
-    let receiving = k.tasks[dst].state == State::Receiving && k.tasks[dst].blocked_ep == ep;
+    let receiver = task::receiver(dst, ep);
+    let receiving = receiver.is_some();
     if !receiving && timeout == 0 {
         return failed(traced, cur, h, &msg, call, E_TIMEOUT);
     }
@@ -209,22 +213,23 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     if receiving {
         // The owner is already waiting: hand the message over directly, with
         // any passed handles and, for a call, a reply handle in its table.
+        let r = receiver.unwrap();
         let reply = is_call.then(|| reply_handle(cur, ep));
-        let ret = match cap::transfer(cur, dst, &mut msg, reply) {
+        let ret = match cap::transfer(cur, r, &mut msg, reply) {
             Ok(r) => r,
             Err(e) => return failed(traced, cur, h, &msg, call, e),
         };
         if traced {
-            trace::log(deliver_event(cur, dst, ep, &msg, call, 0));
+            trace::log(deliver_event(cur, r, ep, &msg, call, 0));
         }
         k.ipc_messages += 1;
-        let d = &mut k.tasks[dst];
+        let d = &mut k.tasks[r];
         d.msg = msg;
         d.status = 0;
         d.recv_ret = ret;
         d.state = State::Ready;
         if !is_call {
-            cap::set_state(cur, h, next);
+            cap::set_state(cur, h, ep, next);
             return 0;
         }
         let me = &mut k.tasks[cur];
@@ -245,12 +250,12 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
     task::schedule();
 
     // Woken: the message was taken (and, for call, replied to), the owner
-    // died, or the timeout expired. Only this task changes its own handles'
-    // state, so slot `h` still holds the handle the message went through.
+    // died, or the timeout expired. Another thread of this task may have
+    // closed slot `h` meanwhile (`set_state` checks).
     let me = &task::k().tasks[cur];
     if me.status != 0 {
         if me.delivered {
-            cap::mark_uncertain(cur, h); // the server has it, but no answer came
+            cap::mark_uncertain(cur, h, ep); // the server has it, but no answer came
         }
         return failed(traced, cur, h, &msg, call, me.status);
     }
@@ -258,13 +263,13 @@ fn send(h: u64, uptr: u64, timeout: u64, is_call: bool) -> u64 {
         let reply = me.msg;
         // An error reply means the request didn't happen: the state stays.
         if !is_err(reply.label) {
-            cap::set_state(cur, h, next);
+            cap::set_state(cur, h, ep, next);
         }
         if !write_user(uptr, reply) {
             return E_FAULT;
         }
     } else {
-        cap::set_state(cur, h, next);
+        cap::set_state(cur, h, ep, next);
     }
     0
 }
@@ -297,7 +302,7 @@ fn recv(h: u64, uptr: u64, timeout: u64) -> u64 {
     // 2. A task already blocked sending to this endpoint (round-robin).
     for i in 1..MAX_TASKS {
         let s = (cur + i) % MAX_TASKS;
-        if k.tasks[s].state != State::Sending || k.tasks[s].blocked_ep != ep || k.tasks[s].target != cur as u64 {
+        if k.tasks[s].state != State::Sending || k.tasks[s].blocked_ep != ep || k.tasks[s].target != task::owner(cur) as u64 {
             continue;
         }
         let reply = k.tasks[s].is_call.then(|| reply_handle(s, ep));
@@ -457,7 +462,7 @@ fn failed(traced: bool, client: usize, h: u64, msg: &Message, call: u64, e: u64)
 
 /// The endpoint behind handle `h`, if the handle may trace it.
 fn trace_ep(h: u64) -> Result<u16, u64> {
-    let hd = cap::get(task::current(), h).ok_or(E_BADHANDLE)?;
+    let hd = cap::get(task::me(), h).ok_or(E_BADHANDLE)?;
     if !matches!(hd.kind, Kind::Owner | Kind::Client) {
         return Err(E_BADHANDLE);
     }
@@ -493,7 +498,7 @@ fn trace_read(h: u64, uptr: u64, cursor: u64) -> u64 {
 }
 
 fn power(op: u64) -> u64 {
-    if !task::k().tasks[task::current()].driver {
+    if !task::k().tasks[task::me()].driver {
         return E_PERM;
     }
     match op {
@@ -515,7 +520,7 @@ fn pci_info(index: u64, uptr: u64) -> u64 {
 
 /// The rest of the PCI calls are for PCI tasks only.
 fn pci_call(f: impl FnOnce(usize) -> u64) -> u64 {
-    let cur = task::current();
+    let cur = task::me();
     if !task::k().tasks[cur].pci {
         return E_PERM;
     }
@@ -550,7 +555,7 @@ fn dma_alloc(cur: usize, pages: u64, uptr: u64) -> u64 {
 /// Hand the serial port over from the kernel's log (see `SYS_KLOG_SERIAL`).
 fn klog_serial(h: u64) -> u64 {
     let k = task::k();
-    let cur = k.current;
+    let cur = task::me();
     if !k.tasks[cur].driver {
         return E_PERM;
     }
@@ -570,7 +575,7 @@ fn klog_serial(h: u64) -> u64 {
 
 /// Post notification bits on the endpoint behind client handle `h`.
 fn notify(h: u64, bits: u64) -> u64 {
-    let cur = task::current();
+    let cur = task::me();
     let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
     if hd.kind != Kind::Client {
         return E_BADHANDLE;
@@ -593,7 +598,7 @@ fn notify(h: u64, bits: u64) -> u64 {
 
 /// Arm (or disarm) the timer of the endpoint behind owner handle `h`.
 fn timer(h: u64, first_us: u64, period_us: u64) -> u64 {
-    let cur = task::current();
+    let cur = task::me();
     let Some(hd) = cap::get(cur, h) else { return E_BADHANDLE };
     if hd.kind != Kind::Owner {
         return E_BADHANDLE;
@@ -622,7 +627,7 @@ fn timer(h: u64, first_us: u64, period_us: u64) -> u64 {
 }
 
 fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
-    if !task::k().tasks[task::current()].driver {
+    if !task::k().tasks[task::me()].driver {
         return E_PERM;
     }
     let mut chunk = [0u8; 512];
@@ -648,7 +653,7 @@ fn klog_read(cursor: u64, uptr: u64, len: u64) -> u64 {
 }
 
 fn handle_close(h: u64) -> u64 {
-    let cur = task::current();
+    let cur = task::me();
     if cap::get(cur, h).is_none() {
         return E_BADHANDLE;
     }
@@ -657,7 +662,7 @@ fn handle_close(h: u64) -> u64 {
 }
 
 fn handle_info(h: u64, uptr: u64) -> u64 {
-    let Some(hd) = cap::get(task::current(), h) else { return E_BADHANDLE };
+    let Some(hd) = cap::get(task::me(), h) else { return E_BADHANDLE };
     let kind = match hd.kind {
         Kind::Free => HANDLE_FREE,
         Kind::Owner => HANDLE_OWNER,
@@ -714,7 +719,7 @@ fn sleep(ms: u64) -> u64 {
 /// ACPI task for the SCI (level triggered: see `irq_done`).
 fn irq_register(irq: u64, h: u64) -> u64 {
     let k = task::k();
-    let cur = k.current;
+    let cur = task::me();
     let sci = crate::acpi::fadt().map(|f| f.sci_irq as u64);
     let is_sci = k.tasks[cur].acpi && sci == Some(irq);
     if !k.tasks[cur].driver && !is_sci {
@@ -746,7 +751,7 @@ fn irq_done(irq: u64) -> u64 {
         return E_INVAL;
     }
     match k.irq_ep[irq as usize] {
-        Some(ep) if cap::endpoint(ep as usize).owner == k.current => {
+        Some(ep) if cap::endpoint(ep as usize).owner == task::me() => {
             if crate::arch::irq_is_level(irq as u8) {
                 crate::arch::irq_unmask(irq as u8);
             }
@@ -761,9 +766,10 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
     if tid as usize >= MAX_TASKS {
         return E_INVAL;
     }
-    let t = &task::k().tasks[tid as usize];
+    let th = &task::k().tasks[tid as usize];
+    let t = &task::k().tasks[th.leader]; // its task
     let info = TaskInfo {
-        state: match t.state {
+        state: match th.state {
             State::Free => TASK_FREE,
             State::Ready => TASK_READY,
             State::Running => TASK_RUNNING,
@@ -774,10 +780,10 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
             State::Sleeping => TASK_SLEEPING,
             State::Waiting => TASK_WAITING,
         },
-        name: t.name,
-        cpu_ns: t.cpu_ns,
+        name: th.name,
+        cpu_ns: th.cpu_ns,
         restarts: t.restarts,
-        user_pages: t.user_pages,
+        user_pages: th.user_pages,
         base: t.base,
         privileges: t.driver as u64 * PRIV_DRIVER
             | t.pci as u64 * PRIV_PCI
@@ -785,6 +791,8 @@ fn task_info(tid: u64, uptr: u64) -> u64 {
             | t.may_spawn as u64 * PRIV_SPAWN,
         mem_pages: t.mem_used(),
         mem_limit: t.mem_limit,
+        leader: th.leader as u64,
+        thread: th.thread as u64,
     };
     if write_user(uptr, info) { 0 } else { E_FAULT }
 }
@@ -803,7 +811,7 @@ fn sysinfo(uptr: u64) -> u64 {
         ipc_messages: k.ipc_messages,
         syscalls: k.syscalls,
         max_tasks: MAX_TASKS as u64,
-        table_frames: k.tasks[1..].iter().filter(|t| t.pml4 != 0).map(|t| mm::table_frames(t.pml4)).sum(),
+        table_frames: k.tasks[1..].iter().filter(|t| t.pml4 != 0 && t.thread == 0).map(|t| mm::table_frames(t.pml4)).sum(),
         dma_used: crate::pci::dma_used() as u64,
         dma_pages: if mm::dma_pool() != 0 { mm::DMA_POOL_PAGES as u64 } else { 0 },
         rsdp: crate::acpi::rsdp(),
@@ -820,7 +828,7 @@ fn sysinfo(uptr: u64) -> u64 {
 /// Map the GOP framebuffer into the calling driver's address space.
 fn map_framebuffer(uptr: u64) -> u64 {
     let k = task::k();
-    let cur = k.current;
+    let cur = task::me();
     if !k.tasks[cur].driver {
         return E_PERM;
     }
@@ -864,7 +872,7 @@ fn map_framebuffer(uptr: u64) -> u64 {
 /// Everything is checked before anything is loaded, so a refused spawn
 /// changes nothing.
 fn spawn(uptr: u64) -> u64 {
-    let cur = task::current();
+    let cur = task::me();
     if !task::k().tasks[cur].may_spawn {
         return E_PERM;
     }
@@ -913,7 +921,7 @@ fn spawn(uptr: u64) -> u64 {
 
 /// The task handle in slot `h` of the current task.
 fn task_handle(h: u64) -> Result<Handle, u64> {
-    match cap::get(task::current(), h) {
+    match cap::get(task::me(), h) {
         Some(hd) if hd.kind == Kind::Task => Ok(hd),
         _ => Err(E_BADHANDLE),
     }
@@ -955,17 +963,40 @@ fn task_kill(h: u64) -> u64 {
     }
     let tid = hd.object as usize;
     if tid == task::current() {
-        task::k().tasks[tid].restart = false; // killed, not crashed
+        task::k().tasks[task::me()].restart = false; // killed, not crashed
+        if task::k().tasks[tid].thread != 0 {
+            task::exit_thread(EXIT_KILLED);
+        }
         task::exit_current(EXIT_KILLED);
     }
     task::kill(tid);
+    if task::k().tasks[task::current()].state == State::Zombie {
+        task::schedule(); // a thread killed its own task
+        unreachable!("zombie thread was rescheduled");
+    }
     0
+}
+
+/// Start a thread in the calling task (see `SYS_THREAD_CREATE`): returns a
+/// task handle naming it.
+fn thread_create(entry: u64, arg: u64, pages: u64) -> u64 {
+    let me = task::me();
+    if !cap::reserve(me, 1) {
+        return E_NOSPACE; // no room for its handle
+    }
+    match task::thread_create(entry, arg, pages) {
+        Ok(tid) => {
+            let serial = task::k().tasks[tid].handle_serial;
+            cap::put(me, Handle { kind: Kind::Task, rights: 0, object: tid as u16, badge: serial, state: 0, via: 0, name: 0 })
+        }
+        Err(e) => e,
+    }
 }
 
 /// Copy the current task's argument string to `buf` (at most `len` bytes);
 /// returns its length.
 fn task_args(buf: u64, len: u64) -> u64 {
-    let t = &task::k().tasks[task::current()];
+    let t = &task::k().tasks[task::me()];
     let n = (t.args_len as u64).min(len) as usize;
     if n > 0 {
         if !mm::user_range_ok(cur_pml4(), buf, n as u64, true) {

@@ -48,6 +48,8 @@
 //!   random sizes), check everything, drop it all, and twice say what the
 //!   heap holds; with `oom`, ask for more than a task may have, first with
 //!   `try_reserve` (refused), then with `vec!` (which panics);
+//! - `threads [crash|exit|overflow|kill|many|big|hold|restart]`: threads
+//!   (see `threads`);
 //! - anything else: echo it.
 //!
 //! What it prints goes to its handle called `console`.
@@ -157,6 +159,7 @@ fn main() {
             println!("hello: reboot through my console handle: {}", e.name());
         }
         Some("fill") => fill(),
+        Some("threads") => threads(words.next()),
         Some("eat") => eat(),
         Some("tight") => tight(num(words.next())),
         Some("limit") => {
@@ -655,4 +658,283 @@ fn tight(pages: u64) {
     }
     task_wait(h, TIMEOUT_NEVER);
     handle_close(h);
+}
+
+/// `threads`: four threads churn the heap at once (each checks its own
+/// blocks), two threads answer calls the first thread makes on an
+/// endpoint of this task, and one sleeps while the first runs; then the
+/// heap is back where it was. With an argument:
+///
+/// - `crash`: a thread faults (the task ends);
+/// - `exit`: a thread calls `exit(7)` (the task ends with 7);
+/// - `overflow`: a thread runs off its stack (into the guard: a fault);
+/// - `kill`: kill a thread blocked in `recv` and one spinning; the task
+///   goes on, and starts another;
+/// - `many`: start threads until the kernel refuses, then end them;
+/// - `big`: ask for too big a stack, then 1 MiB (over a 1 MiB limit);
+/// - `hold`: three threads sleep, and so do I, until killed;
+/// - `restart` (with `-r`): the first instance starts two threads, one of
+///   which crashes it; the next starts three that check their stacks.
+fn threads(arg: Option<&str>) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use ulib::alloc::sync::Arc;
+    use ulib::alloc::vec::Vec;
+    use ulib::thread;
+    match arg {
+        None => {}
+        Some("crash") => {
+            let _t = thread::spawn(4, || {
+                sleep(20);
+                unsafe { core::ptr::read_volatile(0x10 as *const u8) }
+            });
+            sleep(TIMEOUT_NEVER);
+        }
+        Some("exit") => {
+            let _t = thread::spawn(4, || {
+                sleep(20);
+                exit_with(7)
+            });
+            sleep(TIMEOUT_NEVER);
+        }
+        Some("overflow") => {
+            fn deep(n: u64) -> u64 {
+                let pad = [n; 64];
+                core::hint::black_box(&pad);
+                if n == 0 { 0 } else { deep(n - 1) + pad[3] }
+            }
+            let t = thread::spawn(4, || deep(1 << 20) as u8).unwrap();
+            t.join();
+            println!("hello: threads: overflow: still here");
+        }
+        Some("kill") => {
+            let ep = ep_create(proto::protocol_index("ping").unwrap_or(0));
+            let waiting = thread::spawn(4, move || {
+                let mut m = Message::new(0);
+                recv(ep, &mut m);
+                1
+            })
+            .unwrap();
+            let spinning = thread::spawn(4, || loop {
+                core::hint::spin_loop();
+            })
+            .unwrap();
+            sleep(20);
+            let (a, b) = (task_kill(waiting.handle()), task_kill(spinning.handle()));
+            let (a2, b2) = (waiting.join(), spinning.join());
+            let again = thread::spawn(4, || 5).unwrap().join();
+            println!(
+                "hello: threads: kill: {} {}, joined with {} {}; another ended with {}",
+                err_name(a),
+                err_name(b),
+                a2,
+                b2,
+                again
+            );
+        }
+        Some("many") => {
+            let mut ts = Vec::new();
+            let why = loop {
+                match thread::spawn(1, || {
+                    sleep(TIMEOUT_NEVER);
+                    0
+                }) {
+                    Ok(t) => ts.push(t),
+                    Err(e) => break e,
+                }
+            };
+            let n = ts.len();
+            let mut killed = 0;
+            for t in ts {
+                task_kill(t.handle());
+                killed += (t.join() == EXIT_KILLED) as usize;
+            }
+            // Their stacks and slots are free again.
+            let mut again = Vec::new();
+            while let Ok(t) = thread::spawn(1, || 0) {
+                again.push(t);
+            }
+            let again = again.into_iter().map(|t| t.join()).filter(|&r| r == 0).count();
+            println!("hello: threads: many: {}, then {}; {} killed; {} again", n, err_name(why), killed, again);
+        }
+        Some("big") => {
+            let a = thread::spawn(THREAD_STACK_MAX_PAGES + 1, || 0).err().unwrap_or(0);
+            let b = thread::spawn(THREAD_STACK_MAX_PAGES, || 0).err().unwrap_or(0);
+            println!("hello: threads: big: {}, {}", err_name(a), err_name(b));
+        }
+        Some("hold") => {
+            for _ in 0..3 {
+                core::mem::forget(thread::spawn(2, || {
+                    sleep(TIMEOUT_NEVER);
+                    0
+                }));
+            }
+            println!("hello: threads: holding");
+            sleep(TIMEOUT_NEVER);
+        }
+        Some("restart") => {
+            let mut me = TaskInfo::default();
+            task_info(TASK_SELF, &mut me);
+            if me.restarts == 0 {
+                core::mem::forget(thread::spawn(4, || {
+                    sleep(TIMEOUT_NEVER);
+                    0
+                }));
+                core::mem::forget(thread::spawn(4, || {
+                    sleep(50);
+                    unsafe { core::ptr::read_volatile(0x10 as *const u8) }
+                }));
+                sleep(TIMEOUT_NEVER);
+            }
+            let mut ts = Vec::new();
+            for i in 0..3u64 {
+                ts.push(
+                    thread::spawn(8, move || {
+                        // Fill some of my stack, give the kernel time to
+                        // clean up after the last instance, then check it.
+                        let mut a = [0u64; 2048];
+                        for (j, w) in a.iter_mut().enumerate() {
+                            *w = i << 32 | j as u64;
+                        }
+                        core::hint::black_box(&mut a);
+                        sleep(200);
+                        let ok = a.iter().enumerate().all(|(j, &w)| w == i << 32 | j as u64);
+                        ok as u8
+                    })
+                    .unwrap(),
+                );
+            }
+            let kept = ts.into_iter().map(|t| t.join()).filter(|&r| r == 1).count();
+            println!("hello: threads: restarted {} times; {} threads kept their stacks", me.restarts, kept);
+            return;
+        }
+        Some(other) => return println!("hello: threads: what is '{}'?", other),
+    }
+    if arg.is_some() {
+        return;
+    }
+
+    // Four threads use the heap at once. Each keeps a ring of blocks of
+    // random sizes, filled with a pattern of its own, and checks each block
+    // before freeing it; the first thread waits.
+    let before = heap::stats().in_use;
+    let checked = Arc::new(AtomicU64::new(0));
+    let mut ts = Vec::new();
+    for i in 0..4u64 {
+        let checked = checked.clone();
+        ts.push(
+            thread::spawn(16, move || {
+                let mut ring: Vec<Vec<u64>> = Vec::new();
+                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ i;
+                let mut bad = 0;
+                // For 300 ms, preempted many times meanwhile, mostly in
+                // the heap (`now_ns` is a system call: not too often).
+                let end = now_ns() + 300_000_000;
+                let mut n = 0u64;
+                while n % 256 != 0 || now_ns() < end {
+                    n += 1;
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    // Mostly small blocks, so most of the time goes in the
+                    // heap; now and then a few pages.
+                    let len = if x % 16 == 0 { (x >> 8) as usize % 1500 + 1 } else { (x >> 8) as usize % 48 + 1 };
+                    let tag = i << 48 | (n & 0xFFFF_FFFF) << 16;
+                    let v: Vec<u64> = (0..len as u64).map(|j| tag | j).collect();
+                    if ring.len() == 32 {
+                        let old = ring.remove((x >> 20) as usize % 32);
+                        let t = old[0] & !0xFFFF;
+                        bad += old.iter().enumerate().filter(|&(j, &w)| w != t | j as u64 || t >> 48 != i).count();
+                        checked.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ring.push(v);
+                }
+                if bad > 0 { 1 } else { 10 + i as u8 }
+            })
+            .unwrap(),
+        );
+    }
+    let mut codes = [0u64; 4];
+    for (c, t) in codes.iter_mut().zip(ts) {
+        *c = t.join();
+    }
+    let checked = { checked }.load(Ordering::Relaxed); // dropped: the last reference
+
+    // Two threads answer ECHO on an endpoint of mine; I call it.
+    let ep = ep_create(proto::protocol_index("ping").unwrap_or(0));
+    let client = handle_mint(ep, R_CALL, 0);
+    let mut servers = Vec::new();
+    for _ in 0..2 {
+        servers.push(
+            thread::spawn(8, move || {
+                let mut served = 0u8;
+                loop {
+                    let mut m = Message::new(0);
+                    let r = recv(ep, &mut m);
+                    if is_err(r) {
+                        return 255;
+                    }
+                    let end = m.args[0] == u64::MAX; // ECHO's END would need a session
+                    m.args[0] = m.args[0].wrapping_add(1);
+                    m.label = 0;
+                    reply(r, &m);
+                    if end {
+                        return served;
+                    }
+                    served += 1;
+                }
+            })
+            .unwrap(),
+        );
+    }
+    let mut answered = 0;
+    for n in 0..200u64 {
+        let mut m = Message::new(proto::ping::ECHO);
+        m.args[0] = n;
+        let r = call(client, &mut m);
+        if r != 0 {
+            println!("hello: threads: call {}: {}", n, err_name(r));
+            for t in servers {
+                task_kill(t.handle());
+            }
+            return;
+        }
+        answered += (m.args[0] == n + 1) as u64;
+    }
+    let mut served = 0;
+    for _ in 0..2 {
+        let mut m = Message::new(proto::ping::ECHO);
+        m.args[0] = u64::MAX;
+        call(client, &mut m);
+    }
+    for t in servers {
+        served += t.join();
+    }
+
+    // One sleeps while I count.
+    let start = now_ns();
+    let sleeper = thread::spawn(4, || {
+        sleep(30);
+        0
+    })
+    .unwrap();
+    let mut spins = 0u64;
+    while task_wait(sleeper.handle(), 0) == E_TIMEOUT {
+        spins += 1;
+        yield_now();
+    }
+    let ms = (now_ns() - start) / 1_000_000;
+    sleeper.join();
+    handle_close(client);
+    handle_close(ep);
+    let after = heap::stats().in_use;
+    println!(
+        "hello: threads: joined with {:?}, {} blocks checked; {} of 200 calls answered, {} by the two threads; one slept {} ms while I ran {} times; heap {}",
+        codes,
+        checked,
+        answered,
+        served,
+        ms,
+        spins,
+        if after == before { "as it was" } else { "grew" }
+    );
 }

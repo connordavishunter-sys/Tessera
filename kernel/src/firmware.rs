@@ -19,7 +19,7 @@ const MAX_PHYS_MAP: u64 = 64 << 20;
 /// `mem_alloc`: grow the calling task's heap by `pages` zeroed pages.
 pub fn mem_alloc(pages: u64) -> u64 {
     let k = task::k();
-    let t = &mut k.tasks[k.current];
+    let t = &mut k.tasks[task::me()];
     if pages == 0 || pages > HEAP_MAX / PAGE || t.heap_used + pages * PAGE > HEAP_MAX {
         return E_NOSPACE;
     }
@@ -47,7 +47,7 @@ pub fn mem_alloc(pages: u64) -> u64 {
 }
 
 fn acpi_call(f: impl FnOnce(usize) -> u64) -> u64 {
-    let cur = task::current();
+    let cur = task::me();
     if !task::k().tasks[cur].acpi {
         return E_PERM;
     }

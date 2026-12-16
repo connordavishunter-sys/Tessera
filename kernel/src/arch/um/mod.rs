@@ -392,6 +392,10 @@ pub fn kernel_page_mapped(va: u64, pa: u64) {
 pub fn fpu_reset(_tid: usize) {}
 pub fn fpu_switch(_to: usize) {}
 
+pub fn thread_gone(pml4: u64, tid: usize) {
+    process::thread_gone(pml4, tid);
+}
+
 pub fn address_space_freed(pml4: u64) {
     process::address_space_freed(pml4);
 }

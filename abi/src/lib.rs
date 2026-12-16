@@ -278,6 +278,25 @@ pub const SYS_NOTIFY: u64 = 43;
 /// `TIMEOUT_NEVER` disarms it, as does the owner's death. One timer per
 /// endpoint; arming it again replaces it.
 pub const SYS_TIMER: u64 = 44;
+/// `thread_create(entry, arg, stack_pages)`: another thread in this task,
+/// starting at `entry` with `arg` in its first argument register, on a
+/// stack of its own of `stack_pages` pages (at most
+/// `THREAD_STACK_MAX_PAGES`) that the kernel maps with an unmapped guard
+/// below it. It shares the task's memory, handles, memory limit and
+/// privileges. Returns a task handle (`HANDLE_TASK`) naming the thread:
+/// `task_wait` waits for it to end, `task_kill` ends it alone. At most
+/// `MAX_THREADS` threads besides the first; each takes a task slot.
+/// `E_LIMIT` if the stack is over the task's memory limit.
+pub const SYS_THREAD_CREATE: u64 = 45;
+/// `thread_exit(code)`: end the calling thread with exit status `code`
+/// (what `task_wait` on its handle returns). From the task's first thread,
+/// the same as `exit`: the task ends, and every thread with it, as it does
+/// when any thread calls `exit` or faults.
+pub const SYS_THREAD_EXIT: u64 = 46;
+/// Threads a task may have besides its first.
+pub const MAX_THREADS: usize = 16;
+/// The largest stack `thread_create` maps (1 MiB).
+pub const THREAD_STACK_MAX_PAGES: u64 = 256;
 /// Largest memory object: 64 MiB (a 3840x2160 32-bit surface is 32).
 pub const MEM_MAX_PAGES: u64 = 16384;
 /// Mappings a task may hold at once.
@@ -507,6 +526,12 @@ pub struct TaskInfo {
     pub mem_pages: u64,
     /// The most `mem_pages` may be (`u64::MAX`: a boot task, no limit).
     pub mem_limit: u64,
+    /// The slot of the task this is a thread of (its own for a task's
+    /// first thread), and which thread it is (0: the first; 1 to
+    /// `MAX_THREADS`: one `thread_create` made). A thread's `user_pages`
+    /// are its stack; the rest describes its task.
+    pub leader: u64,
+    pub thread: u64,
 }
 
 /// `TaskInfo::privileges`: a driver (I/O ports, IRQs, the framebuffer).

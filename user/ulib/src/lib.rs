@@ -11,6 +11,7 @@ pub use abi::*;
 pub mod console;
 pub mod heap;
 pub mod proto;
+pub mod thread;
 
 /// What depends on the CPU: the system call instruction, the time stamp
 /// counter, port I/O.
