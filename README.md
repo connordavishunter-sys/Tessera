@@ -72,7 +72,8 @@ You need:
 
 ```bash
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
-make run        # QEMU window (framebuffer + PS/2 keyboard), serial log in this terminal
+make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet), serial log here
+                # the GUI: in glaze, `display on`, then `start +display +fs fonts 80 60`
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
                 # both give QEMU a virtio disk, build/disk.img, made once and kept:
                 # /disk lives there (rm it for a fresh one; DISK=... for another)

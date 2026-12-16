@@ -212,8 +212,12 @@ check-ovmf:
 # QEMU_SERIAL_ONLY in .config makes run what run-serial is.
 RUN_OUTPUT := $(if $(filter y,$(KILN_QEMU_SERIAL_ONLY)),-display none -serial mon:stdio,-serial stdio)
 
+# A USB keyboard and tablet on xHCI, for the GUI (the display server's
+# input: the pointer follows the host's mouse in the window).
+RUN_USB = -device qemu-xhci,id=xhci,msi=off,msix=on -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0
+
 run: all build/OVMF_VARS.fd $(DISK)
-	$(QEMU) $(QEMU_ARGS) $(RUN_DISK) $(RUN_OUTPUT)
+	$(QEMU) $(QEMU_ARGS) $(RUN_DISK) $(RUN_USB) $(RUN_OUTPUT)
 
 run-serial: all build/OVMF_VARS.fd $(DISK)
 	$(QEMU) $(QEMU_ARGS) $(RUN_DISK) -display none -serial mon:stdio
