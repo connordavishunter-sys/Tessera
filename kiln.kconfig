@@ -114,6 +114,16 @@ config PROG_RNG
 
 comment "The initial ramdisk's /bin: init starts glaze, ping and the filters from here"
 
+config PROG_NET
+    bool "network server (net)"
+    default y
+    help
+      A driver for a virtio network card (-device virtio-net-pci) and
+      IPv4 over it, with smoltcp: DHCP, DNS and TCP connections, for
+      glaze's net command and fetch. make run gives QEMU's user
+      networking (NAT to the host's network). Without it, or without
+      the card, the net calls get E_DEAD or E_UNSUPPORTED.
+
 config PROG_WASM
     bool "WebAssembly runtime (wasm)"
     default y

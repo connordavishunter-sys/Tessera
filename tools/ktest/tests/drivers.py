@@ -119,7 +119,10 @@ def test_pci(m, st):
     # The virtio disk, the same way (1af4:1042).
     check(re.search(r"^ *\d+ 00:09\.0 1af4:1042 Red Hat storage controller .* bar4 0x[0-9a-f]+ 16K  MSI-X  \[vblk\]$", out, re.M),
           "the virtio disk not listed as claimed by the vblk driver", out)
-    check("10 devices" in out, "not 10 devices", out)
+    # The virtio network card (1af4:1041).
+    check(re.search(r"^ *\d+ 00:0a\.0 1af4:1041 Red Hat Ethernet controller .* bar4 0x[0-9a-f]+ 16K  MSI-X  \[net\]$", out, re.M),
+          "the virtio network card not listed as claimed by the net server", out)
+    check("11 devices" in out, "not 11 devices", out)
     # Refused because glaze isn't a PCI task, whether or not someone else
     # has the device.
     for n in (0, 2):

@@ -275,11 +275,11 @@ def test_fs_cleaning(m, st):
     m.run("rm docs/big")
     # Output into a volume that fills up: the write that doesn't fit is
     # reported, through cat's own writes and through print!. A file of
-    # three fifths of the room the live blocks leave fits (the volume keeps
-    # back only a few segments, for a checkpoint and the cleaner); its copy
-    # doesn't.
+    # half the room the live blocks leave fits (the volume keeps back a few
+    # segments, for a checkpoint and the cleaner, and some of the rest is
+    # dead blocks the cleaner has to gather first); its copy doesn't.
     i = fs_info(m)
-    big = (i["segs"] * 128 - i["live"] * 4) * 3 // 5
+    big = (i["segs"] * 128 - i["live"] * 4) // 2
     out = m.run(f"fs fill docs/big {big}", 60)
     check(out.startswith(f"fs fill: {big} KiB written"), f"a {big} KiB file", out)
     out = m.run("cat docs/big > docs/big2", 60)

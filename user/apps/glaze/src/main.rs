@@ -142,6 +142,7 @@ fn run(cmdline: &str) {
         "pci" => pci(parts),
         "edu" => edu(parts.next()),
         "rng" => rng(parts.next()),
+        "net" => net(parts),
         "time" => time(parts),
         "usb" => usb(parts.next()),
         "nvme" => disk("nvme", handle("disk"), parts),
@@ -256,6 +257,9 @@ fn help() {
     println!("  edu [crash]     run the edu driver's self-test (QEMU -device edu), or crash it");
     println!("  rng [n|test|crash]  n random bytes (default 32) from the virtio entropy driver,");
     println!("                  its self-test, or crash it (QEMU -device virtio-rng-pci)");
+    println!("  net [resolve <name> | connect <host> <port> | crash]  the network: the card, the");
+    println!("                  address DHCP gave, DNS; a name's addresses; reach a TCP port");
+    println!("  fetch [--ca <file>] [-o <file>] <url>  get a web page (run +net +rng fetch <url>)");
     println!("  time [<when>]   the time now, or the date of <when>: seconds since 1970 (any i64)");
     println!("                  or YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD], which it shows as seconds");
     println!("  time set <when>  set the clock (500 BC, say); time crash: crash the time service");

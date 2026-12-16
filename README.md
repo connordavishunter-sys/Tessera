@@ -6,7 +6,8 @@ glaze shell, the filter servers that glaze chains into pipelines, a
 WebAssembly runtime, a log-structured file system, a name server, init and
 the drivers (USB keyboards and pointers, ACPI, NVMe and virtio disks on a shared
 disk-driver library, a virtio entropy driver, the virtio ones on a shared
-virtio library), an input server and a time service are ordinary user-mode
+virtio library), a network server (a virtio network card, and DHCP, DNS
+and TCP over it with smoltcp), an input server and a time service are ordinary user-mode
 tasks that talk over message passing. The kernel starts only the drivers,
 the servers and init. init starts the rest from the file system: glaze,
 ping, the filters, the wasm runtime and the time service come from the initial ramdisk the
@@ -42,6 +43,10 @@ kiln> ps | grep ping | upper
   15  PING        RECV-BLOCKED     0.0     21     21  16384         0  ----  0X6C412000
 kiln> rng 8
 rng: 8 bytes: 3f 9a 07 c2 51 e8 6d 14
+kiln> net resolve example.com
+example.com: 172.66.147.243
+kiln> run +net fetch -q https://example.com/
+fetch: https://example.com/ 200 OK, 577 bytes over TLS in 90 ms
 kiln> time
 Sunday 13 December 2026 AD, 20:51:07 UTC (1797195067, from the CMOS clock)
 kiln> time set 500 BC
@@ -158,7 +163,7 @@ and the programs use:
 | Menu | Options |
 | --- | --- |
 | Running in QEMU | guest memory, KVM, the CPU model (the accelerator's default, `max`, or one you name), `make run` without a window |
-| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme, rng, vblk; the disk fs comes with either disk driver); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
+| Programs | which optional boot programs are on the ESP and started (edu, xhci, acpi, nvme, rng, vblk, net; the disk fs comes with either disk driver); wasm and hello in the initial ramdisk (glaze, ping, filter and time always are) |
 | File system | the ramdisk's size (2 to 16 MiB, 12 by default, with the initial ramdisk image made to match) and the volume's block cache (8 to 256 blocks) |
 | Kernel | the scheduler's time slice, the IPC trace ring's size, and the kernel log: quiet (only problems), normal, or verbose (also every call refused for lack of a right) |
 | Kernel, Limits | the tables: task slots (64 by default), endpoints (128), handle slots per task (64), memory objects (256); the largest program (4 MiB); and the memory a spawned task gets unless its spawner asks for less (64 MiB) |
@@ -402,6 +407,23 @@ different each time and never all zero, and checks a bad count is refused;
 at once, and the 800 replies are all different and none zero (each came
 from its own buffer); `rng_restart` crashes the driver, and the restarted one resets the device,
 sets its queue up again and passes all of that again.
+
+The network tests run servers on the host, which the guest reaches at
+10.0.2.2: plain HTTP, HTTPS with TLS 1.3, HTTPS with only TLS 1.2, and
+HTTPS with a certificate for another name, all signed by a CA the test
+makes with openssl. `net` checks the card, the address DHCP gave
+(10.0.2.15/24), the router, the DNS server and that frames went both ways;
+`tcp` opens a connection that is accepted, one that is refused (a reset:
+`E_IO`) and twenty more one after another, each freed; `fetch_http` gets a
+page, its headers, a redirect, a chunked body, a 404 and a megabyte into a
+file, exactly; `fetch_https` fetches the CA over HTTP, then fetches over
+both TLS versions with `--ca` (a megabyte too), and checks that a
+certificate from an unknown CA and one for another name are refused;
+`internet`, if the host reaches example.com, resolves names through QEMU's
+DNS and fetches https://example.com/ with its real certificate checked
+against the web's roots (skipped, and it says so, when the host is
+offline); `net_restart` crashes the server, which gets its address back and
+serves again.
 
 The `calendar` crate's host tests check every day from 3000 BC to 3000 AD against a
 calendar counted one day at a time (date, weekday, leap days), known dates
@@ -774,6 +796,8 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `vblk [read <lba>\|sum <lba> <n>\|crash]` | the virtio disk, as `nvme` shows the NVMe one: the device (features, its queue, interrupts, flushes), its serial number and size, blocks read and written, the partitions and free space |
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
+| `net`, `net resolve <name>`, `net connect <host> <port>`, `net crash` | the network server's report: the card (its MAC, interrupt and buffers), the address DHCP gave and the router, the DNS servers, frames in and out, TCP connections; `resolve` asks DNS for a name's IPv4 addresses; `connect` opens a TCP connection and closes it; `crash` kills the server, and the restarted one resets the card and asks DHCP again |
+| `run +net [+rng] [+fs] fetch [-i] [-q] [--ca <file>] [-o <file>] <url>` | gets a web page over HTTP or HTTPS (HTTP/1.1, following redirects) and prints it or writes it to a file; `-i` shows the headers, `-q` only the summary; HTTPS checks the server's certificate against the web's roots, or only `--ca`'s |
 | `time [<when>]`, `time set <when>`, `time crash` | the time now (and whether it came from the CMOS clock or a `set`); the date of `<when>`, which is seconds since 1970 (any i64, so 292 billion BC to 292 billion AD) or a date, `YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC\|AD]`, shown as seconds; `set` sets the clock (`time set 500 BC`), which runs on from there; `crash` kills the time service, and the restarted one has forgotten |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
 | `crash [kernel\|nx\|wx\|rodata\|data\|int80]` | glaze faults on purpose (reads kernel memory, runs code on its stack, writes to its own code, runs its read-only or writable data, or uses the removed `int 0x80` gate); the kernel kills and respawns it |
@@ -866,6 +890,8 @@ user/        user space, a crate per program
     rng/         the virtio entropy device, on ulib-virtio
     vblk/        the virtio block device, on ulib-virtio and ulib-disk
   services/      the boot programs that serve the rest
+    net/         the network server: the virtio network card (on ulib-virtio) as smoltcp's
+                 device, DHCP, DNS, TCP connections as handles
     ramdisk/     memory as a block device (12 MiB by default), its storage shared with fs
     fs/          the fs server: storage::fs over the fs protocol, its log on the ramdisk; also
                  the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
@@ -892,6 +918,7 @@ user/        user space, a crate per program
     shell/       the desktop: icons, the taskbar, the start menu
     term/        the terminal: a glaze of its own, its console a text grid in a window
     widgets/     the toolkit's widgets: gfx's guest book in a window
+    fetch/       HTTP and HTTPS client (rustls and ring; shim.rs, the C calls ring makes)
 initrd/      files for the initial ramdisk besides the programs: etc/init
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
 third_party/fonts/ Inter 4.1 and JetBrains Mono 2.304 (OFL), unchanged (see README.md there)
@@ -1631,6 +1658,52 @@ it, so several clients' reads can be in flight at once; one more than the
 queue holds gets `E_FULL`, and a count outside 1 to 192 gets `E_INVAL`
 with the reason. Its self-test fills the whole queue with one
 notify, three rounds over.
+
+**Network.** One boot task, `net`, is the whole network: the driver for a
+virtio network card and the IP stack, smoltcp, over it (`make run` and
+`make test` give QEMU `-netdev user`, its user networking: a NAT to the
+host's network, with a DHCP server, a DNS server at 10.0.2.3, and the host
+at 10.0.2.2). The card has two queues, frames in and frames out, each
+buffer a 12-byte virtio-net header and up to 1514 bytes of frame; no
+offloads are asked for, so the header going out is all zero and smoltcp
+does every checksum. The receive queue is kept full; a frame the device
+filled is copied out and its buffer goes straight back. smoltcp's `Device`
+is the two queues: a frame to send gets a free buffer, or is dropped when
+the queue is full (TCP sends it again).
+
+The server's loop polls smoltcp, then answers what can be answered, then
+waits for a message, the card's interrupt, or the moment smoltcp next needs
+to run (a retransmission, DHCP's renewal), whichever comes first. Its clock
+is the TSC, from the rate `sysinfo` gives once, so a poll costs no system
+call. DHCP sets the address, the default route and the DNS servers;
+RESOLVE asks those for a name's A records. CONNECT opens a TCP connection
+(64 KiB in, 32 KiB out) and answers once it is up, with a handle the server
+minted for it (its badge names the connection and a generation, so a handle
+to a connection that was closed, or to one from before a restart, names
+nothing). Calls on it move the bytes: SEND and RECV in the message (192
+bytes), SEND_MEM and RECV_MEM through a memory object the caller lends,
+mapped for the copy. A call that has to wait (for the connection, for data,
+for room, for DHCP or DNS) is kept with its reply handle and answered from
+the loop, or with `E_TIMEOUT` at its deadline; one call at a time per
+connection. CLOSE lets smoltcp send what is buffered and the FIN, and frees
+the connection when that is done. Crashed, the server comes back with no
+connections: it resets the card and asks DHCP again.
+
+`fetch` is an HTTP/1.1 client: it resolves the URL's host, connects, sends
+a GET and reads until the response is whole (by its Content-Length, its
+last chunk, or the end of the connection). Over `https:` the bytes go
+through rustls, the TLS library (1.3 and 1.2), with ring's cryptography,
+in rustls's unbuffered form, which needs no `std`: it says what it needs
+next (bytes to send, bytes in, data to hand over) and fetch does it. The
+server's certificate is checked against the web's root authorities
+(`webpki-roots`), or only those in `--ca`'s file, for the CMOS clock's time,
+and for the URL's host name or address. ring is partly C and assembly; it
+is built without the stack protector (`.cargo/config.toml`: a task has no
+thread pointer for the canary), and its random numbers come through
+getrandom, which on Linux makes a `getrandom` system call. kiln has no C
+library, so `fetch/src/shim.rs` gives it the handful of C calls it makes:
+the system call is answered from RDRAND (or the entropy driver, with
+`+rng`, on a CPU without it), and the rest fail.
 
 **Time.** The kernel reads the CMOS clock once at boot (twice over, until
 two reads agree, so an update between registers can't give a time that

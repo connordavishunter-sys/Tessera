@@ -27,4 +27,4 @@ glaze    glaze     glaze    restart private spawn mem=256
          block=@block/call,trace  disk=@disk/call,trace
          names=@names/call,grant,trace,REGISTER  diskfs=@diskfs/call,grant,trace,WRITE
          rng=@rng/call,grant,trace  time=time/call,grant,trace,SET  vblk=@vblk/call,trace
-         input=@input/call,trace  display=@display/call,grant,trace,SHOW
+         input=@input/call,trace  display=@display/call,grant,trace,SHOW  net=@net/call,grant,trace

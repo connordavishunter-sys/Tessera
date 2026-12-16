@@ -281,6 +281,8 @@ def test_handles(m, st):
     # The display server: glaze may turn it on and off, and pass it to
     # clients (`run +display demo`).
     want["display"] = ("client", "'glaze'", "display", "ready", restarts["display"], ["call", "grant", "trace", "SHOW"])
+    # The network server: glaze may pass it on (`run +net fetch`).
+    want["net"] = ("client", "'glaze'", "net", "ready", restarts["net"], ["call", "grant", "trace"])
     check(msg="glaze's handles", output=out, got=rows, want=want)
 
 

@@ -3,7 +3,7 @@
 use crate::*;
 
 /// The handles glaze traces through, and each one's read cursor.
-pub(crate) const NT: usize = 14;
+pub(crate) const NT: usize = 15;
 /// Each one's handle name, and the name it is shown and picked by.
 pub(crate) const TRACED: [(&str, &str); NT] = [
     ("console", "console"),
@@ -20,6 +20,7 @@ pub(crate) const TRACED: [(&str, &str); NT] = [
     ("rng", "rng"),
     ("time", "time"),
     ("vblk", "vblk"),
+    ("net", "net"),
 ];
 
 /// `TRACED` with my handle to each.

@@ -17,6 +17,7 @@ pub mod names;
 pub mod fs;
 pub mod input;
 pub mod display;
+pub mod net;
 
 // ---------------------------------------------------------------------------
 // Protocols
@@ -88,7 +89,7 @@ pub(crate) const fn rule(state: u8, label: u64, op: u8, right: u64, next: u8) ->
     Rule { state, label, op, right, next }
 }
 
-pub const PROTOCOLS: [&Protocol; 16] = [
+pub const PROTOCOLS: [&Protocol; 17] = [
     &console::PROTOCOL,
     &ping::PROTOCOL,
     &glaze::PROTOCOL,
@@ -105,6 +106,7 @@ pub const PROTOCOLS: [&Protocol; 16] = [
     &time::PROTOCOL,
     &input::PROTOCOL,
     &display::PROTOCOL,
+    &net::PROTOCOL,
 ];
 
 /// A protocol's index in `PROTOCOLS` (what `ep_create` takes).

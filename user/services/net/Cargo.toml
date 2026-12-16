@@ -1,0 +1,21 @@
+[package]
+name = "net"
+version = "0.1.0"
+edition = "2024"
+description = "The network server: a virtio network card, and IPv4 (DHCP, DNS, TCP) over it with smoltcp"
+
+[[bin]]
+name = "net"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+hw.workspace = true
+abi.workspace = true
+ulib.workspace = true
+ulib-virtio.workspace = true
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-dhcpv4", "socket-dns"] }
+
+[build-dependencies]
+build-support.workspace = true

@@ -70,15 +70,18 @@ XHCI = "qemu-xhci,id=xhci,msi=off,msix=on"
 
 def qemu_command(qemu, accel, cpu, memory, ovmf_code, ovmf_vars, esp, monitor=None,
                  serial=True, debug_exit=True, xhci=XHCI, usb_keyboard=False, acpi_table=None, nvme=None,
-                 virtio_rng=True, vblk=None, usb_pointers=False, qmp=None):
+                 virtio_rng=True, vblk=None, usb_pointers=False, qmp=None, net="user"):
     """`monitor`: a Unix socket path for the HMP monitor (screendump), or None.
     `serial=False` gives the machine no COM1 at all, like most laptops.
     `debug_exit=False` leaves out the exit device, so a kernel panic halts
-    instead of ending QEMU (to look at the screen afterwards)."""
+    instead of ending QEMU (to look at the screen afterwards). `net`: the
+    virtio network card's backend options (QEMU's user networking: the
+    host is 10.0.2.2), or None for no card."""
     mon = f"unix:{monitor},server,nowait" if monitor else "none"
     return [
         qemu,
-        "-machine", "q35", "-accel", accel, "-cpu", cpu, "-m", memory, "-net", "none",
+        "-machine", "q35", "-accel", accel, "-cpu", cpu, "-m", memory,
+        *(["-netdev", f"{net},id=net0", "-device", "virtio-net-pci,disable-legacy=on,netdev=net0,addr=0a.0"] if net else ["-net", "none"]),
         # One CPU, room to hot-add two more (an ACPI GPE: see test_acpi_sci).
         "-smp", "1,maxcpus=3",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",

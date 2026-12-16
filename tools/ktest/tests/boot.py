@@ -51,8 +51,9 @@ def test_boot(m, st):
     m.expect(r"kiln: PCI 00:03\.0 1b36:000d Red Hat USB xHCI controller, MSI-X\n")
     m.expect(r"kiln: PCI 00:04\.0 1b36:0010 Red Hat NVMe controller, MSI-X\n")
     m.expect(r"kiln: PCI 00:09\.0 1af4:1042 Red Hat storage controller, MSI-X\n")
+    m.expect(r"kiln: PCI 00:0a\.0 1af4:1041 Red Hat Ethernet controller, MSI-X\n")
     m.expect(r"kiln: PCI 00:1f\.2 8086:2922 Intel SATA controller \(AHCI\), MSI\n")
-    m.expect(r"kiln: PCI: 10 functions\n")
+    m.expect(r"kiln: PCI: 11 functions\n")
     m.expect(r"kiln: \d+ kernel stacks of \d+ KiB, each above an unmapped guard page")
     f = m.expect(r"kiln: started tasks [\d, -]+ 'console' at 0x([0-9a-f]+)\s")
     st.boot_bases = {"console": int(f[1], 16)}
@@ -71,6 +72,8 @@ def test_boot(m, st):
     wait_for(m, r"usb: ready, 1 controller, 1 keyboard, 2 pointers\n", 20)
     wait_for(m, r"nvme: ready: QEMU NVMe Ctrl, 64\.0 MiB, GPT with 4 partitions, largest free space 9\.9 MiB, kiln data on p4\n", 20)
     wait_for(m, r"vblk: ready: virtio disk kiln-vblk, 64\.0 MiB, GPT with 4 partitions, largest free space 9\.9 MiB, kiln data on p4\n", 20)
+    # The network server got its address from QEMU's DHCP server.
+    wait_for(m, r"net: 10\.0\.2\.15/24 from DHCP, router 10\.0\.2\.2\n", 20)
     wait_for(m, r"acpi: ready: DSDT and 1 SSDTs in \d+ ms, \d+ KiB, SCI on IRQ 9, 0 warnings\n", 20)
     # The ramdisk starts with the initial ramdisk image, which the fs
     # server mounts; init starts the service /etc/init lists.
@@ -98,7 +101,7 @@ def test_boot_log_on_screen(m, st):
         check(hits, f"{prefix!r} is not on screen:\n" + "\n".join("    | " + r for r in text if r))
         return hits[0]
     check(text[0].startswith("kiln: "), f"the screen doesn't start in the kernel's log: {text[0]!r}")
-    order = [row("kiln: NX on, "), row("kiln: PCI: "), row("kiln: starting scheduler"),
+    order = [row("kiln: I/O APIC 0 at "), row("kiln: PCI: "), row("kiln: starting scheduler"),
              row("kiln - a tiny x86_64 microkernel"), row("kiln> ")]
     check(order == sorted(order), f"boot log and banner out of order on screen: rows {order}")
 

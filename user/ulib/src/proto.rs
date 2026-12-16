@@ -833,3 +833,74 @@ pub mod fs {
         call_in(h, &mut m, MS)
     }
 }
+
+pub mod net {
+    pub use abi::proto::net::*;
+    use super::*;
+
+    /// How long a call that doesn't wait on the network may take.
+    const MS: u64 = 5_000;
+
+    /// Line `i` of the network server's report.
+    pub fn info(h: u64, i: u64) -> Result<Text> {
+        line(h, INFO, i, MS)
+    }
+    /// The IPv4 addresses of `name` (at most `ADDRS`; `a.b.c.d` is its own
+    /// answer).
+    pub fn resolve(h: u64, name: &str) -> Result<([u32; ADDRS], usize)> {
+        let mut m = request(RESOLVE, &[], name.as_bytes());
+        call_in(h, &mut m, 30_000)?;
+        let n = (m.args[0] as usize).min(ADDRS);
+        let mut a = [0u32; ADDRS];
+        for (k, x) in a.iter_mut().enumerate().take(n) {
+            *x = m.args[1 + k] as u32;
+        }
+        Ok((a, n))
+    }
+    /// A TCP connection to `ip`, `port`, waiting at most `ms` (0:
+    /// `CONNECT_MS`): its handle (CLOSE it, then close the handle).
+    pub fn connect(h: u64, ip: u32, port: u16, ms: u64) -> Result<u64> {
+        let mut m = request(CONNECT, &[ip as u64, port as u64, ms], b"");
+        call_in(h, &mut m, ms.max(CONNECT_MS) + 30_000)?;
+        Ok(m.handles[0] as u64)
+    }
+    /// Send `data` (at most `MSG_DATA` bytes); how many were taken.
+    pub fn send(c: u64, data: &[u8]) -> Result<usize> {
+        let mut m = request(SEND, &[], data);
+        call_in(c, &mut m, TIMEOUT_NEVER)?;
+        Ok(m.args[0] as usize)
+    }
+    /// Up to `buf.len()` bytes (at most `MSG_DATA`) that arrived, waiting
+    /// at most `ms` (0: forever); 0 at the end.
+    pub fn recv(c: u64, buf: &mut [u8], ms: u64) -> Result<usize> {
+        let want = buf.len().min(MSG_DATA);
+        let mut m = request(RECV, &[want as u64, ms], b"");
+        call_in(c, &mut m, TIMEOUT_NEVER)?;
+        let n = m.bytes().len().min(want);
+        buf[..n].copy_from_slice(&m.bytes()[..n]);
+        Ok(n)
+    }
+    /// Send `len` bytes from byte `off` of memory object `mem`; how many
+    /// were taken.
+    pub fn send_mem(c: u64, mem: u64, off: u64, len: u64) -> Result<u64> {
+        let mut m = request(SEND_MEM, &[off, len], b"");
+        m.handles[0] = mem as u32;
+        call_in(c, &mut m, TIMEOUT_NEVER)?;
+        Ok(m.args[0])
+    }
+    /// Up to `len` bytes into memory object `mem` at `off`, waiting at
+    /// most `ms` (0: forever); how many (0 at the end).
+    pub fn recv_mem(c: u64, mem: u64, off: u64, len: u64, ms: u64) -> Result<u64> {
+        let mut m = request(RECV_MEM, &[off, len, ms], b"");
+        m.handles[0] = mem as u32;
+        call_in(c, &mut m, TIMEOUT_NEVER)?;
+        Ok(m.args[0])
+    }
+    /// Close the connection (what is buffered still goes out).
+    pub fn close(c: u64) -> Result<()> {
+        simple(c, CLOSE, MS)
+    }
+    pub fn crash(h: u64) -> Result<()> {
+        simple(h, CRASH, MS)
+    }
+}

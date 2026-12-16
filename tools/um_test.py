@@ -57,7 +57,7 @@ def test_um_ps(m, st):
         check(name in rows, f"ps has no '{name}' row: {rows}")
         check(rows[name][1] == state, f"ps '{name}' is {rows[name][1]}, expected {state}")
         check(rows[name][3] == 0, f"'{name}' already restarted {rows[name][3]} times")
-    for name in ("edu", "xhci", "acpi", "nvme", "diskfs", "rng", "vblk"):
+    for name in ("edu", "xhci", "acpi", "nvme", "diskfs", "rng", "vblk", "net"):
         check(name not in rows, f"'{name}' runs in user mode, which has no devices for it")
     st.glaze_pages = rows["glaze"][2]
 

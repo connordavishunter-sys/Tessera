@@ -48,3 +48,14 @@ opt-level = 2
 
 [profile.dev]
 panic = "abort"
+
+# fetch carries TLS (rustls, ring) and the web's root certificates; for
+# size, so it fits the initrd beside everything else.
+[profile.release.package.fetch]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.ring]
+opt-level = "s"
+[profile.release.package.rustls-webpki]
+opt-level = "s"

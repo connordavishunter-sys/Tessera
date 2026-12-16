@@ -241,6 +241,8 @@ pub const BOOT: &[BootTask] = &[
             shell("@diskfs", "diskfs", R_CALL | R_TRACE | proto::fs::R_WRITE, ROOT),
             shell("@rng", "rng", R_CALL | R_TRACE, GLAZE),
             shell("@vblk", "vblk", R_CALL | R_TRACE, GLAZE),
+            // glaze may use the network, and pass it on (to fetch).
+            shell("@net", "net", R_CALL | R_TRACE, GLAZE),
             // glaze may subscribe to input (and so see every key typed).
             shell("@input", "input", R_CALL | R_TRACE, GLAZE),
             shell("@display", "display", R_CALL | R_TRACE | proto::display::R_SHOW, GLAZE),
@@ -293,6 +295,21 @@ pub const BOOT: &[BootTask] = &[
         spawn: false,
         line: 2,
         handles: &[me(), console("vblk")],
+    },
+    // The network server: a driver for a virtio network card (it owns its
+    // endpoint, where the card's interrupt arrives) and IPv4 over it; it
+    // may write to the console.
+    BootTask {
+        name: "net",
+        program: "net",
+        protocol: Some(&proto::net::PROTOCOL),
+        on: HW && c::PROG_NET,
+        driver: false,
+        pci: true,
+        acpi: false,
+        spawn: false,
+        line: 1,
+        handles: &[me(), console("net")],
     },
     // The input server: the input drivers feed it, subscribers (a display
     // server, glaze) read from it. It owns its endpoint and may write to

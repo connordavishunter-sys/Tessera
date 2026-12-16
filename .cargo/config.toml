@@ -1,0 +1,5 @@
+# C compiled by crates' build scripts (ring's, for fetch's TLS) goes into
+# kiln programs, which have no thread pointer: the stack protector's
+# canary read (%fs:0x28) would fault.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-fno-stack-protector"

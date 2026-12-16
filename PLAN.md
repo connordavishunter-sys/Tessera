@@ -262,7 +262,12 @@ Helpful along the way, not blocking:
 - screenshot checks in the test harness (QEMU's `screendump`), so GUI
   tests compare pixels rather than reading serial text.
 
-virtio-net isn't needed for the GUI; it can go before or after.
+virtio-net isn't needed for the GUI; it can go before or after. *Done:*
+the `net` server (a virtio network card, smoltcp's IPv4, DHCP, DNS, TCP
+connections as handles) and `fetch` (HTTP/1.1 and HTTPS through rustls
+and ring, certificates checked against webpki-roots). Next for it: UDP
+and listening sockets, IPv6, a fast kernel time call (smoltcp's clock is
+the TSC for now), and post-quantum key exchange (ring has none).
 
 ## The GUI
 

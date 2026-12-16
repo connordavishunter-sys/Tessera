@@ -84,18 +84,18 @@ USER_DIR   := target/release
 KX_TOOLS   := target/release
 # Every program is built; the ESP holds the boot programs .config keeps (the
 # kernel starts those, and doesn't look for the others).
-PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng time vblk input display
+PROGRAMS   := console ping glaze filter wasm edu xhci acpi ramdisk fs nvme names init rng time vblk input display net
 optional    = $(if $(filter y,$(KILN_$(1))),$(2))
 BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI,xhci) \
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
-  $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input display
+  $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input display $(call optional,PROG_NET,net)
 # Programs only spawned (by glaze), not started by init.
-SPAWNED    := hello demo fonts shell term widgets
+SPAWNED    := hello demo fonts shell term widgets fetch
 # The initial ramdisk: a kiln volume with these programs in /bin, the
 # files under initrd/ (such as /etc/init) and the toolkit's fonts in
 # /fonts, made for the configured size.
 INITRD     := build/initrd.img
-INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) demo fonts shell term widgets
+INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) demo fonts shell term widgets fetch
 INITRD_FONTS := third_party/fonts/Inter-Regular.ttf=/fonts/inter.ttf third_party/fonts/JetBrainsMono-Regular.ttf=/fonts/mono.ttf
 RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),12) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
@@ -114,11 +114,12 @@ DISK      ?= build/disk.img
 DISK_SIZE ?= 64M
 KILN_DATA_GUID := C4105330-E0F2-495C-B98B-C2EB6660A105
 
-QEMU_ARGS = -machine q35 -accel $(QEMU_ACCEL) -cpu $(QEMU_CPU) -m $(MEMORY) -net none \
+QEMU_ARGS = -machine q35 -accel $(QEMU_ACCEL) -cpu $(QEMU_CPU) -m $(MEMORY) \
   -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:$(ESP) \
-  -device virtio-rng-pci,disable-legacy=on
+  -device virtio-rng-pci,disable-legacy=on \
+  -netdev user,id=net0 -device virtio-net-pci,disable-legacy=on,netdev=net0
 
 RUN_DISK = -drive if=none,id=disk,format=raw,file=$(DISK) \
   -device virtio-blk-pci,disable-legacy=on,drive=disk,serial=kiln-disk
