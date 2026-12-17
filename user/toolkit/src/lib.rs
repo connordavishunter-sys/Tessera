@@ -205,6 +205,18 @@ impl App {
         self.frame.draw(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
     }
 
+    /// Name the window (its title bar, and the taskbar's button).
+    pub fn set_title(&mut self, title: &str) {
+        if self.title == title {
+            return;
+        }
+        self.title = String::from(title);
+        if let Some(w) = self.win.as_mut() {
+            let _ = w.set_title(&self.title);
+        }
+        self.redraw_title();
+    }
+
     /// Take the window away (the program may go on, or end).
     pub fn close(&mut self) {
         if let Some(w) = self.win.take() {
@@ -474,6 +486,13 @@ const KEY_LEFT: u16 = 0x50;
 const KEY_HOME: u16 = 0x4A;
 const KEY_END: u16 = 0x4D;
 const KEY_DELETE: u16 = 0x4C;
+const KEY_PAGE_UP: u16 = 0x4B;
+const KEY_PAGE_DOWN: u16 = 0x4E;
+const KEY_DOWN: u16 = 0x51;
+const KEY_UP: u16 = 0x52;
+/// The letters' usages: `a` is 0x04.
+const KEY_A: u16 = 0x04;
+const KEY_Z: u16 = 0x1D;
 
 impl Keyboard {
     /// `e`, which `App::next` gave as `Event::Input` with the content's
@@ -486,6 +505,7 @@ impl Keyboard {
             display::POINTER => Input::Move(x, y),
             display::LEAVE => Input::Leave,
             display::FOCUS => Input::Focus(e.value != 0),
+            input::WHEEL => Input::Wheel(x, y, e.value),
             input::BUTTON if e.code == 1 => {
                 if e.value != 0 {
                     Input::Press(x, y)
@@ -500,7 +520,15 @@ impl Keyboard {
                     return None;
                 }
                 let shift = self.keys.mods & abi::keymap::MOD_SHIFT != 0;
+                if self.keys.mods & abi::keymap::MOD_CTRL != 0 && (KEY_A..=KEY_Z).contains(&e.code) {
+                    return Some(Input::Ctrl((b'a' + (e.code - KEY_A) as u8) as char));
+                }
                 match (e.code, c) {
+                    (KEY_UP, _) => Input::Key(Key::Up),
+                    (KEY_DOWN, _) => Input::Key(Key::Down),
+                    (KEY_PAGE_UP, _) => Input::Key(Key::PageUp),
+                    (KEY_PAGE_DOWN, _) => Input::Key(Key::PageDown),
+                    (_, Some(0x1B)) => Input::Key(Key::Escape),
                     (KEY_RIGHT, _) => Input::Key(Key::Right),
                     (KEY_LEFT, _) => Input::Key(Key::Left),
                     (KEY_HOME, _) => Input::Key(Key::Home),

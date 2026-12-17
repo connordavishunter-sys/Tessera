@@ -113,6 +113,7 @@ SUITE = [
     gui.test_desktop,
     gui.test_terminal,
     gui.test_widgets,
+    gui.test_edit,
     drivers.test_usb_poke,
     acpi.test_acpi,
     acpi.test_acpi_sci,

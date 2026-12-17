@@ -90,7 +90,7 @@ BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
   $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input display $(call optional,PROG_NET,net)
 # Programs only spawned (by glaze), not started by init.
-SPAWNED    := hello demo fonts shell term widgets fetch tpkg
+SPAWNED    := hello demo fonts shell term widgets edit fetch tpkg
 # The initial ramdisk: a kiln volume with these programs in /bin, the
 # files under initrd/ (such as /etc/init) and the toolkit's fonts in
 # /fonts, made for the configured size.

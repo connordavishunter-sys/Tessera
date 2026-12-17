@@ -88,8 +88,8 @@ make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet),
                 # icons, the taskbar and the start menu, which starts the apps:
                 # Terminal is glaze in a window; installed packages add theirs)
 make serve-packages # the package server, for tpkg in make run's kiln (another terminal):
-                # then in glaze `tpkg list`, `tpkg install widgets` (or demo,
-                # fonts, fetch), `tpkg remove widgets`; packages go to /disk
+                # then in glaze `tpkg list`, `tpkg install edit` (or demo,
+                # fonts, widgets, fetch), `tpkg remove edit`; packages go to /disk
 make run-serial # headless, glaze runs in your terminal (quit: Ctrl-A then X)
                 # both give QEMU a virtio disk, build/disk.img, made once and kept:
                 # /disk lives there (rm it for a fresh one; DISK=... for another)
@@ -431,7 +431,7 @@ offline); `net_restart` crashes the server, which gets its address back and
 serves again.
 
 The package tests run `tpkg-server` on the host, serving a copy of what
-`make packages` built (demo, fonts, widgets, fetch) and two packages the
+`make packages` built (demo, fonts, widgets, edit, fetch) and two packages the
 test makes: `greet`, which needs demo, and `broken`, changed after the
 index was written. `tpkg_list` lists what the server offers, over HTTPS
 checked against the CA in the image; `tpkg_install` installs greet (demo
@@ -950,6 +950,7 @@ user/        user space, a crate per program
     demo/        a display client: a surface in shared memory, still or animated
     fonts/       the toolkit's first program: gfx's sample scene in a window
     widgets/     the toolkit's widgets: gfx's guest book in a window
+    edit/        a text editor: open, change and save a file, on gfx::editor
     fetch/       HTTP and HTTPS client, on ulib-http
 server/      tpkg-server (built on its own, std): FORMAT.md (the design), recipes/ (a
              package each), state/ (its CA and certificate, made by the first build;
@@ -2014,8 +2015,33 @@ the same keymap as the USB keyboard's and the terminal's
 (`abi::keymap`). The `widgets` program (the desktop's "Widgets") shows
 gfx's guest book: a name and a message, Clear and Sign, and a line that
 says what happened; `gfxref widgets` replays the same input on the host
-for the tests. No key repeat, selection, clipboard, or text beyond ASCII
-yet.
+for the tests. No key repeat (the editor does its own), selection,
+clipboard, or text beyond ASCII in fields yet. Besides the keys above, `Input` carries Ctrl+letter (`Ctrl`) and the
+wheel (`Wheel`), `Key` has Up, Down, PageUp, PageDown and Escape, a
+`Stretch` row gives the first widget what the others leave, and a `Ui`'s
+`pad` can be less than `PAD` (a toolbar's).
+
+**Editor.** `gfx::editor` is a text editor's buffer and view, and the
+`edit` program (a package: `tpkg install edit`, then the desktop's and the
+start menu's "Edit") a window around it: a bar with a path field and Open
+and Save, the text with a gutter of line numbers in JetBrains Mono, and a
+status line (what happened, and the caret's line and column). Typing,
+Enter (which keeps the line's indent), Tab (spaces to the next stop of 4),
+Backspace and Delete (which join lines), the arrows (Up and Down keep
+their column), Home, End, PageUp and PageDown, a click to place the caret
+and the wheel; keys repeat while held. Escape or a click in the text gives
+it the keys, Ctrl+O goes to the path (Enter there opens it) and Ctrl+S
+saves. A path is glaze's: `/disk/x` is on the disk (the shell hands apps
+`/disk` as `arg3`), anything else below the root, which is mostly
+read-only. A save writes `<path>.edit-tmp` and renames it over the file
+(`RENAME` replaces one), so a failed save leaves the old file; an
+unsaved `*` shows in the title and the status line, and Open or the close
+button ask a second time before throwing changes away. Files must be UTF-8
+and at most 512 KiB; a tab in a file is kept and shown as spaces to the
+next stop, the last line's newline as it was. No selection, clipboard,
+undo, search or horizontal scrollbar yet, and typing is ASCII. The buffer
+and the view are host-tested (`lib/gfx/tests/editor.rs`), the program
+by `edit` in the QEMU suite.
 
 **ACPI.** Power-off, the power button, the lid, AC and batteries are all
 described by AML, the bytecode in the firmware's DSDT and SSDTs (637 KB of

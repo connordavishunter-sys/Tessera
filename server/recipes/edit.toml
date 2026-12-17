@@ -1,0 +1,8 @@
+# A text editor: open, change and save a file (on /disk, say).
+name = "edit"
+version = "1.0"
+description = "A text editor in a window: open, change and save a file"
+apps = ["Edit | edit | 200 100"]
+
+[files]
+"bin/edit.kx" = "build/kx/edit.kx"
