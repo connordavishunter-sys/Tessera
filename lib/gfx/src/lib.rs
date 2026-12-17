@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod desktop;
+pub mod editor;
 pub mod frame;
 pub mod gallery;
 pub mod grid;

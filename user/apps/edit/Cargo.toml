@@ -1,0 +1,19 @@
+[package]
+name = "edit"
+version = "0.1.0"
+edition = "2024"
+description = "A text editor in a window: open, change and save a file"
+
+[[bin]]
+name = "edit"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+toolkit.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

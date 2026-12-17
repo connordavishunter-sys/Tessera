@@ -2,7 +2,7 @@
 over HTTPS checked against the CA the build put in the image.
 
 The server serves a copy of the repository `make packages` built (demo,
-fonts, widgets and fetch), with two packages of the test's own: `greet`,
+fonts, widgets, edit and fetch), with two packages of the test's own: `greet`,
 which needs demo, and `broken`, whose bytes aren't what the index says.
 test_tpkg_upgrade adds greet 0.4 to it, which needs fonts too, drops a
 file and adds one."""
@@ -21,7 +21,7 @@ SERVER = os.path.join(ROOT, "server", "target", "release", "tpkg-server")
 STATE = os.path.join(ROOT, "server", "state")
 REPO = os.path.join(ROOT, "build", "repo")
 # What the GUI tests and fetch's need, installed by test_tpkg_install_all.
-PACKAGES = ("demo", "fonts", "widgets", "fetch")
+PACKAGES = ("demo", "fonts", "widgets", "edit", "fetch")
 
 GREET = """name = "greet"
 version = "0.3.1"
@@ -106,6 +106,7 @@ def test_tpkg_list(m, st):
     want = ("installed:\n  (nothing)\navailable:\n"
             "  broken 1.0           Not what the index says (a test package)\n"
             "  demo 1.0             A display client: a picture in a window, still or animated\n"
+            "  edit 1.0             A text editor in a window: open, change and save a file\n"
             "  fetch 1.0            Get a web page over HTTP or HTTPS\n"
             "  fonts 1.0            The toolkit's sample scene: text at several sizes, a button, a field\n"
             "  greet 0.3.1          Says hello (a test package)\n"
@@ -214,8 +215,8 @@ def test_tpkg_remove(m, st):
 
 
 def test_tpkg_install_all(m, st):
-    """The packages the GUI tests and fetch's need: demo, fonts, widgets and
-    fetch. glaze runs a program from /disk/bin when it's there."""
+    """The packages the GUI tests and fetch's need: demo, fonts, widgets,
+    edit and fetch. glaze runs a program from /disk/bin when it's there."""
     for name in PACKAGES:
         out = tpkg(m, st, f"install {name}", timeout=120)
         check(re.fullmatch(rf"tpkg: installed {name} 1\.0 \(1 file, \d+ bytes\)\n", out), f"tpkg install {name}", out)

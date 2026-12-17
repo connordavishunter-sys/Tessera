@@ -39,6 +39,12 @@ pub enum Input {
     Key(Key),
     /// The window got, or lost, the keyboard.
     Focus(bool),
+    /// A letter (`a` to `z`) typed with Ctrl held. The widgets ignore it;
+    /// a program that has shortcuts takes it.
+    Ctrl(char),
+    /// The wheel turned by this many notches (positive: up, away from the
+    /// user), with the pointer at (x, y). The widgets ignore it.
+    Wheel(i32, i32, i32),
 }
 
 /// The keys that do something other than type.
@@ -53,6 +59,11 @@ pub enum Key {
     Right,
     Home,
     End,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Escape,
 }
 
 /// What came of an input.
@@ -149,6 +160,9 @@ pub enum Align {
     Fill,
     Start,
     End,
+    /// The widgets at their own widths, except the first, which takes
+    /// what is left of the row (a field with buttons beside it).
+    Stretch,
 }
 
 struct Row {
@@ -166,6 +180,8 @@ pub fn mix(a: Rgb, b: Rgb, f: u32) -> Rgb {
 
 pub struct Ui {
     pub widgets: Vec<Widget>,
+    /// The room around the rows (`PAD`, unless set).
+    pub pad: i32,
     rects: Vec<Rect>,
     rows: Vec<Row>,
     area: Rect,
@@ -190,6 +206,7 @@ impl Ui {
     pub fn new() -> Ui {
         Ui {
             widgets: Vec::new(),
+            pad: PAD,
             rects: Vec::new(),
             rows: Vec::new(),
             area: Rect::new(0, 0, 0, 0),
@@ -218,8 +235,8 @@ impl Ui {
     /// Lay the rows out in `area`.
     pub fn layout(&mut self, area: Rect, ui: &Font, t: &Theme) {
         self.area = area;
-        let (x0, x1) = (area.x0 + PAD, area.x1 - PAD);
-        let mut y = area.y0 + PAD;
+        let (x0, x1) = (area.x0 + self.pad, area.x1 - self.pad);
+        let mut y = area.y0 + self.pad;
         for (n, row) in self.rows.iter().enumerate() {
             if n > 0 {
                 y += GAP + row.space;
@@ -232,6 +249,15 @@ impl Ui {
                     let w = ((x1 - x0 - GAP * (k - 1)) / k.max(1)).max(0);
                     for (j, &i) in row.items.iter().enumerate() {
                         self.rects[i] = Rect::new(x0 + j as i32 * (w + GAP), y, w, h);
+                    }
+                }
+                Align::Stretch => {
+                    let rest: i32 = sizes.iter().skip(1).map(|s| s.0 + GAP).sum();
+                    let mut x = x0;
+                    for (j, &i) in row.items.iter().enumerate() {
+                        let w = if j == 0 { (x1 - x0 - rest).max(0) } else { sizes[j].0 };
+                        self.rects[i] = Rect::new(x, y, w, h);
+                        x += w + GAP;
                     }
                 }
                 Align::Start | Align::End => {
@@ -250,13 +276,13 @@ impl Ui {
     /// The least content size the rows need: (w, h).
     pub fn min_size(&self, ui: &Font, t: &Theme) -> (i32, i32) {
         let mut w = 0;
-        let mut h = 2 * PAD;
+        let mut h = 2 * self.pad;
         for (n, row) in self.rows.iter().enumerate() {
             let sizes: Vec<(i32, i32)> = row.items.iter().map(|&i| self.widgets[i].size(ui, t)).collect();
             w = w.max(sizes.iter().map(|s| s.0).sum::<i32>() + GAP * (sizes.len() as i32 - 1));
             h += sizes.iter().map(|s| s.1).max().unwrap_or(0) + if n > 0 { GAP + row.space } else { 0 };
         }
-        (w + 2 * PAD, h)
+        (w + 2 * self.pad, h)
     }
 
     /// Widget `id`'s place.
@@ -356,6 +382,7 @@ impl Ui {
                 self.touch(self.focus);
                 None
             }
+            Input::Ctrl(_) | Input::Wheel(..) => None,
             Input::Key(Key::Tab) => {
                 self.move_focus(true);
                 None

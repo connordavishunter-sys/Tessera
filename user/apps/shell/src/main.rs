@@ -21,10 +21,11 @@
 //!   selects one, a double click starts it.
 //!
 //! An app is started with my output as its console, the display server
-//! as `arg1` and the root as `arg2`, and the arguments `/etc/apps` gives
-//! it; I say when it ends. The display server keeps the taskbar above the
-//! windows and leaves its band out of maximized ones, and tells me when
-//! the windows change; I list them again then. Killed, the shell's
+//! as `arg1`, the root as `arg2` and `/disk` (if there is one) as `arg3`,
+//! and the arguments `/etc/apps` gives it; I say when it ends. The
+//! display server keeps the taskbar above the windows and leaves its band
+//! out of maximized ones, and tells me when the windows change; I list
+//! them again then. Killed, the shell's
 //! surfaces go (its apps live on), and maximized windows grow back over
 //! the taskbar's band; started again, it finds the windows there are. If
 //! the display server restarts, it shows its surfaces again.
@@ -402,7 +403,11 @@ impl Shell {
             a.flags |= SPAWN_MAY_SPAWN;
         }
         let out = handle_dup(console::output(), R_CALL | R_GRANT);
-        let given = [(0, "self"), (if is_err(out) { 0 } else { out }, "console"), (self.disp, "arg1"), (self.root, "arg2")];
+        let mut given = vec![(0, "self"), (if is_err(out) { 0 } else { out }, "console"), (self.disp, "arg1"), (self.root, "arg2")];
+        // `/disk`, for the apps that open files there.
+        if self.disk != 0 {
+            given.push((self.disk, "arg3"));
+        }
         for (k, (h, name)) in given.into_iter().enumerate() {
             a.handles[k] = h as u32;
             a.names[k] = handle_name(name);

@@ -584,7 +584,7 @@ START_X = BAR_PAD + 20
 MENU_W, ITEM_H, MENU_PAD, MENU_SEP = 240, 36, 8, 9
 CELL_W, CELL_H, DESK_PAD = 96, 100, 16
 # initrd/etc/apps's, then the installed packages' (tests.tpkg), by name.
-APPS = ("Terminal", "Demo", "Fonts", "Widgets")
+APPS = ("Terminal", "Demo", "Edit", "Fonts", "Widgets")
 FONTS = APPS.index("Fonts")
 
 
@@ -812,8 +812,9 @@ def test_desktop(m, st):
     # A click selects an icon; a double click starts its app.
     click(*icon(FONTS))
     check_icons(FONTS, "an icon selected")
-    click(*icon(3))
-    check_icons(3, "another icon selected")
+    other = APPS.index("Widgets")
+    click(*icon(other))
+    check_icons(other, "another icon selected")
     time.sleep(0.6)  # not a double click with the last
     _, f, _ = expect_after(lambda: (click(*icon(FONTS), away=False), click(*icon(FONTS))),
                            r"shell: started Fonts\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: 'Fonts' focused\n")
@@ -1075,3 +1076,73 @@ def test_widgets(m, st):
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the widgets")
+
+
+EDIT_X, EDIT_Y = 200, 100  # server/recipes/edit.toml
+
+
+def test_edit(m, st):
+    """`edit`, the text editor package, started from its desktop icon. Its
+    path field has the keys: a path is typed, Escape gives them to the
+    text, which is typed (Enter splits a line). Ctrl+S saves it to /disk, where
+    glaze reads it back; more text, and the close button refuses (and Open
+    would) until it is saved; Ctrl+O and Enter open the file again, a path
+    that isn't there says so and leaves the text. The close button ends it."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y, away=True):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        if away:
+            at(w - 1, h - 1)
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    at(w - 1, h - 1)
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time +diskfs shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    icon = (DESK_PAD + CELL_W // 2, DESK_PAD + 30 + APPS.index("Edit") * CELL_H)
+    _, f, _ = expect_after(lambda: (click(*icon, away=False), click(*icon)), r"shell: started Edit\n",
+                           rf"edit: surface (\d+), (\d+)x(\d+) at {EDIT_X},{EDIT_Y} \(clay\)\n", r"shell: 'Edit' focused\n", timeout=10)
+    sid, width = int(f[1]), int(f[2])
+    wait_info(m, "the window focused", lambda i: i["focus"] == sid)
+    # The path, then the text.
+    type_text(st, "/disk/note.txt")
+    sendkeys(st, "esc")
+    type_text(st, "hello\nworld")
+    # (The window's title says the file, and the taskbar's line for it comes
+    # before the next command is typed.)
+    f, _ = expect_after(lambda: sendkeys(st, "ctrl-s"), r"edit: saved /disk/note.txt \((\d+) bytes\)\n", r"shell: 'note.txt - Edit' focused\n")
+    check(f[1] == "12", "saved with the final newline", f[0])
+    out = m.run("cat /disk/note.txt")
+    check("hello\nworld\n" in out, "the file on /disk", out)
+    # More text: closing is refused until it is saved.
+    sendkeys(st, "shift-1")
+    x, y = control(EDIT_X, width, 1)
+    expect_after(lambda: click(x, EDIT_Y + y), r"edit: unsaved changes: not closed\n")
+    expect_after(lambda: sendkeys(st, "ctrl-o ret"), r"edit: unsaved changes: not opened\n")
+    expect_after(lambda: sendkeys(st, "ctrl-s"), r"edit: saved /disk/note.txt \(13 bytes\)\n", r"shell: 'note.txt - Edit' focused\n")
+    check("hello\nworld!\n" in m.run("cat /disk/note.txt"), "the file after the second save")
+    # Open: the same file again, then one that isn't there.
+    (f,) = expect_after(lambda: sendkeys(st, "ctrl-o ret"), r"edit: opened /disk/note.txt \(13 bytes, 2 lines\)\n")
+    expect_after(lambda: (sendkeys(st, "ctrl-o"), type_text(st, "x"), sendkeys(st, "ret")), r"edit: /disk/note\.txtx: \w+\n")
+    # The close button.
+    expect_after(lambda: click(x, EDIT_Y + y), r"edit: closed\n", r"shell: Edit ended\n")
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the editor")

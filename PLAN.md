@@ -281,6 +281,12 @@ HTTPS alone.
 
 ## The GUI
 
+Apps on the toolkit, as packages: *edit*, a text editor (`gfx::editor`,
+done: open, change and save, line numbers, the caret keys and the mouse).
+Next for it: selection and a clipboard (a protocol of the display
+server's, for copying between windows), undo, search, and a wider
+character set.
+
 13. **Compositor / display server.** Owns virtio-gpu and the input server.
     Clients draw into shared surfaces and send damage; it composes,
     flushes, and routes input to the focused window.
