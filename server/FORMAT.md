@@ -195,25 +195,42 @@ never leaves `server/state/`.
    everything it depends on that isn't installed already at a version that
    satisfies the dependency, recursively. A dependency the index can't
    satisfy, or a cycle, stops it before anything is fetched. An installed
-   package that is too old for a new dependent is reported (upgrading is
-   for later).
+   package that is too old for a new dependent is reported (`tpkg
+   upgrade` it first).
 3. Fetch each package, check its size and SHA-256 against the index, and
    check it fully (section 1's checks).
 4. Check that none of its files is already on the disk, whether another
-   package installed it or not.
+   package installed it or not (an upgrade may replace its own).
 5. Install the dependencies first, then the package. Each package is
    installed as:
    1. write its files to `<path>.tpkg-new`, so a half-written file is
       never taken for a program;
    2. record the package in `/disk/var/tpkg/<name>` (section 5), the
-      files' paths in it;
+      files' paths and hashes in it: written as `<name>.tpkg-new` and
+      renamed over the old record, so it is always one or the other;
    3. rename each `.tpkg-new` file into place (the file system's
-      `RENAME`, one chunk each).
+      `RENAME`, one chunk each, replacing an upgrade's old file);
+   4. for an upgrade, delete the old files the new version doesn't have,
+      which the record lists as `removing`, and the `share/` directories
+      they leave empty; then write the record without them.
 
    If kiln stops partway, the record says which files belong to the
-   package. The next tpkg run deletes any `.tpkg-new` file it finds, and
-   finishes or undoes an install whose record exists but whose files
-   aren't all in place.
+   package. Each tpkg run first puts that right: a `.tpkg-new` file whose
+   SHA-256 is what its package's record says is renamed into place (the
+   record was written); any other `.tpkg-new` file, or record, is
+   deleted (an upgrade stopped before its record: the old version stands).
+   A package with a file still missing is undone; `removing` files are
+   deleted.
+
+**upgrade [`<name>`]**: the package named, or every installed one, to the
+highest version the index has, if it is higher. What the new versions
+need is planned as for an install, except that an installed dependency
+too old for them is upgraded too (to its highest version) rather than
+refused; missing ones are installed as dependencies. Everything is
+fetched and checked first, then installed in that order, dependencies
+first, each as above. An upgraded package keeps whether it was asked for
+or came as a dependency. Dependencies only set minimum versions, so an
+upgrade never breaks a package that needs the one upgraded.
 
 Programs land in `/disk/bin`, where init and glaze's `run` already look.
 An `app` line shows the program in the desktop's start menu: the shell
@@ -238,10 +255,12 @@ installed: explicit          (or: dependency)
 package-sha256: <the .tpk's SHA-256>
 file: bin/hello-net.kx 9f86d081...
 file: share/hello-net/greeting.txt 2c26b46b...
+removing: share/hello-net/old.txt   (an upgrade's old file, until deleted)
 ```
 
 It is the whole database: `list` reads the records, `remove` deletes
-the files they name, and dependency checks read their `depends`.
+the files they name, `upgrade` compares their versions with the index's,
+and dependency checks read their `depends`.
 
 ## 6. The server: `tpkg-server`
 

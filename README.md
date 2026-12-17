@@ -441,6 +441,12 @@ server hasn't and broken are refused, broken without writing anything;
 `tpkg_remove` is refused demo while greet needs it, removes greet (and its
 directories), then recovers from installs stopped partway: one whose file
 is still `.tpkg-new` is finished, one with a file missing is undone;
+`tpkg_upgrade` adds greet 0.4 to the server (it needs fonts too, drops a
+file and adds one), checks that `list` offers it and that `upgrade`
+installs fonts first, replaces greet's files, deletes the dropped one and
+its directory, then recovers from upgrades stopped before their record (a
+`.tpkg-new` file unlike the record's goes) and after it (`removing` files
+are deleted);
 `tpkg_install_all` installs the four packages the GUI and fetch tests use.
 The network tests run after the disk's: tpkg installs to /disk.
 
@@ -816,7 +822,7 @@ timeout. The full serial output goes to `build/test-serial.log`.
 | `nvme`, `nvme read <lba>`, `nvme sum <lba> <n>`, `nvme crash` | the NVMe disk: controller (model, firmware, MSI or MSI-X and how many interrupts came), namespace (blocks read and written, and where writes go: the kiln partition, or nowhere), the GPT's partitions (type and name) and the free space between them; `read` shows a block in hex; `sum` checksums `n` blocks and times the reads; `crash` kills the driver, and the kernel resets the controller's DMA and restarts it |
 | `rng [n\|test\|crash]` | `n` random bytes (1-192; 32 by default) from the virtio entropy driver; `test` runs its self-test (features, the queue, the whole queue filled at once, three rounds over); `crash` kills the driver, and the restarted one resets the device and sets it up again |
 | `net`, `net resolve <name>`, `net connect <host> <port>`, `net crash` | the network server's report: the card (its MAC, interrupt and buffers), the address DHCP gave and the router, the DNS servers, frames in and out, TCP connections; `resolve` asks DNS for a name's IPv4 addresses; `connect` opens a TCP connection and closes it; `crash` kills the server, and the restarted one resets the card and asks DHCP again |
-| `tpkg [--server <url>] [--ca <file>] install <package>\|remove <package>\|list` | the package manager (runs `+net +fs +diskfs tpkg`): `install` gets a package and what it needs from the server `/etc/tpkg.conf` names, over HTTPS checked against its CA, checks each against the index and in full, and puts its programs in `/disk/bin` and its data in `/disk/share/<package>`; `remove` takes one away (not while another needs it); `list` shows what is installed and what the server offers |
+| `tpkg [--server <url>] [--ca <file>] install <package>\|upgrade [<package>]\|remove <package>\|list` | the package manager (runs `+net +fs +diskfs tpkg`): `install` gets a package and what it needs from the server `/etc/tpkg.conf` names, over HTTPS checked against its CA, checks each against the index and in full, and puts its programs in `/disk/bin` and its data in `/disk/share/<package>`; `upgrade` brings one package, or all, to the server's newest version, with what the new versions need; `remove` takes one away (not while another needs it); `list` shows what is installed and what the server offers |
 | `run +net [+rng] [+fs] fetch [-i] [-q] [--ca <file>] [-o <file>] <url>` | (a package: `tpkg install fetch`) gets a web page over HTTP or HTTPS (HTTP/1.1, following redirects) and prints it or writes it to a file; `-i` shows the headers, `-q` only the summary; HTTPS checks the server's certificate against the web's roots, or only `--ca`'s |
 | `time [<when>]`, `time set <when>`, `time crash` | the time now (and whether it came from the CMOS clock or a `set`); the date of `<when>`, which is seconds since 1970 (any i64, so 292 billion BC to 292 billion AD) or a date, `YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC\|AD]`, shown as seconds; `set` sets the clock (`time set 500 BC`), which runs on from there; `crash` kills the time service, and the restarted one has forgotten |
 | `edu [crash]` | the edu driver's self-test on QEMU's `edu` device: its registers, a factorial that ends in an MSI, DMA there and back, and the config writes the kernel refuses; `crash` kills the driver, so the kernel releases the device and the restarted driver claims it again |
@@ -1752,9 +1758,14 @@ one against the index and in full, and refuses a file that is there
 already; then, for each, it writes the files as `<path>.tpkg-new`, its
 record (`/disk/var/tpkg/<name>`: the metadata, explicit or a dependency,
 the package's hash and each file's), and renames the files into place.
-Every run first puts right a stop partway: a package whose files are all
-there, some still `.tpkg-new`, is finished; one with a file missing is
-undone. The shell reads the records' `app` lines for its menu and icons
+`tpkg upgrade` plans the newest versions the same way, upgrading too-old
+dependencies rather than refusing them; the record, written aside and
+renamed over the old one, lists the old files the new version drops
+(`removing`), deleted once the new files are in place. Every run first
+puts right a stop partway: a `.tpkg-new` file whose SHA-256 is what the
+record says goes into place, any other is deleted (the old version
+stands); a package with a file missing is undone; `removing` files are
+deleted. The shell reads the records' `app` lines for its menu and icons
 (again each time the menu opens), and runs those apps from `/disk/bin`, as
 glaze's `run` and init do. `tpkg-server` (`server/`, std, outside the
 workspace) builds packages from recipes (TOML: the metadata and which

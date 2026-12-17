@@ -584,6 +584,9 @@ pub struct Record {
     pub explicit: bool,
     pub package_sha256: [u8; 32],
     pub files: Vec<(String, [u8; 32])>,
+    /// An upgrade's old files that the new version doesn't have, still to
+    /// delete (`removing:` lines, gone once they are).
+    pub removing: Vec<String>,
 }
 
 impl Record {
@@ -593,12 +596,15 @@ impl Record {
         for (p, h) in &self.files {
             s += &format!("file: {} {}\n", p, hex(h));
         }
+        for p in &self.removing {
+            s += &format!("removing: {}\n", p);
+        }
         s
     }
 
     pub fn parse(text: &str) -> Result<Record, Error> {
         let meta = Meta::parse(text)?;
-        let (mut explicit, mut sha, mut files) = (None, None, Vec::new());
+        let (mut explicit, mut sha, mut files, mut removing) = (None, None, Vec::new(), Vec::new());
         for (k, v) in fields(text) {
             match k {
                 "installed" => explicit = Some(v == "explicit"),
@@ -610,11 +616,16 @@ impl Record {
                     check_path(p, kind, &meta.name)?;
                     files.push((p.to_owned(), h));
                 }
+                "removing" => {
+                    let kind = if v.starts_with("bin/") { KIND_PROGRAM } else { KIND_DATA };
+                    check_path(v, kind, &meta.name)?;
+                    removing.push(v.to_owned());
+                }
                 _ => {}
             }
         }
         let (Some(explicit), Some(package_sha256)) = (explicit, sha) else { return err("a record without 'installed' or 'package-sha256'") };
-        Ok(Record { meta, explicit, package_sha256, files })
+        Ok(Record { meta, explicit, package_sha256, files, removing })
     }
 }
 
@@ -624,8 +635,8 @@ impl Record {
 
 /// What installing `name` takes: the offers to install, dependencies
 /// first, the one asked for last. Installed packages that satisfy a
-/// dependency are left as they are; one that is too old stops it (upgrading
-/// is for later), as does a dependency nobody offers, or a cycle.
+/// dependency are left as they are; one that is too old stops it (`tpkg
+/// upgrade` first), as does a dependency nobody offers, or a cycle.
 pub fn plan<'a>(offers: &'a [Offer], installed: &[Record], name: &str) -> Result<Vec<&'a Offer>, Error> {
     let want = Dep { name: name.to_string(), min: None };
     if installed.iter().any(|r| r.meta.name == name) {
@@ -633,28 +644,55 @@ pub fn plan<'a>(offers: &'a [Offer], installed: &[Record], name: &str) -> Result
     }
     let mut order = Vec::new();
     let mut state = BTreeMap::new(); // name -> visiting (false) / done (true)
-    visit(offers, installed, &want, &mut order, &mut state, &mut Vec::new())?;
+    visit(offers, installed, false, &want, &mut order, &mut state, &mut Vec::new())?;
+    Ok(order)
+}
+
+/// What upgrading takes: `name`'s package, or every installed one, to the
+/// newest version the server has, with what those versions need: an
+/// installed dependency too old for them is upgraded as well, a missing
+/// one installed. Dependencies first; offers for installed packages
+/// replace them, the others are new. Empty if nothing is newer.
+pub fn plan_upgrade<'a>(offers: &'a [Offer], installed: &[Record], name: Option<&str>) -> Result<Vec<&'a Offer>, Error> {
+    if let Some(n) = name {
+        if !installed.iter().any(|r| r.meta.name == n) {
+            return err(format!("{} isn't installed", n));
+        }
+    }
+    let mut order = Vec::new();
+    let mut state = BTreeMap::new();
+    for r in installed.iter().filter(|r| name.is_none_or(|n| r.meta.name == n)) {
+        let Some(newest) = best(offers, &Dep { name: r.meta.name.clone(), min: None }) else { continue };
+        if newest.meta.version > r.meta.version {
+            let want = Dep { name: r.meta.name.clone(), min: Some(newest.meta.version) };
+            visit(offers, installed, true, &want, &mut order, &mut state, &mut Vec::new())?;
+        }
+    }
     Ok(order)
 }
 
 fn visit<'a>(
     offers: &'a [Offer],
     installed: &[Record],
+    upgrade: bool,
     dep: &Dep,
     order: &mut Vec<&'a Offer>,
     state: &mut BTreeMap<String, bool>,
     path: &mut Vec<String>,
 ) -> Result<(), Error> {
     if let Some(r) = installed.iter().find(|r| r.meta.name == dep.name) {
-        if dep.allows(r.meta.version) {
+        if dep.allows(r.meta.version) && !state.contains_key(&dep.name) {
             return Ok(());
         }
+    }
+    if let (Some(r), false) = (installed.iter().find(|r| r.meta.name == dep.name), upgrade) {
         return err(format!(
-            "{} needs {}, but {} {} is installed (remove it first; upgrades come later)",
+            "{} needs {}, but {} {} is installed (tpkg upgrade {} first)",
             path.last().map_or("it", |s| s.as_str()),
             dep,
             r.meta.name,
-            r.meta.version
+            r.meta.version,
+            r.meta.name
         ));
     }
     match state.get(&dep.name) {
@@ -681,7 +719,7 @@ fn visit<'a>(
     state.insert(dep.name.clone(), false);
     path.push(dep.name.clone());
     for d in &o.meta.depends {
-        visit(offers, installed, d, order, state, path)?;
+        visit(offers, installed, upgrade, d, order, state, path)?;
     }
     path.pop();
     state.insert(dep.name.clone(), true);

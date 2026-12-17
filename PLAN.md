@@ -273,7 +273,8 @@ Packages, on the network: *done.* `tpkg install`, `remove` and `list`
 against `tpkg-server` (server/, a Rust host tool) over HTTPS, packages on
 /disk with versions and dependencies (server/FORMAT.md). The image keeps
 the base system (glaze, the shell, the terminal); demo, fonts, widgets and
-fetch are packages. Next for it: upgrades (`tpkg upgrade`), and system
+fetch are packages; `tpkg upgrade` brings them to the server's newest
+versions. Next for it: system
 packages (kernel, drivers) installed beside the running ones, booted on
 trial with a fallback, and signed (Ed25519) rather than trusted for their
 HTTPS alone.

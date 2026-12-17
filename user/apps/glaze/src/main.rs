@@ -266,7 +266,7 @@ fn help() {
     println!("                  its self-test, or crash it (QEMU -device virtio-rng-pci)");
     println!("  net [resolve <name> | connect <host> <port> | crash]  the network: the card, the");
     println!("                  address DHCP gave, DNS; a name's addresses; reach a TCP port");
-    println!("  tpkg install <package> | remove <package> | list  packages, into /disk (server/FORMAT.md)");
+    println!("  tpkg install <package> | upgrade [<package>] | remove <package> | list  packages, on /disk (server/FORMAT.md)");
     println!("  fetch [--ca <file>] [-o <file>] <url>  get a web page (tpkg install fetch, then run +net fetch <url>)");
     println!("  time [<when>]   the time now, or the date of <when>: seconds since 1970 (any i64)");
     println!("                  or YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD], which it shows as seconds");

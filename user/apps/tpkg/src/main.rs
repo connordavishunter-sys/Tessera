@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! tpkg [--server <url>] [--ca <file>] install <package>
+//! tpkg [--server <url>] [--ca <file>] upgrade [<package>]
 //! tpkg remove <package>
 //! tpkg [--server <url>] [--ca <file>] list
 //! ```
@@ -12,9 +13,12 @@
 //! Packages come over HTTPS from the server `/etc/tpkg.conf` names, each
 //! checked against the index and in full (`tpk::read`) before anything is
 //! written. A package's files are written as `<path>.tpkg-new`, then its
-//! record (`/disk/var/tpkg/<name>`), then each is renamed into place, so a
-//! stop partway is put right on the next run: finished if its files are
-//! all there, else undone.
+//! record (`/disk/var/tpkg/<name>`, itself written aside and renamed over
+//! the old one), then each file is renamed into place; an upgrade's record
+//! lists the old files the new version drops (`removing`), deleted last.
+//! A stop partway is put right on the next run: a `.tpkg-new` file that is
+//! what the record says is finished, any other goes; a package with a file
+//! missing is undone; `removing` files are deleted.
 #![no_std]
 #![no_main]
 
@@ -33,7 +37,7 @@ use ulib_http::{Res, Roots, arg_handle, get, parse_url, tls_config};
 
 ulib::entry!(main);
 
-const USAGE: &str = "usage: tpkg [--server <url>] [--ca <file>] install <package> | remove <package> | list";
+const USAGE: &str = "usage: tpkg [--server <url>] [--ca <file>] install <package> | upgrade [<package>] | remove <package> | list";
 const CONF: &str = "etc/tpkg.conf";
 const RECORDS: &str = "var/tpkg";
 const NEW: &str = ".tpkg-new";
@@ -151,7 +155,8 @@ fn list_dir(dir: u64, path: &str) -> Vec<(String, u8)> {
 fn records(disk: u64) -> Res<Vec<Record>> {
     let mut out = Vec::new();
     for (name, kind) in list_dir(disk, RECORDS) {
-        if kind != abi::fs::KIND_FILE {
+        // A record being replaced (`<name>.tpkg-new`) isn't one yet.
+        if kind != abi::fs::KIND_FILE || name.ends_with(NEW) {
             continue;
         }
         let path = format!("{}/{}", RECORDS, name);
@@ -163,26 +168,79 @@ fn records(disk: u64) -> Res<Vec<Record>> {
     Ok(out)
 }
 
-/// Put right what an install that stopped partway left: finish a package
-/// whose files are all written (as `.tpkg-new` or in place), undo one
-/// whose aren't; then delete stray `.tpkg-new` files.
-fn recover(disk: u64) -> Res<()> {
-    for r in records(disk)? {
-        let mut whole = true;
-        for (path, _) in &r.files {
-            if !exists(disk, path) {
-                let new = format!("{}{}", path, NEW);
-                if !(exists(disk, &new) && fs::rename(disk, &new, path).is_ok()) {
-                    whole = false;
+/// Write a package's record: as `.tpkg-new`, then renamed over the old one,
+/// so it is always one or the other.
+fn write_record(disk: u64, r: &Record) -> Res<()> {
+    let path = format!("{}/{}", RECORDS, r.meta.name);
+    let new = format!("{}{}", path, NEW);
+    write_file(disk, &new, r.text().as_bytes())?;
+    fs::rename(disk, &new, &path).map_err(|e| fs_err(&path, e))
+}
+
+/// The SHA-256 of a file, read through a memory object (or None).
+fn file_sha256(disk: u64, path: &str) -> Option<[u8; 32]> {
+    let (h, st) = fs::open(disk, path).ok()?;
+    let size = st.size as usize;
+    let mut data = vec![0u8; size];
+    let pages = (size.min(CHUNK) as u64).div_ceil(4096).max(1);
+    let mem = mem_create(pages);
+    let va = if is_err(mem) { mem } else { mem_map(mem) };
+    let mut ok = !is_err(va);
+    if ok {
+        let window = unsafe { core::slice::from_raw_parts(va as *const u8, (pages * 4096) as usize) };
+        let mut at = 0;
+        while at < size {
+            let n = (size - at).min(CHUNK);
+            match fs::read_mem(h, at as u64, n as u64, mem, 0) {
+                Ok(got) if got as usize == n => data[at..at + n].copy_from_slice(&window[..n]),
+                _ => {
+                    ok = false;
+                    break;
                 }
+            }
+            at += n;
+        }
+        mem_unmap(va);
+    }
+    if !is_err(mem) {
+        handle_close(mem);
+    }
+    handle_close(h);
+    ok.then(|| tpk::sha256(&data))
+}
+
+/// Put right what an install or upgrade that stopped partway left:
+/// - a `.tpkg-new` file that is what its package's record says goes into
+///   place (the record was written, the rename wasn't done); one that
+///   isn't is from an upgrade that never reached its record, and goes;
+/// - a package with a file still missing is undone;
+/// - an upgrade's old files still listed as `removing` are deleted;
+/// - stray `.tpkg-new` files and records go.
+fn recover(disk: u64) -> Res<()> {
+    let installed = records(disk)?;
+    for r in &installed {
+        let mut whole = true;
+        for (path, sha) in &r.files {
+            let new = format!("{}{}", path, NEW);
+            if exists(disk, &new) {
+                if file_sha256(disk, &new) == Some(*sha) {
+                    let _ = fs::rename(disk, &new, path);
+                } else {
+                    let _ = fs::unlink(disk, &new);
+                }
+            }
+            if !exists(disk, path) {
+                whole = false;
             }
         }
         if !whole {
             println!("tpkg: {} {} was installed only in part: undoing it", r.meta.name, r.meta.version);
-            delete_package(disk, &r);
+            delete_package(disk, r);
+        } else if !r.removing.is_empty() {
+            finish_removing(disk, &installed, r)?;
         }
     }
-    let mut dirs = vec![String::from("bin")];
+    let mut dirs = vec![String::from("bin"), String::from("share"), String::from(RECORDS)];
     while let Some(d) = dirs.pop() {
         for (name, kind) in list_dir(disk, &d) {
             let p = format!("{}/{}", d, name);
@@ -192,22 +250,30 @@ fn recover(disk: u64) -> Res<()> {
                 let _ = fs::unlink(disk, &p);
             }
         }
-        if d == "bin" {
-            dirs.push(String::from("share"));
-        }
     }
     Ok(())
 }
 
-/// Delete a package's files, its emptied `share/` directories and its record.
-fn delete_package(disk: u64, r: &Record) {
-    for (path, _) in &r.files {
-        let _ = fs::unlink(disk, path);
-        let _ = fs::unlink(disk, &format!("{}{}", path, NEW));
+/// Delete an upgraded package's old files (those no package has now), the
+/// directories they leave empty, and the `removing` lines.
+fn finish_removing(disk: u64, installed: &[Record], r: &Record) -> Res<()> {
+    let owned = |p: &str| installed.iter().any(|o| o.files.iter().any(|(f, _)| f == p));
+    for p in &r.removing {
+        if !owned(p) {
+            let _ = fs::unlink(disk, p);
+        }
     }
-    // Directories below share/<name>, deepest first; each goes if empty.
+    prune_dirs(disk, r.removing.iter().map(String::as_str));
+    let mut done = r.clone();
+    done.removing.clear();
+    write_record(disk, &done)
+}
+
+/// Remove the directories below `share/<name>` that held these paths,
+/// deepest first, each if it is empty.
+fn prune_dirs<'a>(disk: u64, paths: impl Iterator<Item = &'a str>) {
     let mut dirs: Vec<&str> = Vec::new();
-    for (path, _) in &r.files {
+    for path in paths {
         let mut d = parent(path);
         while d.matches('/').count() >= 1 {
             if !dirs.contains(&d) {
@@ -218,8 +284,17 @@ fn delete_package(disk: u64, r: &Record) {
     }
     dirs.sort_by_key(|d| core::cmp::Reverse(d.len()));
     for d in dirs {
-        let _ = fs::unlink(disk, d);
+        let _ = fs::unlink(disk, d); // refused while it isn't empty
     }
+}
+
+/// Delete a package's files, its emptied `share/` directories and its record.
+fn delete_package(disk: u64, r: &Record) {
+    for (path, _) in &r.files {
+        let _ = fs::unlink(disk, path);
+        let _ = fs::unlink(disk, &format!("{}{}", path, NEW));
+    }
+    prune_dirs(disk, r.files.iter().map(|(p, _)| p.as_str()));
     let _ = fs::unlink(disk, &format!("{}/{}", RECORDS, r.meta.name));
 }
 
@@ -280,13 +355,12 @@ fn server(root: u64, url: Option<&str>, ca: Option<&str>) -> Res<Server> {
 
 // --- install, remove, list -----------------------------------------------------------------
 
-fn install(srv: &Server, disk: u64, name: &str) -> Res<()> {
-    let offers = srv.index()?;
-    let installed = records(disk)?;
-    let plan = tpk::plan(&offers, &installed, name).map_err(|e| e.0)?;
-    // Fetch and check everything before writing anything.
+/// Fetch the packages a plan names, each checked against the index and
+/// in full, and against /disk: a file there already must be the one the
+/// package replaces. Nothing is written.
+fn fetch_all(srv: &Server, disk: u64, plan: &[&Offer], installed: &[Record]) -> Res<Vec<Vec<u8>>> {
     let mut got = Vec::new();
-    for o in &plan {
+    for o in plan {
         let b = srv.get(&o.file)?;
         if b.len() as u64 != o.size || tpk::sha256(&b) != o.sha256 {
             return Err(format!("{}: not what the index says (size or SHA-256)", o.file));
@@ -295,41 +369,85 @@ fn install(srv: &Server, disk: u64, name: &str) -> Res<()> {
         if p.meta != o.meta {
             return Err(format!("{}: its metadata isn't the index's", o.file));
         }
+        let old = installed.iter().find(|r| r.meta.name == o.meta.name);
         for f in &p.files {
-            if exists(disk, f.path) {
+            let replaced = old.is_some_and(|r| r.files.iter().any(|(path, _)| path == f.path));
+            if !replaced && exists(disk, f.path) {
                 return Err(format!("{} {}: /disk/{} is there already", o.meta.name, o.meta.version, f.path));
             }
         }
         got.push(b);
     }
+    Ok(got)
+}
+
+/// Put one package on /disk, in place of `old` if it is an upgrade: its
+/// files as `.tpkg-new`, then its record (listing the old files it drops
+/// as `removing`), then each file renamed into place, then the dropped
+/// ones deleted. Returns its file count and bytes.
+fn apply(disk: u64, b: &[u8], explicit: bool, old: Option<&Record>, installed: &[Record]) -> Res<(usize, usize)> {
+    let p = tpk::read(b).map_err(|e| e.0)?;
+    let mut bytes = 0;
+    for f in &p.files {
+        mkdirs(disk, parent(f.path))?;
+        write_file(disk, &format!("{}{}", f.path, NEW), f.data)?;
+        bytes += f.data.len();
+    }
+    let files: Vec<(String, [u8; 32])> = p.files.iter().map(|f| (f.path.to_string(), f.sha256)).collect();
+    let removing = old.map_or(Vec::new(), |r| r.files.iter().filter(|(o, _)| !files.iter().any(|(n, _)| n == o)).map(|(o, _)| o.clone()).collect());
+    let r = Record { meta: p.meta.clone(), explicit, package_sha256: p.sha256, files, removing };
+    write_record(disk, &r)?;
+    for f in &p.files {
+        fs::rename(disk, &format!("{}{}", f.path, NEW), f.path).map_err(|e| fs_err(f.path, e))?;
+    }
+    if !r.removing.is_empty() {
+        let others: Vec<Record> = installed.iter().filter(|o| o.meta.name != r.meta.name).cloned().collect();
+        finish_removing(disk, &others, &r)?;
+    }
+    Ok((p.files.len(), bytes))
+}
+
+fn files(n: usize) -> &'static str {
+    if n == 1 { "file" } else { "files" }
+}
+
+fn install(srv: &Server, disk: u64, name: &str) -> Res<()> {
+    let offers = srv.index()?;
+    let installed = records(disk)?;
+    let plan = tpk::plan(&offers, &installed, name).map_err(|e| e.0)?;
+    let got = fetch_all(srv, disk, &plan, &installed)?;
     mkdirs(disk, RECORDS)?;
     for (o, b) in plan.iter().zip(&got) {
-        let p = tpk::read(b).map_err(|e| e.0)?;
-        let mut bytes = 0;
-        for f in &p.files {
-            mkdirs(disk, parent(f.path))?;
-            write_file(disk, &format!("{}{}", f.path, NEW), f.data)?;
-            bytes += f.data.len();
+        let explicit = o.meta.name == name;
+        let (n, bytes) = apply(disk, b, explicit, None, &installed)?;
+        let dep = if explicit { "" } else { " (a dependency)" };
+        println!("tpkg: installed {} {}{} ({} {}, {} bytes)", o.meta.name, o.meta.version, dep, n, files(n), bytes);
+    }
+    Ok(())
+}
+
+/// Upgrade `name`, or everything, to the newest versions the server has,
+/// installing what they newly need. An upgraded package keeps whether it
+/// was asked for or came as a dependency.
+fn upgrade(srv: &Server, disk: u64, name: Option<&str>) -> Res<()> {
+    let offers = srv.index()?;
+    let installed = records(disk)?;
+    let plan = tpk::plan_upgrade(&offers, &installed, name).map_err(|e| e.0)?;
+    if plan.is_empty() {
+        match name.and_then(|n| installed.iter().find(|r| r.meta.name == n)) {
+            Some(r) => println!("tpkg: {} {} is the newest the server has", r.meta.name, r.meta.version),
+            None => println!("tpkg: everything is up to date"),
         }
-        let r = Record {
-            meta: p.meta.clone(),
-            explicit: o.meta.name == name,
-            package_sha256: p.sha256,
-            files: p.files.iter().map(|f| (f.path.to_string(), f.sha256)).collect(),
-        };
-        write_file(disk, &format!("{}/{}", RECORDS, r.meta.name), r.text().as_bytes())?;
-        for f in &p.files {
-            fs::rename(disk, &format!("{}{}", f.path, NEW), f.path).map_err(|e| fs_err(f.path, e))?;
+        return Ok(());
+    }
+    let got = fetch_all(srv, disk, &plan, &installed)?;
+    for (o, b) in plan.iter().zip(&got) {
+        let old = installed.iter().find(|r| r.meta.name == o.meta.name);
+        let (n, bytes) = apply(disk, b, old.is_some_and(|r| r.explicit), old, &installed)?;
+        match old {
+            Some(r) => println!("tpkg: upgraded {} {} to {} ({} {}, {} bytes)", o.meta.name, r.meta.version, o.meta.version, n, files(n), bytes),
+            None => println!("tpkg: installed {} {} (a dependency) ({} {}, {} bytes)", o.meta.name, o.meta.version, n, files(n), bytes),
         }
-        println!(
-            "tpkg: installed {} {}{} ({} {}, {} bytes)",
-            r.meta.name,
-            r.meta.version,
-            if r.explicit { "" } else { " (a dependency)" },
-            p.files.len(),
-            if p.files.len() == 1 { "file" } else { "files" },
-            bytes
-        );
     }
     Ok(())
 }
@@ -342,7 +460,7 @@ fn remove(disk: u64, name: &str) -> Res<()> {
         return Err(format!("{} is needed by {}", name, needs.join(", ")));
     }
     delete_package(disk, r);
-    println!("tpkg: removed {} {} ({} {})", r.meta.name, r.meta.version, r.files.len(), if r.files.len() == 1 { "file" } else { "files" });
+    println!("tpkg: removed {} {} ({} {})", r.meta.name, r.meta.version, r.files.len(), files(r.files.len()));
     Ok(())
 }
 
@@ -402,6 +520,8 @@ fn run(args: &str) -> Res<()> {
     recover(disk)?;
     match words.as_slice() {
         ["install", name] => install(&server(root, url, ca)?, disk, name),
+        ["upgrade"] => upgrade(&server(root, url, ca)?, disk, None),
+        ["upgrade", name] => upgrade(&server(root, url, ca)?, disk, Some(name)),
         ["remove", name] => remove(disk, name),
         ["list"] => list(server(root, url, ca), disk),
         _ => Err(String::from(USAGE)),

@@ -271,13 +271,16 @@ fn records_round_trip() {
         explicit: false,
         package_sha256: [3; 32],
         files: vec![("bin/hello.kx".into(), [1; 32]), ("share/hello/greeting.txt".into(), [2; 32])],
+        removing: vec!["share/hello/old.txt".into()],
     };
+    assert!(r.text().ends_with("removing: share/hello/old.txt\n"));
     assert_eq!(Record::parse(&r.text()).unwrap(), r);
     assert!(Record::parse(&r.text().replace("bin/hello.kx", "../etc/init")).is_err());
+    assert!(Record::parse(&r.text().replace("share/hello/old.txt", "share/other/old.txt")).is_err());
 }
 
 fn record(text: &str) -> Record {
-    Record { meta: meta(text), explicit: true, package_sha256: [0; 32], files: vec![] }
+    Record { meta: meta(text), explicit: true, package_sha256: [0; 32], files: vec![], removing: vec![] }
 }
 
 fn names(p: &[&Offer]) -> Vec<String> {
@@ -314,4 +317,39 @@ fn planning() {
     let inst = [record("name: app\nversion: 1\ndescription: x\ndepends: lib\n"), record("name: lib\nversion: 2\ndescription: x\n")];
     assert_eq!(needed_by(&inst, "lib"), ["app"]);
     assert!(needed_by(&inst, "app").is_empty());
+}
+
+#[test]
+fn planning_upgrades() {
+    let offers = vec![
+        offer("name: app\nversion: 1\ndescription: x\ndepends: lib\n"),
+        offer("name: app\nversion: 2\ndescription: x\ndepends: lib (>= 2), extra\n"),
+        offer("name: lib\nversion: 1\ndescription: x\n"),
+        offer("name: lib\nversion: 2\ndescription: x\n"),
+        offer("name: lib\nversion: 3\ndescription: x\n"),
+        offer("name: extra\nversion: 1\ndescription: x\n"),
+        offer("name: same\nversion: 1\ndescription: x\n"),
+        offer("name: gone-up\nversion: 2\ndescription: x\ndepends: nowhere\n"),
+    ];
+    let have = [
+        record("name: app\nversion: 1\ndescription: x\ndepends: lib\n"),
+        record("name: lib\nversion: 1\ndescription: x\n"),
+        record("name: same\nversion: 1\ndescription: x\n"),
+    ];
+    // One package: what its new version needs comes first, an old
+    // dependency upgraded to the newest, a new one installed.
+    assert_eq!(names(&plan_upgrade(&offers, &have, Some("app")).unwrap()), ["lib-3", "extra-1", "app-2"]);
+    // Everything: each once.
+    assert_eq!(names(&plan_upgrade(&offers, &have, None).unwrap()), ["lib-3", "extra-1", "app-2"]);
+    // Only the dependency, if asked: app 1 needs no newer one.
+    assert_eq!(names(&plan_upgrade(&offers, &have, Some("lib")).unwrap()), ["lib-3"]);
+    // Nothing newer.
+    assert!(plan_upgrade(&offers, &have, Some("same")).unwrap().is_empty());
+    assert!(plan_upgrade(&offers, &have, Some("extra")).unwrap_err().0.contains("extra isn't installed"));
+    // A new version that needs what nobody offers.
+    let up = [record("name: gone-up\nversion: 1\ndescription: x\n")];
+    assert!(plan_upgrade(&offers, &up, None).unwrap_err().0.contains("gone-up needs nowhere"));
+    // Installing, a too-old dependency says to upgrade it.
+    let old = [record("name: lib\nversion: 1\ndescription: x\n")];
+    assert!(plan(&offers, &old, "app").unwrap_err().0.contains("tpkg upgrade lib first"));
 }

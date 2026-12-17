@@ -93,6 +93,7 @@ SUITE = [
     net.test_tcp,
     tpkg.test_tpkg_list,
     tpkg.test_tpkg_install,
+    tpkg.test_tpkg_upgrade,
     tpkg.test_tpkg_remove,
     tpkg.test_tpkg_install_all,
     net.test_fetch_http,

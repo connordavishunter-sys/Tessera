@@ -3,7 +3,9 @@ over HTTPS checked against the CA the build put in the image.
 
 The server serves a copy of the repository `make packages` built (demo,
 fonts, widgets and fetch), with two packages of the test's own: `greet`,
-which needs demo, and `broken`, whose bytes aren't what the index says."""
+which needs demo, and `broken`, whose bytes aren't what the index says.
+test_tpkg_upgrade adds greet 0.4 to it, which needs fonts too, drops a
+file and adds one."""
 
 import os
 import re
@@ -31,6 +33,16 @@ apps = ["Greet | greet | 7"]
 "bin/greet.kx" = "{root}/build/kx/hello.kx"
 "share/greet/notes/readme" = "{dir}/readme"
 """
+GREET2 = """name = "greet"
+version = "0.4"
+description = "Says hello, and the news (a test package)"
+depends = ["demo (>= 1.0)", "fonts (>= 1.0)"]
+apps = ["Greet | greet | 7"]
+
+[files]
+"bin/greet.kx" = "{root}/build/kx/hello.kx"
+"share/greet/news" = "{dir}/news"
+"""
 BROKEN = """name = "broken"
 version = "1.0"
 description = "Not what the index says (a test package)"
@@ -38,6 +50,17 @@ description = "Not what the index says (a test package)"
 [files]
 "share/broken/data" = "{dir}/readme"
 """
+
+
+def index(repo, st):
+    """Write the index, then change a byte of broken's data (the index
+    must be written from the package as it was)."""
+    path = os.path.join(repo, "packages", "broken-1.0.tpk")
+    open(path, "wb").write(st.tpkg_broken)
+    subprocess.run([SERVER, "index", "--repo", repo], check=True, capture_output=True)
+    b = bytearray(st.tpkg_broken)
+    b[-2] ^= 1
+    open(path, "wb").write(bytes(b))
 
 
 def server(st):
@@ -53,12 +76,9 @@ def server(st):
         with open(os.path.join(d, f"{name}.toml"), "w") as f:
             f.write(text.format(root=ROOT, dir=d))
         subprocess.run([SERVER, "build", "--repo", repo, os.path.join(d, f"{name}.toml")], check=True, capture_output=True)
-    subprocess.run([SERVER, "index", "--repo", repo], check=True, capture_output=True)
-    # After indexing: a byte of broken's data changed.
-    path = os.path.join(repo, "packages", "broken-1.0.tpk")
-    b = bytearray(open(path, "rb").read())
-    b[-2] ^= 1
-    open(path, "wb").write(bytes(b))
+    st.tpkg_broken = open(os.path.join(repo, "packages", "broken-1.0.tpk"), "rb").read()
+    index(repo, st)
+    st.tpkg_dir, st.tpkg_repo = d, repo
     p = subprocess.Popen([SERVER, "serve", "--repo", repo, "--state", STATE, "--port", "0"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     line = p.stdout.readline()
@@ -122,14 +142,64 @@ def test_tpkg_install(m, st):
     check("  demo " not in out.split("available:")[1] and "  greet " not in out.split("available:")[1], "installed ones not offered", out)
 
 
+def test_tpkg_upgrade(m, st):
+    """`tpkg upgrade`: nothing to do until the server has greet 0.4; then
+    `list` offers it, and upgrading greet installs fonts (which 0.4 needs)
+    first, puts 0.4's files in place of 0.3.1's, deletes the one it drops
+    (and its emptied directory), and keeps greet explicit. An upgrade
+    stopped before its record was written leaves a `.tpkg-new` file that
+    isn't what the record says, which the next run deletes; one stopped
+    after it leaves `removing` lines, whose files the next run deletes."""
+    check(tpkg(m, st, "upgrade") == "tpkg: everything is up to date\n", "nothing to upgrade")
+    check(tpkg(m, st, "upgrade greet") == "tpkg: greet 0.3.1 is the newest the server has\n", "greet is the newest")
+    check(tpkg(m, st, "upgrade nothing") == "tpkg: nothing isn't installed\n", "upgrade a package not installed")
+    # The server gets greet 0.4 (it reads its files for each request).
+    with open(os.path.join(st.tpkg_dir, "news"), "w") as f:
+        f.write("greet 0.4 is out\n")
+    with open(os.path.join(st.tpkg_dir, "greet2.toml"), "w") as f:
+        f.write(GREET2.format(root=ROOT, dir=st.tpkg_dir))
+    subprocess.run([SERVER, "build", "--repo", st.tpkg_repo, os.path.join(st.tpkg_dir, "greet2.toml")], check=True, capture_output=True)
+    index(st.tpkg_repo, st)
+    out = tpkg(m, st, "list")
+    check(f"  {'greet 0.4':<20} Says hello, and the news (a test package) (newer than the installed 0.3.1)\n" in out, "list offers 0.4", out)
+    out = tpkg(m, st, "upgrade")
+    check(re.fullmatch(r"tpkg: installed fonts 1\.0 \(a dependency\) \(1 file, \d+ bytes\)\n"
+                       r"tpkg: upgraded greet 0\.3\.1 to 0\.4 \(2 files, \d+ bytes\)\n", out), "tpkg upgrade", out)
+    check(m.run("cat /disk/share/greet/news") == "greet 0.4 is out\n", "0.4's new file")
+    out = m.run("ls /disk/share/greet")
+    check("notes" not in out and "news" in out, "0.3.1's file and its directory left", out)
+    out = m.run("cat /disk/var/tpkg/greet")
+    check("version: 0.4\n" in out and "installed: explicit\n" in out and "removing" not in out
+          and "share/greet/notes" not in out, "greet's record after the upgrade", out)
+    check("installed: dependency\n" in m.run("cat /disk/var/tpkg/fonts"), "fonts came as a dependency")
+    check(re.search(r"run: task \d+ 'greet' exited with 7\n", m.run("run greet exit 7")), "greet 0.4 runs")
+    check(tpkg(m, st, "upgrade") == "tpkg: everything is up to date\n", "up to date after")
+    # Stopped before the record: a new file that isn't the record's goes,
+    # as does a record written aside; the installed file stays.
+    m.run("echo not greet > /disk/bin/greet.kx.tpkg-new")
+    m.run("echo name: greet > /disk/var/tpkg/greet.tpkg-new")
+    tpkg(m, st, "list")
+    check("tpkg-new" not in m.run("ls /disk/bin") + m.run("ls /disk/var/tpkg"), "stray .tpkg-new files left")
+    check(re.search(r"run: task \d+ 'greet' exited with 7\n", m.run("run greet exit 7")), "greet after the recovery")
+    # Stopped after the record: its `removing` files are deleted.
+    m.run("mkdir /disk/share/greet/old")
+    m.run("echo stale > /disk/share/greet/old/file")
+    m.run("echo removing: share/greet/old/file >> /disk/var/tpkg/greet")
+    tpkg(m, st, "list")
+    out = m.run("ls /disk/share/greet")
+    check("old" not in out and "news" in out, "an upgrade's old file not deleted", out)
+    check("removing" not in m.run("cat /disk/var/tpkg/greet"), "the removing line stayed")
+
+
 def test_tpkg_remove(m, st):
     """`tpkg remove`: demo is refused while greet needs it; greet goes, its
-    files, directories and record with it; then demo can. A stop partway
+    files, directories and record with it; then fonts. A stop partway
     through an install is put right on the next run: a package whose
     files are all there (some still as .tpkg-new) is finished, one with a
     file missing is undone."""
     check(tpkg(m, st, "remove demo") == "tpkg: demo is needed by greet\n", "remove a dependency")
-    check(tpkg(m, st, "remove greet") == "tpkg: removed greet 0.3.1 (2 files)\n", "remove greet")
+    check(tpkg(m, st, "remove greet") == "tpkg: removed greet 0.4 (2 files)\n", "remove greet")
+    check(tpkg(m, st, "remove fonts") == "tpkg: removed fonts 1.0 (1 file)\n", "remove fonts")
     check("greet" not in m.run("ls /disk/bin") + m.run("ls /disk/share") + m.run("ls /disk/var/tpkg"), "greet left something")
     check(tpkg(m, st, "remove greet") == "tpkg: greet isn't installed\n", "remove it again")
     # A file left as .tpkg-new: finished.
