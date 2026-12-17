@@ -910,7 +910,8 @@ user/        user space, a crate per program
   ulib-disk/     what whole-disk drivers share: the GPT, the kiln partition, lent buffers,
                  the disk protocol
   toolkit/       GUI programs' window, present, event loop and fonts (drawing is lib/gfx)
-  build-support/ the build script every program shares: how it is linked (see below)
+  build-support/ the build script every program shares: how it is linked, and its permissions
+                 (Cargo.toml's [package.metadata.kiln]) as a .kx.manifest section
   pie.ld         linker script: static position-independent programs, a page per segment
   drivers/       the boot programs that drive devices
     console/     framebuffer + serial + PS/2 keyboard; font.rs, the 8x16 font (the kernel's too)
@@ -2240,22 +2241,30 @@ endpoints (see above).
 **KX, the kiln executable format.** User programs are in kiln's own format
 rather than ELF. A KX image carries a capability manifest: the
 handles a program asks for (by slot, service, protocol and rights), the
-endpoints it serves with their protocols' rule tables, and the devices it
-needs. The format is also deliberately small: one header, at most eight
+endpoints it serves with their protocols' rule tables, the devices it
+needs, and (since KX 1.1) the permissions it asks the shell for, each with
+a reason (`docs/apps.md`: network, documents, disk, start-programs, power,
+clock, random). The format is also deliberately small: one header, at most eight
 segments that never share a page and are read-only, read-execute or
 read-write (never writable and executable), one relocation kind so each
 task can load at its own address, and a SHA-256 of the whole file.
 
 The `kx` crate (`lib/kx`) defines the format and validates images; the
 kernel's loader uses the same code, which never panics and never
-allocates. With its `std` feature it also writes images, and `tools/kx`
+allocates. With its `host` feature it also writes images, and `tools/kx`
 converts the position-independent builds of the user programs with
 `elf2kx` and describes images with `kxinfo`. The kernel validates an image
 (hash included) each time it loads it, so a restart can't run a corrupted
 one, maps each segment with exactly its permission, and relocates it to a
-random base. The manifest is not used yet: the boot programs still get
-their handles from the kernel's boot manifest, the programs init starts
-from `/etc/init`, and their images carry an empty one.
+random base. The manifest's handle tables are not used yet: the boot
+programs still get their handles from the kernel's boot manifest, the
+programs init starts from `/etc/init`. A program asks for permissions in
+its `Cargo.toml`, under `[package.metadata.kiln]` (`permissions = [{ name =
+"network", reason = "..." }]`); `build-support` checks the list, encodes
+it, and links it in as a `.kx.manifest` section that isn't loaded (an ELF
+object it writes itself), and `elf2kx` copies it into the image. fetch and
+tpkg ask for theirs; `kxinfo` shows them. The shell doesn't act on them
+yet (`docs/apps.md`, step 3).
 
 `make kx-test` (part of `make test`) checks SHA-256 against the standard
 vectors, refuses a crafted image for each validation rule, fuzzes the

@@ -17,3 +17,9 @@ ulib-http.workspace = true
 
 [build-dependencies]
 build-support.workspace = true
+
+[package.metadata.kiln]
+permissions = [
+    { name = "network", reason = "to get the pages you ask for" },
+    { name = "random" },
+]

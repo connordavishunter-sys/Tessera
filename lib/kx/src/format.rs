@@ -1,9 +1,10 @@
 //! KX, the kiln executable format: the definition shared by the kernel's
 //! loader, `elf2kx` and `kxinfo`.
 //!
-//! A KX file is a 128-byte header, seven tables located by the header
-//! (segments, relocations, imports, exports, protocols, resources, strings),
-//! and page-aligned segment data. All integers are little-endian. The spec is
+//! A KX file is a 128-byte header, eight tables located by the header
+//! (segments, relocations, imports, exports, protocols, resources, strings,
+//! and since 1.1 the permissions the program asks for), and page-aligned
+//! segment data. All integers are little-endian. The spec is
 //! the "KX: the kiln executable format" document; this module is its
 //! executable form.
 //!
@@ -17,7 +18,7 @@
 
 pub const MAGIC: [u8; 8] = *b"\x7fKX\r\n\x1a\n\0";
 pub const MAJOR: u16 = 1;
-pub const MINOR: u16 = 0;
+pub const MINOR: u16 = 1;
 pub const ARCH_X86_64: u16 = 1;
 pub const HEADER_SIZE: usize = 128;
 pub const PAGE: u32 = 4096;
@@ -45,7 +46,10 @@ pub mod hdr {
     /// Seven (offset u32, count u32) pairs, in [`super::Table`] order.
     pub const TABLES: usize = 32;
     pub const STACK_PAGES: usize = 88;
-    pub const RESERVED: usize = 90;
+    /// Since 1.1 (reserved and zero in 1.0, so an empty table there): the
+    /// permission requests table's count (u16) and offset (u32).
+    pub const REQUESTS_COUNT: usize = 90;
+    pub const REQUESTS: usize = 92;
     pub const HASH: usize = 96;
 }
 
@@ -61,8 +65,11 @@ pub enum Table {
     Resources = 5,
     /// Its count is in bytes.
     Strings = 6,
+    /// Located by `hdr::REQUESTS_COUNT` and `hdr::REQUESTS`, not the pairs.
+    Requests = 7,
 }
 
+/// The tables the header's seven (offset, count) pairs locate.
 pub const TABLES: [Table; 7] =
     [Table::Segments, Table::Relocs, Table::Imports, Table::Exports, Table::Protocols, Table::Resources, Table::Strings];
 
@@ -77,6 +84,7 @@ impl Table {
             Table::Protocols => 0,
             Table::Resources => RESOURCE_SIZE,
             Table::Strings => 1,
+            Table::Requests => REQUEST_SIZE,
         }
     }
     pub const fn align(self) -> usize {
@@ -95,6 +103,7 @@ impl Table {
             Table::Protocols => "protocol",
             Table::Resources => "resource",
             Table::Strings => "string",
+            Table::Requests => "permission request",
         }
     }
 }
@@ -103,6 +112,7 @@ pub const SEGMENT_SIZE: usize = 16;
 pub const IMPORT_SIZE: usize = 16;
 pub const EXPORT_SIZE: usize = 12;
 pub const RESOURCE_SIZE: usize = 8;
+pub const REQUEST_SIZE: usize = 8;
 pub const PROTO_HEAD: usize = 12;
 pub const PROTO_LABEL: usize = 8;
 pub const PROTO_RULE: usize = 8;
@@ -121,6 +131,38 @@ pub const RES_IRQ: u8 = 1;
 pub const RES_IOPORTS: u8 = 2;
 pub const RES_FRAMEBUFFER: u8 = 3;
 pub const MAX_IRQ: u16 = 15;
+
+/// The permissions a program may ask for (`docs/apps.md`): a fixed list,
+/// the OS's, numbered from 1 in this order. `asked`: the shell asks the
+/// user before granting it (and the request must give a reason); the
+/// others are granted and only listed.
+pub struct Permission {
+    pub name: &'static str,
+    pub asked: bool,
+}
+
+pub const PERMISSIONS: [Permission; 7] = [
+    Permission { name: "network", asked: true },
+    Permission { name: "documents", asked: true },
+    Permission { name: "disk", asked: true },
+    Permission { name: "start-programs", asked: true },
+    Permission { name: "power", asked: true },
+    Permission { name: "clock", asked: false },
+    Permission { name: "random", asked: false },
+];
+
+/// Longest reason a request may give, in bytes.
+pub const MAX_REASON: usize = 80;
+
+/// Permission number `id` (1-based), if there is one.
+pub fn permission(id: u16) -> Option<&'static Permission> {
+    PERMISSIONS.get((id as usize).checked_sub(1)?)
+}
+
+/// The number of the permission called `name`.
+pub fn permission_id(name: &str) -> Option<u16> {
+    PERMISSIONS.iter().position(|p| p.name == name).map(|i| i as u16 + 1)
+}
 
 /// Rights a manifest may name: the generic ones in bits 0-5 and the
 /// protocol's own in bits 8-15 (as in `abi::R_*`).
@@ -157,7 +199,6 @@ pub enum Error {
     Arch,
     HeaderSize,
     Flags,
-    Reserved,
     // 3
     Hash,
     // 4
@@ -197,6 +238,8 @@ pub enum Error {
     ProtocolRule,
     DuplicateProtocol,
     UnknownProtocol,
+    Permission,
+    PermissionReason,
 }
 
 impl Error {
@@ -205,7 +248,7 @@ impl Error {
         use Error::*;
         match self {
             TooShort | TooLong | FileSize => 1,
-            Magic | Version | Arch | HeaderSize | Flags | Reserved => 2,
+            Magic | Version | Arch | HeaderSize | Flags => 2,
             Hash => 3,
             TableBounds(_) | TableAlign(_) | EmptyTableOffset(_) | Overlap => 4,
             SegmentCount | SegmentAlign | SegmentEmpty | SegmentOrder | SegmentPerm | SegmentFileSize
@@ -227,7 +270,8 @@ impl Error {
             Arch => "not an x86_64 image",
             HeaderSize => "header_size is not 128",
             Flags => "unknown flags",
-            Reserved => "reserved header bytes are not zero",
+            Permission => "a permission request names no permission, or repeats one (ids ascending)",
+            PermissionReason => "a permission request's reason is missing (for an asked one), too long or not UTF-8",
             Hash => "SHA-256 mismatch (corrupt or modified)",
             TableBounds(_) => "a table runs past the end of the file",
             TableAlign(_) => "a table is misaligned",
@@ -251,7 +295,7 @@ impl Error {
             Slot => "a handle slot is not 1 to 31",
             DuplicateSlot => "two manifest entries use one slot",
             ImportFlags => "unknown import flags",
-            EntryReserved => "reserved bytes in an export or resource are not zero",
+            EntryReserved => "reserved bytes in an export, resource or permission request are not zero",
             Rights => "undefined rights bits",
             ResourceKind => "unknown resource kind",
             ResourceValue => "a resource's values are invalid",
@@ -377,6 +421,24 @@ impl Resource {
     }
 }
 
+/// A permission the program asks for: its number in [`PERMISSIONS`] and
+/// the reason the shell shows. (u16 id, u16 reserved, reason.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub id: u16,
+    pub reason: Str,
+}
+
+impl Request {
+    fn read(b: &[u8], at: usize) -> Option<Request> {
+        Some(Request { id: u16_at(b, at)?, reason: Str::read(b, at + 4)? })
+    }
+    /// Its entry in [`PERMISSIONS`] (validated: there is one).
+    pub fn permission(&self) -> &'static Permission {
+        permission(self.id).expect("validated")
+    }
+}
+
 /// A protocol record: its head, then `nlabels` labels and `nrules` rules.
 #[derive(Clone, Copy, Debug)]
 pub struct Proto<'a> {
@@ -437,7 +499,7 @@ pub struct Kx<'a> {
     pub image_size: u32,
     pub entry: u32,
     pub stack_pages: u16,
-    tables: [(u32, u32); 7],
+    tables: [(u32, u32); 8],
 }
 
 impl<'a> Kx<'a> {
@@ -469,6 +531,10 @@ impl<'a> Kx<'a> {
     pub fn resources(&self) -> impl Iterator<Item = Resource> + '_ {
         (0..self.count(Table::Resources))
             .map(|i| Resource::read(self.bytes, self.at(Table::Resources, i)).expect("validated"))
+    }
+    /// The permissions it asks for, in their numbers' order.
+    pub fn requests(&self) -> impl Iterator<Item = Request> + '_ {
+        (0..self.count(Table::Requests)).map(|i| Request::read(self.bytes, self.at(Table::Requests, i)).expect("validated"))
     }
     pub fn protocols(&self) -> Protocols<'a> {
         let (off, n) = self.tables[Table::Protocols as usize];
@@ -584,9 +650,6 @@ pub fn validate(b: &[u8]) -> Result<Kx<'_>, Error> {
     if r32(hdr::FLAGS)? != 0 {
         return Err(Flags);
     }
-    if b[hdr::RESERVED..hdr::HASH].iter().any(|&x| x != 0) {
-        return Err(Reserved);
-    }
 
     // 3. Hash.
     if hash_image(b) != b[hdr::HASH..hdr::HASH + 32] {
@@ -594,15 +657,18 @@ pub fn validate(b: &[u8]) -> Result<Kx<'_>, Error> {
     }
 
     // 4. Tables: in bounds, aligned, and (with segment data) disjoint.
-    let mut tables = [(0u32, 0u32); 7];
+    let mut tables = [(0u32, 0u32); 8];
     // Byte ranges claimed so far: the header, each table, each segment's data.
-    let mut ranges = [(0u64, 0u64); 1 + 7 + MAX_SEGMENTS];
+    let mut ranges = [(0u64, 0u64); 1 + 8 + MAX_SEGMENTS];
     let mut nranges = 0;
     ranges[0] = (0, HEADER_SIZE as u64);
     nranges += 1;
-    for t in TABLES {
-        let off = r32(hdr::TABLES + t as usize * 8)?;
-        let count = r32(hdr::TABLES + t as usize * 8 + 4)?;
+    for t in TABLES.into_iter().chain([Table::Requests]) {
+        let (off, count) = if t == Table::Requests {
+            (r32(hdr::REQUESTS)?, r16(hdr::REQUESTS_COUNT)? as u32)
+        } else {
+            (r32(hdr::TABLES + t as usize * 8)?, r32(hdr::TABLES + t as usize * 8 + 4)?)
+        };
         tables[t as usize] = (off, count);
         if count == 0 {
             if off != 0 {
@@ -777,6 +843,21 @@ pub fn validate(b: &[u8]) -> Result<Kx<'_>, Error> {
         };
         if !ok {
             return Err(ResourceValue);
+        }
+    }
+    let mut last = 0;
+    for (i, q) in kx.requests().enumerate() {
+        if b[kx.at(Table::Requests, i) + 2..kx.at(Table::Requests, i) + 4] != [0; 2] {
+            return Err(EntryReserved);
+        }
+        let Some(p) = permission(q.id) else { return Err(Permission) };
+        if q.id <= last {
+            return Err(Permission);
+        }
+        last = q.id;
+        let reason = str_in(strings, q.reason).ok_or(PermissionReason)?;
+        if reason.len() > MAX_REASON || (p.asked && reason.is_empty()) {
+            return Err(PermissionReason);
         }
     }
     Ok(kx)

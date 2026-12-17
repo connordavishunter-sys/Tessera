@@ -2,8 +2,9 @@
 //!
 //!   elf2kx <program.elf> -o <program.kx> [--stack PAGES] [--no-manifest]
 //!
-//! The manifest comes from the program's `.kx.manifest` section; without
-//! one, conversion fails unless `--no-manifest` is given. The result is
+//! The manifest comes from the program's `.kx.manifest` section (which
+//! build-support makes from `[package.metadata.kiln]` in its Cargo.toml);
+//! without one, conversion fails unless `--no-manifest` is given. The result is
 //! validated exactly as the kernel will validate it.
 
 use std::process::exit;
