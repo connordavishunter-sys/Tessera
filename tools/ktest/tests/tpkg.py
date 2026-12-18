@@ -117,6 +117,7 @@ def test_tpkg_list(m, st):
             "  broken 1.0           Not what the index says (a test package)\n"
             "  demo 1.0             A display client: a picture in a window, still or animated\n"
             "  fetch 1.0            Get a web page over HTTP or HTTPS\n"
+            "                         fetch asks for: network\n"
             "  fonts 1.0            The toolkit's sample scene: text at several sizes, a button, a field\n"
             "  greet 0.3.1          Says hello (a test package)\n"
             "  widgets 1.0          The toolkit's widgets in a guest book: fields, buttons, labels\n")
@@ -208,8 +209,32 @@ def test_tpkg_remove(m, st):
     files are all there (some still as .tpkg-new) is finished, one with a
     file missing is undone."""
     check(tpkg(m, st, "remove demo") == "tpkg: demo is needed by greet\n", "remove a dependency")
+    # What the shell keeps for an app: its grants and its data folder.
+    m.run("mkdir /disk/var/grants")
+    m.run("echo greet network > /disk/var/grants/greet")
+    m.run("mkdir /disk/var/apps")
+    for d in ("greet", "fonts"):
+        m.run(f"mkdir /disk/var/apps/{d}")
+        m.run(f"mkdir /disk/var/apps/{d}/sub")
+        m.run(f"echo saved > /disk/var/apps/{d}/sub/note")
+    out = m.run("perms")
+    check("greet:\n  greet may use network\n" in out, "perms lists the grant", out)
+    check("greet:" in m.run("perms greet") and "usage" in m.run("perms greet frob"), "perms greet")
+    check("isn't a permission" in m.run("perms greet revoke teleport"), "perms revoke teleport")
+    check("wasn't allowed disk" in m.run("perms greet revoke disk"), "perms revoke disk")
+    out = m.run("perms greet revoke network")
+    check("took back network from greet" in out, "perms revoke", out)
+    check("allowed nothing" in m.run("perms greet"), "the grant is gone", m.run("perms greet"))
+    m.run("echo greet network > /disk/var/grants/greet")
     check(tpkg(m, st, "remove greet") == "tpkg: removed greet 0.4 (2 files)\n", "remove greet")
-    check(tpkg(m, st, "remove fonts") == "tpkg: removed fonts 1.0 (1 file)\n", "remove fonts")
+    out = m.run("ls /disk/var/grants") + m.run("ls /disk/var/apps")
+    check("greet" not in out and "fonts" in out, "remove greet took its grants and data", out)
+    out = tpkg(m, st, "remove --keep-data fonts")
+    check(out == "tpkg: removed fonts 1.0 (1 file)\ntpkg: kept its data in /disk/var/apps/fonts\n", "remove fonts", out)
+    check("sub" in m.run("ls /disk/var/apps/fonts"), "fonts' data kept")
+    m.run("rm /disk/var/apps/fonts/sub/note")
+    m.run("rm /disk/var/apps/fonts/sub")
+    m.run("rm /disk/var/apps/fonts")
     check("greet" not in m.run("ls /disk/bin") + m.run("ls /disk/share") + m.run("ls /disk/var/tpkg"), "greet left something")
     check(tpkg(m, st, "remove greet") == "tpkg: greet isn't installed\n", "remove it again")
     # A file left as .tpkg-new: finished.

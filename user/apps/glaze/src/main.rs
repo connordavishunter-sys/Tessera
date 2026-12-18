@@ -123,6 +123,7 @@ fn run(cmdline: &str) {
             let line = ulib::alloc::format!("+net {}+fs +diskfs tpkg {}", rng, cmdline["tpkg".len()..].trim());
             spawn_cmd(&line, Mode::Run, Opts { flags: 0, mem_pages: 0 });
         }
+        "perms" => perms(parts),
         "jobs" => jobs(),
         "wait" => match parts.next().and_then(|s| s.parse().ok()) {
             Some(j) => wait_job(j, parts.next().and_then(|s| s.parse().ok()).unwrap_or(TIMEOUT_NEVER)),
@@ -266,7 +267,8 @@ fn help() {
     println!("                  its self-test, or crash it (QEMU -device virtio-rng-pci)");
     println!("  net [resolve <name> | connect <host> <port> | crash]  the network: the card, the");
     println!("                  address DHCP gave, DNS; a name's addresses; reach a TCP port");
-    println!("  tpkg install <package> | upgrade [<package>] | remove <package> | list  packages, on /disk (server/FORMAT.md)");
+    println!("  tpkg install <package> | upgrade [<package>] | remove [--keep-data] <package> | list  packages, on /disk (server/FORMAT.md)");
+    println!("  perms [<package> [revoke <permission>|all]]  what installed apps were allowed; take it back");
     println!("  fetch [--ca <file>] [-o <file>] <url>  get a web page (tpkg install fetch, then run +net fetch <url>)");
     println!("  time [<when>]   the time now, or the date of <when>: seconds since 1970 (any i64)");
     println!("                  or YEAR[-MONTH[-DAY]] [HH:MM[:SS]] [BC|AD], which it shows as seconds");

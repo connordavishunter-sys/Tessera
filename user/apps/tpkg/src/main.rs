@@ -3,7 +3,7 @@
 //! ```text
 //! tpkg [--server <url>] [--ca <file>] install <package>
 //! tpkg [--server <url>] [--ca <file>] upgrade [<package>]
-//! tpkg remove <package>
+//! tpkg remove [--keep-data] <package>
 //! tpkg [--server <url>] [--ca <file>] list
 //! ```
 //!
@@ -37,9 +37,13 @@ use ulib_http::{Res, Roots, arg_handle, get, parse_url, tls_config};
 
 ulib::entry!(main);
 
-const USAGE: &str = "usage: tpkg [--server <url>] [--ca <file>] install <package> | upgrade [<package>] | remove <package> | list";
+const USAGE: &str = "usage: tpkg [--server <url>] [--ca <file>] install <package> | upgrade [<package>] | remove [--keep-data] <package> | list";
 const CONF: &str = "etc/tpkg.conf";
 const RECORDS: &str = "var/tpkg";
+/// What the shell keeps for a package: the permissions it was allowed and
+/// its own data folder.
+const GRANTS: &str = "var/grants";
+const APP_DATA: &str = "var/apps";
 const NEW: &str = ".tpkg-new";
 /// What one WRITE_MEM moves at most.
 const CHUNK: usize = 256 * 1024;
@@ -481,7 +485,20 @@ fn upgrade(srv: &Server, disk: u64, name: Option<&str>) -> Res<()> {
     Ok(())
 }
 
-fn remove(disk: u64, name: &str) -> Res<()> {
+/// Delete `path` and all below it (a directory's entries first).
+fn remove_tree(disk: u64, path: &str) {
+    for (name, kind) in list_dir(disk, path) {
+        let child = format!("{}/{}", path, name);
+        if kind == abi::fs::KIND_DIR {
+            remove_tree(disk, &child);
+        } else {
+            let _ = fs::unlink(disk, &child);
+        }
+    }
+    let _ = fs::unlink(disk, path);
+}
+
+fn remove(disk: u64, name: &str, keep_data: bool) -> Res<()> {
     let installed = records(disk)?;
     let r = installed.iter().find(|r| r.meta.name == name).ok_or_else(|| format!("{} isn't installed", name))?;
     let needs = tpk::needed_by(&installed, name);
@@ -489,7 +506,17 @@ fn remove(disk: u64, name: &str) -> Res<()> {
         return Err(format!("{} is needed by {}", name, needs.join(", ")));
     }
     delete_package(disk, r);
+    // Its grants (the next install asks again) and, unless kept, its data.
+    let _ = fs::unlink(disk, &format!("{}/{}", GRANTS, name));
+    let data = format!("{}/{}", APP_DATA, name);
+    let had_data = exists(disk, &data);
+    if had_data && !keep_data {
+        remove_tree(disk, &data);
+    }
     println!("tpkg: removed {} {} ({} {})", r.meta.name, r.meta.version, r.files.len(), files(r.files.len()));
+    if had_data && keep_data {
+        println!("tpkg: kept its data in /disk/{}", data);
+    }
     Ok(())
 }
 
@@ -523,6 +550,9 @@ fn list(srv: Res<Server>, disk: u64) -> Res<()> {
         };
         let v = format!("{} {}", best.meta.name, best.meta.version);
         println!("  {:<20} {}{}", v, best.meta.description, note);
+        for a in &best.asks {
+            println!("  {:<20}   {} asks for: {}", "", a.program, a.permissions.join(", "));
+        }
         any = true;
     }
     if !any {
@@ -551,7 +581,8 @@ fn run(args: &str) -> Res<()> {
         ["install", name] => install(&server(root, url, ca)?, disk, name),
         ["upgrade"] => upgrade(&server(root, url, ca)?, disk, None),
         ["upgrade", name] => upgrade(&server(root, url, ca)?, disk, Some(name)),
-        ["remove", name] => remove(disk, name),
+        ["remove", name] => remove(disk, name, false),
+        ["remove", "--keep-data", name] | ["remove", name, "--keep-data"] => remove(disk, name, true),
         ["list"] => list(server(root, url, ca), disk),
         _ => Err(String::from(USAGE)),
     }

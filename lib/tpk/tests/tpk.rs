@@ -247,7 +247,18 @@ fn versions() {
 
 fn offer(text: &str) -> Offer {
     let meta = meta(text);
-    Offer { file: format!("packages/{}", meta.file_name()), meta, size: 10, sha256: [7; 32] }
+    Offer { file: format!("packages/{}", meta.file_name()), meta, size: 10, sha256: [7; 32], asks: vec![] }
+}
+
+#[test]
+fn index_carries_what_programs_ask_for() {
+    let mut o = offer("name: a\nversion: 1\ndescription: A\n");
+    o.asks = vec![Ask { program: "a".into(), permissions: vec!["network".into(), "documents".into()] }];
+    let text = write_index(&[o.clone()]);
+    assert!(text.contains("asks: a: network, documents\n"));
+    assert_eq!(read_index(&text).unwrap(), vec![o]);
+    assert!(read_index(&text.replace("documents", "teleport")).is_err());
+    assert!(read_index(&text.replace("asks: a:", "asks: ")).is_err());
 }
 
 #[test]

@@ -250,7 +250,7 @@ Each step leaves `make test` passing.
    the missing internet in it. Tests: a package app asking for network,
    allowed (started, and not asked again), refused (not started, asked
    again next time), asked again after an upgrade that wants more.
-4. **tpkg and glaze** (*partly done*: `run`/`start` print `<prog> asks for <permission> (not given)` for what a program asks for and wasn't given, by `+net`, `+diskfs`, `+acpi` and `-s`, and still start it; `tpkg install` prints `<prog> asks for: ...` and `upgrade` `now also asks for: ...` before writing anything. Still to do: the index, `remove`, `perms`): install and upgrade print requests, the index
+4. **tpkg and glaze** (*done*: `run`/`start` print `<prog> asks for <permission> (not given)` for what a program asks for and wasn't given, by `+net`, `+diskfs`, `+acpi` and `-s`, and still start it; `tpkg install` prints `<prog> asks for: ...` and `upgrade` `now also asks for: ...` before writing anything; the index carries them as `asks: <program>: <permissions>` lines, written by `tpkg-server index`, and `tpkg list` shows them under each available package; `tpkg remove` deletes `/disk/var/grants/<package>` and `/disk/var/apps/<package>/`, the latter kept by `--keep-data`; glaze's `perms [<package> [revoke <permission>|all]]` lists the grants and takes them back): install and upgrade print requests, the index
    carries them, `remove` clears grants and data, the `perms` command, and
    `run`'s note.
 5. **App entries**: `KIND_APP`, the 1.1 format, the checks, the recipes'
