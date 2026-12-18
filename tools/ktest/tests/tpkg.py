@@ -218,6 +218,14 @@ def test_tpkg_install_all(m, st):
     fetch. glaze runs a program from /disk/bin when it's there."""
     for name in PACKAGES:
         out = tpkg(m, st, f"install {name}", timeout=120)
-        check(re.fullmatch(rf"tpkg: installed {name} 1\.0 \(1 file, \d+ bytes\)\n", out), f"tpkg install {name}", out)
+        # fetch asks for the network (its KX manifest), and install says so.
+        asks = "tpkg: fetch asks for: network\n" if name == "fetch" else ""
+        check(re.fullmatch(rf"{asks}tpkg: installed {name} 1\.0 \(1 file, \d+ bytes\)\n", out), f"tpkg install {name}", out)
     out = m.run("ls /disk/bin")
     check(all(f"{p}.kx" in out for p in PACKAGES), "ls /disk/bin", out)
+    # run says what a program asks for that it wasn't given, and starts it
+    # anyway; nothing is said when the handle is given.
+    out = m.run("run fetch")
+    check("run: fetch asks for network (not given)\n" in out, "run fetch without +net", out)
+    out = m.run("run +net +fs fetch")
+    check("asks for" not in out, "run fetch with +net", out)

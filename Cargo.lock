@@ -271,6 +271,7 @@ dependencies = [
  "build-support",
  "calendar",
  "hw",
+ "kx",
  "ulib",
 ]
 
@@ -769,6 +770,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "build-support",
+ "kx",
  "rustls",
  "tpk",
  "ulib",

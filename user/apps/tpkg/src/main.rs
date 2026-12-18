@@ -387,6 +387,7 @@ fn fetch_all(srv: &Server, disk: u64, plan: &[&Offer], installed: &[Record]) -> 
 /// ones deleted. Returns its file count and bytes.
 fn apply(disk: u64, b: &[u8], explicit: bool, old: Option<&Record>, installed: &[Record]) -> Res<(usize, usize)> {
     let p = tpk::read(b).map_err(|e| e.0)?;
+    report_requests(disk, &p, old.is_some());
     let mut bytes = 0;
     for f in &p.files {
         mkdirs(disk, parent(f.path))?;
@@ -405,6 +406,34 @@ fn apply(disk: u64, b: &[u8], explicit: bool, old: Option<&Record>, installed: &
         finish_removing(disk, &others, &r)?;
     }
     Ok((p.files.len(), bytes))
+}
+
+/// The permissions a KX image asks for that the user is asked about, as
+/// names (none if it isn't a valid image).
+fn asked(image: &[u8]) -> Vec<&'static str> {
+    match kx::validate(image) {
+        Ok(k) => k.requests().map(|r| r.permission()).filter(|p| p.asked).map(|p| p.name).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Say what the package's programs ask for (`docs/apps.md`), before any
+/// of it is written: on an install, all of it; on an upgrade, only what
+/// the installed version of the program didn't ask for.
+fn report_requests(disk: u64, p: &tpk::Package, upgrade: bool) {
+    for f in p.files.iter().filter(|f| f.path.ends_with(".kx")) {
+        let mut now = asked(f.data);
+        if upgrade {
+            let before = read_file(disk, f.path).map(|b| asked(&b)).unwrap_or_default();
+            now.retain(|n| !before.contains(n));
+        }
+        if now.is_empty() {
+            continue;
+        }
+        let prog = f.path.rsplit('/').next().and_then(|n| n.strip_suffix(".kx")).unwrap_or(f.path);
+        let lead = if upgrade { "now also asks for" } else { "asks for" };
+        println!("tpkg: {} {}: {}", prog, lead, now.join(", "));
+    }
 }
 
 fn files(n: usize) -> &'static str {

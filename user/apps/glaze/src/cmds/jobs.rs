@@ -96,6 +96,8 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
         Mode::Serve(..) => "serve",
     };
     let mut extra = [0u32; SPAWN_HANDLES - 3];
+    // What each `+h` was called, to tell which permissions were given.
+    let mut extra_names = [""; SPAWN_HANDLES - 3];
     let mut n_extra = 0;
     while let Some(r) = rest.strip_prefix('+') {
         let (slot, more) = r.split_once(' ').unwrap_or((r, ""));
@@ -108,6 +110,7 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
             return;
         }
         extra[n_extra] = h;
+        extra_names[n_extra] = slot;
         n_extra += 1;
         rest = more.trim_start();
     }
@@ -148,6 +151,7 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
         Ok(n) => n,
         Err(e) => return println!("{}: {}: {}", cmd, prog, err_name(e)),
     };
+    note_requests(cmd, name, &buf[..len], &extra_names[..n_extra], opts.flags);
     let (svc, mut ep, mut client) = (if let Mode::Serve(n, _) = mode { n } else { name }, 0, 0);
     if let Mode::Serve(sname, proto) = mode {
         let Some(p) = protocol_index(proto) else {
@@ -227,6 +231,33 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
     job.name[..n].copy_from_slice(&svc.as_bytes()[..n]);
     jobs_table()[j] = job;
     println!("{}: job {}: task {} '{}'", cmd, j + 1, hi.object, svc);
+}
+
+/// Whether permission `name` (`kx::PERMISSIONS`) was given: the handle the
+/// permission means, as glaze names it (`docs/apps.md`), or for
+/// start-programs the `-s` option.
+fn permission_given(name: &str, given: &[&str], flags: u64) -> bool {
+    let has = |n: &str| given.contains(&n);
+    match name {
+        "network" => has("net"),
+        "documents" | "disk" => has("diskfs"),
+        "power" => has("acpi"),
+        "start-programs" => flags & SPAWN_MAY_SPAWN != 0,
+        _ => true, // clock and random are only listed
+    }
+}
+
+/// Say which of the permissions a program asks for it was not given. It
+/// starts anyway: you are the operator, and what it lacks it has no way to
+/// reach, so this is only so a failure later has an explanation.
+fn note_requests(cmd: &str, name: &str, image: &[u8], given: &[&str], flags: u64) {
+    let Ok(k) = kx::validate(image) else { return }; // spawn says why
+    for r in k.requests() {
+        let p = r.permission();
+        if p.asked && !permission_given(p.name, given, flags) {
+            println!("{}: {} asks for {} (not given)", cmd, name, p.name);
+        }
+    }
 }
 
 pub(crate) fn report_end(cmd: &str, name: &str, tid: u64, status: u64) {

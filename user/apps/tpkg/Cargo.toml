@@ -15,6 +15,7 @@ abi.workspace = true
 ulib.workspace = true
 ulib-http.workspace = true
 tpk.workspace = true
+kx.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 
 [build-dependencies]
