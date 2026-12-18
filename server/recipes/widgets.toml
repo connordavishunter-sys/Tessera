@@ -1,6 +1,6 @@
 # The toolkit's widgets: a guest book.
 name = "widgets"
-version = "1.0"
+version = "1.1"
 description = "The toolkit's widgets in a guest book: fields, buttons, labels"
 apps = ["Widgets | widgets | 240 140"]
 
