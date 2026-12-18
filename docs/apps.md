@@ -244,7 +244,7 @@ Each step leaves `make test` passing.
    programs glaze starts with `+h`, and `permission(name)` (the handle for
    network, documents, disk, power, clock, random). demo, term, fonts and
    widgets use them. `files` is untested: no package app has a `share/` yet.
-3. **Grants and the prompt**: the grants file, the prompt surface (with a
+3. **Grants and the prompt** (*done*, but for icons: the popup shows the app's title; `gfx::prompt`, checked pixel for pixel by `gfxref prompt`; the grants are `/disk/var/grants/<package>`; image apps are trusted, and the terminal asks for network, /disk, start-programs, clock and random in its manifest and passes the handles to its glaze under glaze's names; handles an app can't hand on have `GRANT` stripped; a dismissed prompt counts as Don't start; `-s` in /etc/apps is gone, start-programs comes from the manifest): the grants file, the prompt surface (with a
    `gfxref prompt` reference for the GUI test), Allow and Don't start, image
    apps trusted. The terminal gets net, `/disk` and the rest, which fixes
    the missing internet in it. Tests: a package app asking for network,

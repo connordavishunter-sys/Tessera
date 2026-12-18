@@ -14,6 +14,7 @@ bench = false
 abi.workspace = true
 ulib.workspace = true
 tpk.workspace = true
+kx.workspace = true
 toolkit.workspace = true
 
 [build-dependencies]

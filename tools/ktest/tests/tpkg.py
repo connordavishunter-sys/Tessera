@@ -43,6 +43,16 @@ apps = ["Greet | greet | 7"]
 "bin/greet.kx" = "{root}/build/kx/hello.kx"
 "share/greet/news" = "{dir}/news"
 """
+# A package whose program asks for the network (fetch's image does): the
+# shell must ask before it starts.
+NETAPP = """name = "netapp"
+version = "1.0"
+description = "Asks for the network (a test package)"
+apps = ["Netapp | netapp | x"]
+
+[files]
+"bin/netapp.kx" = "{root}/build/kx/fetch.kx"
+"""
 BROKEN = """name = "broken"
 version = "1.0"
 description = "Not what the index says (a test package)"
@@ -229,3 +239,13 @@ def test_tpkg_install_all(m, st):
     check("run: fetch asks for network (not given)\n" in out, "run fetch without +net", out)
     out = m.run("run +net +fs fetch")
     check("asks for" not in out, "run fetch with +net", out)
+
+
+def add_netapp(st):
+    """Put netapp on the server (a test that wants it asks; the tests that
+    list what is available don't see it before)."""
+    toml = os.path.join(st.tpkg_dir, "netapp.toml")
+    with open(toml, "w") as f:
+        f.write(NETAPP.format(root=ROOT))
+    subprocess.run([SERVER, "build", "--repo", st.tpkg_repo, toml], check=True, capture_output=True)
+    index(st.tpkg_repo, st)

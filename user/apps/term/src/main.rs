@@ -208,7 +208,14 @@ fn start_glaze(console: u64, root: u64, disp: u64) -> Result<u64, u64> {
     let image = read_file(root, "bin/glaze.kx")?;
     let mut a = spawn_args(&image, "glaze", b"");
     a.flags |= SPAWN_RESTART | SPAWN_MAY_SPAWN; // may spawn if I may
-    let given = [(0, "self"), (console, "console"), (root, "fs"), (disp, "display")];
+    let mut given = vec![(0, "self"), (console, "console"), (root, "fs"), (disp, "display")];
+    // What I was given, under glaze's names for it: the network, /disk,
+    // the entropy driver and the time service.
+    for (perm, name) in [("network", "net"), ("disk", "diskfs"), ("random", "rng"), ("clock", "time")] {
+        if let Some(h) = permission(perm) {
+            given.push((h, name));
+        }
+    }
     for (k, (h, name)) in given.into_iter().enumerate() {
         a.handles[k] = h as u32;
         a.names[k] = handle_name(name);

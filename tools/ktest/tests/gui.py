@@ -12,6 +12,7 @@ from ktest.qemu import hmp, qmp, screendump
 from ktest.screen import check_screen, read_screen
 from ktest.shell import since
 from ktest.tests.drivers import sendkeys
+from ktest.tests.tpkg import add_netapp, tpkg
 
 INFO = (r"display: (?P<on>on|off), (?P<w>\d+)x(?P<h>\d+), pointer at (?P<x>\d+),(?P<y>\d+); (?P<surfaces>\d+) surfaces, focus (?P<focus>\d+); "
         r"(?P<frames>\d+) frames drawn \((?P<composed>\d+) with clients' damage\), "
@@ -868,8 +869,8 @@ def type_text(st, text):
 
 
 def test_terminal(m, st):
-    """The terminal, `term`, started from its desktop icon (`-s` in
-    /etc/apps: it may start programs). It runs a glaze of its own whose
+    """The terminal, `term`, started from its desktop icon (it is in the
+    image, so the shell trusts it: no prompt, and it may start programs). It runs a glaze of its own whose
     console is the terminal's window: the banner and prompt, then what is
     typed in the window (echoed by glaze, through the same keymap as the
     USB keyboard's) and what its commands print, here `cat etc/apps` from
@@ -1078,3 +1079,84 @@ def test_widgets(m, st):
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the widgets")
+
+
+def test_permissions(m, st):
+    """The permission prompt: `netapp`, an installed package's app whose
+    manifest asks for the network, is started from the start menu. The
+    shell asks first: a popup as the host draws it (what it asks for, its
+    reason, "random" in small type, Allow and Don't start). Don't start
+    leaves it not started and saves nothing, so the prompt comes back;
+    Allow saves the grant (`/disk/var/grants/netapp`), starts it, and the
+    next start is without a prompt."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        at(w - 1, h - 1)
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    add_netapp(st)
+    out = tpkg(m, st, "install netapp")
+    check("tpkg: netapp asks for: network\n" in out, "tpkg says what it asks for", out)
+    apps = ("Terminal", "Demo", "Fonts", "Netapp", "Widgets")  # the packages by name
+    at(w - 1, h - 1)
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time +diskfs +net +rng shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(apps)} apps\n", 10)
+    time.sleep(0.5)
+    menu_h = 2 * MENU_PAD + (len(apps) + 1) * ITEM_H + MENU_SEP
+    menu_y = h - BAR_H - menu_h - 4
+    netapp = (BAR_PAD + MENU_W // 2, menu_y + MENU_PAD + apps.index("Netapp") * ITEM_H + ITEM_H // 2)
+
+    def start_netapp():
+        """Open the menu, click Netapp's line; the prompt's geometry."""
+        expect_after(lambda: click(START_X, h - BAR_H // 2), r"shell: menu open\n")
+        time.sleep(0.2)
+        return expect_after(lambda: click(*netapp), r"shell: menu closed\n", r"shell: Netapp asks for: network\n",
+                            r"shell: prompt at (\d+),(\d+) (\d+)x(\d+): allow (\d+),(\d+),(\d+),(\d+) deny (\d+),(\d+),(\d+),(\d+)\n")[2]
+
+    f = start_netapp()
+    x, y, pw, ph = (int(f[i]) for i in range(1, 5))
+    allow, deny = [tuple(int(f[i]) for i in range(a, a + 4)) for a in (5, 9)]
+    time.sleep(0.3)
+    rw, rh, ref = gfxref("prompt", "-", "Netapp", "Also uses: random", "Use the network=to get the pages you ask for")
+    check((rw, rh) == (pw, ph), "the reference as large as the popup", (rw, rh, pw, ph))
+    compare_at(st, x, y, rw, rh, ref, "the permission prompt")
+    mid = lambda r: ((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+    # Don't start: nothing is started or saved.
+    expect_after(lambda: click(*mid(deny)), r"shell: Netapp not started\n")
+    check("no such" in m.run("ls /disk/var/grants/netapp").lower() or "E_" in m.run("ls /disk/var/grants/netapp"), "nothing saved", m.run("ls /disk/var/grants"))
+    # The prompt comes back; Allow saves and starts.
+    start_netapp()
+    time.sleep(0.3)
+    expect_after(lambda: click(*mid(allow)), r"shell: Netapp allowed: network\n", r"shell: started Netapp\n")
+    check(m.run("cat /disk/var/grants/netapp") == "netapp network\n", "the grant", m.run("cat /disk/var/grants/netapp"))
+    time.sleep(0.5)
+    # Allowed: the next start has no prompt.
+    expect_after(lambda: click(START_X, h - BAR_H // 2), r"shell: menu open\n")
+    time.sleep(0.2)
+    start = len(m.text())
+    click(*netapp)
+    since(m, start, r"shell: started Netapp\n", 5)
+    check("asks for" not in m.text()[start:], "no prompt the second time", m.text()[start:])
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    m.run("rm /disk/var/grants/netapp")
+    out = tpkg(m, st, "remove netapp")
+    check("removed netapp" in out, "remove netapp", out)
+    check(m.run("display off") == "display: off\n", "display off")

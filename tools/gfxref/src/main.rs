@@ -15,6 +15,10 @@
 //! desktop. `gfxref <out.ppm> desktop <w> <h> [<selected>|-] <app>...`:
 //! the desktop with an icon for each app.
 //!
+//! `gfxref <out.ppm> prompt <allow|deny|-> <title> <small|-> [<what>=<reason>...]`:
+//! the permission prompt, with the button under the pointer, the app's
+//! title, the small line (`-`: none) and what it asks for.
+//!
 //! `gfxref <out.ppm> term <clay|ember> <focused|-> <cols> <rows> <file>`:
 //! the terminal's grid (not the space around it) after the bytes in
 //! `file` were written to it.
@@ -29,7 +33,7 @@
 //! area (`<widget> <x0> <y0> <x1> <y1>`), and what the guest book said.
 
 use gfx::taskbar::{self, Button};
-use gfx::{Canvas, Font, Frame, Rect, Theme, desktop, menu, sample, theme};
+use gfx::{Canvas, Font, Frame, Rect, Theme, desktop, menu, prompt, sample, theme};
 
 fn font(path: &str) -> Font {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {}", path, e));
@@ -65,6 +69,20 @@ fn main() {
         let (w, h) = menu::size(apps.len());
         let mut cv = Canvas::new(w as u32, h as u32).unwrap();
         menu::draw(&mut cv, &t, &mut inter(), &apps, sel(&args[3]));
+        return write(out, &cv);
+    }
+    if args.get(2).is_some_and(|a| a == "prompt") {
+        let hover = match args[3].as_str() {
+            "allow" => Some(prompt::Button::Allow),
+            "deny" => Some(prompt::Button::Deny),
+            _ => None,
+        };
+        let small = if args[5] == "-" { "" } else { args[5].as_str() };
+        let items: Vec<(&str, &str)> = args[6..].iter().map(|s| s.split_once('=').expect("what=reason")).collect();
+        let items: Vec<prompt::Item> = items.iter().map(|&(what, reason)| prompt::Item { what, reason }).collect();
+        let (w, h) = prompt::size(items.len(), !small.is_empty());
+        let mut cv = Canvas::new(w as u32, h as u32).unwrap();
+        prompt::draw(&mut cv, &t, &mut inter(), &args[4], &items, small, hover);
         return write(out, &cv);
     }
     if args.get(2).is_some_and(|a| a == "desktop") {
