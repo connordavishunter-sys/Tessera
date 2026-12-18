@@ -43,6 +43,8 @@ pub struct Manifest {
     pub imports: Vec<u8>,
     pub exports: Vec<u8>,
     pub resources: Vec<u8>,
+    /// Permission requests (KX 1.1).
+    pub requests: Vec<u8>,
     /// Protocol records, back to back, and how many there are.
     pub protocols: Vec<u8>,
     pub nprotocols: u32,
@@ -70,13 +72,15 @@ impl Image {
             (m.protocols.clone(), m.nprotocols),
             (m.resources.clone(), (m.resources.len() / kx::RESOURCE_SIZE) as u32),
             (m.strings.clone(), m.strings.len() as u32),
+            (m.requests.clone(), (m.requests.len() / kx::REQUEST_SIZE) as u32),
         ])
     }
 
-    fn layout(&self, tables: [(Vec<u8>, u32); 7]) -> Vec<u8> {
+    fn layout(&self, tables: [(Vec<u8>, u32); 8]) -> Vec<u8> {
         let mut out = vec![0u8; kx::HEADER_SIZE];
-        let mut locs = [(0u32, 0u32); 7];
-        for (t, (bytes, count)) in kx::TABLES.iter().zip(&tables) {
+        let mut locs = [(0u32, 0u32); 8];
+        let order = kx::TABLES.iter().chain([&Table::Requests]);
+        for (t, (bytes, count)) in order.zip(&tables) {
             if *count == 0 {
                 continue;
             }
@@ -113,10 +117,13 @@ impl Image {
         h[kx::hdr::FILE_SIZE..][..4].copy_from_slice(&len.to_le_bytes());
         h[kx::hdr::IMAGE_SIZE..][..4].copy_from_slice(&self.image_size.to_le_bytes());
         h[kx::hdr::ENTRY..][..4].copy_from_slice(&self.entry.to_le_bytes());
-        for (i, (off, count)) in locs.iter().enumerate() {
+        for (i, (off, count)) in locs[..7].iter().enumerate() {
             h[kx::hdr::TABLES + i * 8..][..4].copy_from_slice(&off.to_le_bytes());
             h[kx::hdr::TABLES + i * 8 + 4..][..4].copy_from_slice(&count.to_le_bytes());
         }
+        let (off, count) = locs[Table::Requests as usize];
+        h[kx::hdr::REQUESTS..][..4].copy_from_slice(&off.to_le_bytes());
+        h[kx::hdr::REQUESTS_COUNT..][..2].copy_from_slice(&(count as u16).to_le_bytes());
         h[kx::hdr::STACK_PAGES..][..2].copy_from_slice(&self.stack_pages.to_le_bytes());
         rehash(&mut out);
         out
@@ -195,6 +202,44 @@ impl Manifest {
         r.extend_from_slice(&b.to_le_bytes());
     }
 
+    /// Ask for permission `id` (see `kx::PERMISSIONS`), saying why.
+    /// Requests must be added in their numbers' order.
+    pub fn request(&mut self, id: u16, reason: &str) {
+        let s = if reason.is_empty() { Str { off: 0, len: 0 } } else { self.str(reason) };
+        let b = &mut self.requests;
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(&[0, 0]);
+        Self::put_str(b, s);
+    }
+
+    /// Ask for the permissions named, each with its reason: sorted, and
+    /// checked against `kx::PERMISSIONS`.
+    pub fn request_all(&mut self, wanted: &[(&str, &str)]) -> Result<(), String> {
+        let mut ids = Vec::new();
+        for (name, reason) in wanted {
+            let id = kx::permission_id(name).ok_or_else(|| {
+                let known: Vec<&str> = kx::PERMISSIONS.iter().map(|p| p.name).collect();
+                format!("no permission '{name}' (there are: {})", known.join(", "))
+            })?;
+            if ids.iter().any(|&(i, _)| i == id) {
+                return Err(format!("permission '{name}' is asked for twice"));
+            }
+            let p = kx::permission(id).unwrap();
+            if p.asked && reason.trim().is_empty() {
+                return Err(format!("permission '{name}' needs a reason (the shell shows it when it asks)"));
+            }
+            if reason.len() > kx::MAX_REASON {
+                return Err(format!("permission '{name}': its reason is longer than {} bytes", kx::MAX_REASON));
+            }
+            ids.push((id, reason.trim()));
+        }
+        ids.sort();
+        for (id, reason) in ids {
+            self.request(id, reason);
+        }
+        Ok(())
+    }
+
     pub fn protocol(&mut self, p: &ProtocolDef) {
         let name = self.str(&p.name);
         let states = self.str(&p.states.join(","));
@@ -221,24 +266,27 @@ impl Manifest {
         *self == Manifest::default()
     }
 
-    /// The manifest as a `.kx.manifest` blob: "KXM1", then the counts of
-    /// imports, exports, protocols and resources (u16 each), the protocol
-    /// and string byte lengths (u32 each), then the tables in that order and
-    /// the strings. String references point into the blob's strings, so
-    /// `elf2kx` copies the tables as they are.
+    /// The manifest as a `.kx.manifest` blob: "KXM2", then the counts of
+    /// imports, exports, protocols, resources and permission requests (u16
+    /// each), the protocol and string byte lengths (u32 each), then the
+    /// tables (imports, exports, resources, requests, protocols) and the
+    /// strings. String references point into the blob's strings, so
+    /// `elf2kx` copies the tables as they are. ("KXM1" is the same without
+    /// requests.)
     pub fn to_blob(&self) -> Vec<u8> {
-        let mut b = b"KXM1".to_vec();
+        let mut b = b"KXM2".to_vec();
         for n in [
             self.imports.len() / kx::IMPORT_SIZE,
             self.exports.len() / kx::EXPORT_SIZE,
             self.nprotocols as usize,
             self.resources.len() / kx::RESOURCE_SIZE,
+            self.requests.len() / kx::REQUEST_SIZE,
         ] {
             b.extend_from_slice(&(n as u16).to_le_bytes());
         }
         b.extend_from_slice(&(self.protocols.len() as u32).to_le_bytes());
         b.extend_from_slice(&(self.strings.len() as u32).to_le_bytes());
-        for t in [&self.imports, &self.exports, &self.resources, &self.protocols, &self.strings] {
+        for t in [&self.imports, &self.exports, &self.resources, &self.requests, &self.protocols, &self.strings] {
             b.extend_from_slice(t);
         }
         b
@@ -246,14 +294,17 @@ impl Manifest {
 
     pub fn from_blob(b: &[u8]) -> Result<Manifest, String> {
         let bad = || "malformed .kx.manifest".to_string();
-        if b.get(..4) != Some(b"KXM1") {
-            return Err(".kx.manifest does not start with KXM1".into());
-        }
+        let v2 = match b.get(..4) {
+            Some(b"KXM1") => false,
+            Some(b"KXM2") => true,
+            _ => return Err(".kx.manifest does not start with KXM1 or KXM2".into()),
+        };
         let u16_ = |at| kx::u16_at(b, at).map(|v| v as usize).ok_or_else(bad);
         let u32_ = |at| kx::u32_at(b, at).map(|v| v as usize).ok_or_else(bad);
         let (ni, ne, np, nr) = (u16_(4)?, u16_(6)?, u16_(8)?, u16_(10)?);
-        let (plen, slen) = (u32_(12)?, u32_(16)?);
-        let mut at = 20;
+        let (nq, at) = if v2 { (u16_(12)?, 14) } else { (0, 12) };
+        let (plen, slen) = (u32_(at)?, u32_(at + 4)?);
+        let mut at = at + 8;
         let mut take = |n: usize| {
             let s = b.get(at..at + n).ok_or_else(bad)?.to_vec();
             at += n;
@@ -263,6 +314,7 @@ impl Manifest {
             imports: take(ni * kx::IMPORT_SIZE)?,
             exports: take(ne * kx::EXPORT_SIZE)?,
             resources: take(nr * kx::RESOURCE_SIZE)?,
+            requests: take(nq * kx::REQUEST_SIZE)?,
             protocols: take(plen)?,
             nprotocols: np as u32,
             strings: take(slen)?,
@@ -490,7 +542,7 @@ pub fn elf2kx(elf: &[u8], opts: &Options) -> Result<Vec<u8>, String> {
         None => match section(elf, ".kx.manifest")? {
             Some(blob) => Manifest::from_blob(blob)?,
             None if opts.allow_no_manifest => Manifest::default(),
-            None => return Err("no .kx.manifest section (declare one with ulib::manifest!)".into()),
+            None => return Err("no .kx.manifest section (ask for permissions under [package.metadata.kiln] in Cargo.toml, or give --no-manifest)".into()),
         },
     };
     let entry = u32::try_from(e_entry.wrapping_sub(base)).map_err(|_| "the entry point is outside the image")?;
@@ -575,6 +627,15 @@ pub fn describe(k: &Kx) -> String {
         let p = k.protocol(k.str(ex.protocol));
         let h = p.map(|p| hex(&k.proto_hash(&p)[..4])).unwrap_or_default();
         let _ = writeln!(o, "  slot {:>2}  {:<10} as {:<8} #{}", ex.slot, k.str(ex.name), k.str(ex.protocol), h);
+    }
+    let _ = writeln!(o, "\npermissions (what the shell grants, asking first where marked):");
+    if k.count(Table::Requests) == 0 {
+        let _ = writeln!(o, "  none");
+    }
+    for q in k.requests() {
+        let p = q.permission();
+        let reason = k.str(q.reason);
+        let _ = writeln!(o, "  {:<15} {}{}", p.name, if p.asked { "asked " } else { "listed" }, if reason.is_empty() { String::new() } else { format!("  \"{reason}\"") });
     }
     if k.count(Table::Resources) > 0 {
         let _ = writeln!(o, "\ndevices:");

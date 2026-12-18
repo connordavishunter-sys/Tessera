@@ -90,7 +90,7 @@ BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
   $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input display $(call optional,PROG_NET,net)
 # Programs only spawned (by glaze), not started by init.
-SPAWNED    := hello demo fonts shell term widgets fetch tpkg
+SPAWNED    := hello demo fonts shell term widgets fetch tpkg permask
 # The initial ramdisk: a kiln volume with these programs in /bin, the
 # files under initrd/ (such as /etc/init) and the toolkit's fonts in
 # /fonts, made for the configured size.
@@ -102,7 +102,10 @@ TPKG_CA     := server/state/ca.pem
 TPKG_REPO   := build/repo
 
 INITRD     := build/initrd.img
-INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) shell term tpkg
+# /etc/init: with DESKTOP_AT_BOOT, the shell's entry (initrd/etc/init.desktop)
+# is added to the end.
+INIT_FILE  := build/etc-init
+INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) shell term tpkg permask
 INITRD_FONTS := third_party/fonts/Inter-Regular.ttf=/fonts/inter.ttf third_party/fonts/JetBrainsMono-Regular.ttf=/fonts/mono.ttf
 RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),12) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
@@ -162,8 +165,10 @@ user: kx-tools $(TPKG_CA)
 	cargo build --release --workspace
 	mkdir -p build/kx
 	for p in $(PROGRAMS) $(SPAWNED); do $(KX_TOOLS)/elf2kx $(USER_DIR)/$$p -o build/kx/$$p.kx --no-manifest || exit 1; done
+	cp initrd/etc/init $(INIT_FILE)
+	$(if $(filter y,$(KILN_DESKTOP_AT_BOOT)),cat initrd/etc/init.desktop >> $(INIT_FILE))
 	$(KX_TOOLS)/mkvol -o $(INITRD) --size $(RAMDISK_BYTES) $(foreach p,$(INITRD_BIN),build/kx/$(p).kx=/bin/$(p).kx) \
-	  $(foreach f,$(shell cd initrd && find . -type f | sort),initrd/$(f:./%=%)=/$(f:./%=%)) $(INITRD_FONTS) \
+	  $(foreach f,$(filter-out ./etc/init ./etc/init.desktop,$(shell cd initrd && find . -type f | sort)),initrd/$(f:./%=%)=/$(f:./%=%)) $(INIT_FILE)=/etc/init $(INITRD_FONTS) \
 	  $(TPKG_CA)=/etc/tpkg/ca.pem
 
 $(TPKG_SERVER): $(wildcard server/src/*.rs lib/tpk/src/*.rs lib/kx/src/*.rs) server/Cargo.toml

@@ -2,6 +2,8 @@
 name = "build-support"
 version = "0.1.0"
 edition = "2024"
-description = "The build script every kiln program shares: how it is linked"
+description = "The build script every kiln program shares: how it is linked, and its KX manifest"
 
 [dependencies]
+kx = { workspace = true, features = ["host"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }

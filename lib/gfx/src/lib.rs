@@ -15,6 +15,7 @@ pub mod frame;
 pub mod gallery;
 pub mod grid;
 pub mod menu;
+pub mod prompt;
 pub mod sample;
 pub mod taskbar;
 pub mod text;

@@ -49,7 +49,7 @@ INIT_SERVICES = [line.split()[0] for line in open(INIT_CONF) if line.strip() and
 INIT_SPAWNERS = [line.split()[0] for line in open(INIT_CONF) if line.strip() and line[0] not in "# \t" and "spawn" in line.split()[3:]]
 BOOT_PROGRAMS = ("console", "edu", "xhci", "acpi", "ramdisk", "fs", "nvme", "names", "init", "rng", "vblk", "input", "display", "net")
 # What the initial ramdisk's /bin holds: what init starts, and hello.
-INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello", "shell", "term", "tpkg")
+INITRD_PROGRAMS = ("glaze", "ping", "filter", "time", "wasm", "hello", "shell", "term", "tpkg", "permask")
 # The ramdisk's size (kiln.kconfig's default RAMDISK_MIB), and the log
 # segments (128 KiB) its volume has after the two checkpoint blocks.
 RAMDISK_MIB = kconfig_default("RAMDISK_MIB")

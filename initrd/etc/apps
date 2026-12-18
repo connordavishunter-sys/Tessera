@@ -1,7 +1,9 @@
 # The apps the shell's start menu and desktop show (user/apps/shell).
 # name     program     arguments
 #
-# Each gets the display server (arg1) and the root directory (arg2);
-# `-s` before the program lets it start programs of its own. Installed
-# packages add theirs (tpkg install demo, fonts, widgets).
-Terminal   -s term     80 24 120 60
+# Each gets the display server (display) and the root directory (root),
+# and with /disk its own data folder (docs/apps.md). What a program may do
+# comes from its manifest; the shell trusts the image's apps, so the
+# terminal gets what it asks for with no prompt. Installed packages add
+# theirs (tpkg install demo, fonts, widgets).
+Terminal   term        80 24 120 60

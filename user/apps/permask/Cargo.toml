@@ -1,0 +1,20 @@
+[package]
+name = "permask"
+version = "0.1.0"
+edition = "2024"
+description = "The permission popup glaze shows when a program asks for what it wasn't given"
+
+[[bin]]
+name = "permask"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+kx.workspace = true
+toolkit.workspace = true
+
+[build-dependencies]
+build-support.workspace = true

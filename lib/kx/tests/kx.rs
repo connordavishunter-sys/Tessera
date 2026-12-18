@@ -29,6 +29,7 @@ fn manifest() -> Manifest {
     m.export(2, "upper", "pipe");
     m.resource(3, kx::RES_IRQ, 4, 0);
     m.resource(4, kx::RES_IOPORTS, 0x3F8, 0x3FF);
+    m.request_all(&[("clock", ""), ("network", "to fetch pages")]).unwrap();
     m
 }
 
@@ -65,6 +66,9 @@ fn check_bytes(f: impl FnOnce(&mut Vec<u8>)) -> Result<(), Error> {
 }
 
 fn table_loc(b: &[u8], t: Table) -> (usize, usize) {
+    if t == Table::Requests {
+        return (kx::u32_at(b, kx::hdr::REQUESTS).unwrap() as usize, kx::u16_at(b, kx::hdr::REQUESTS_COUNT).unwrap() as usize);
+    }
     let at = kx::hdr::TABLES + t as usize * 8;
     (kx::u32_at(b, at).unwrap() as usize, kx::u32_at(b, at + 4).unwrap() as usize)
 }
@@ -125,8 +129,12 @@ fn sample_is_valid_and_reads_back() {
     let differ: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b2[i]).collect();
     assert!(differ.iter().all(|&i| [0x1000, 0x1008, 0x3000].iter().any(|&r| i >= r && i < r + 8)));
     assert_eq!(u64::from_le_bytes(a[0x1008..0x1010].try_into().unwrap()), 0x40_3000);
+    assert_eq!(k.minor, 1);
+    let q: Vec<_> = k.requests().collect();
+    assert_eq!(q.iter().map(|q| (q.permission().name, k.str(q.reason))).collect::<Vec<_>>(), [("network", "to fetch pages"), ("clock", "")]);
     let text = kx::describe(&k);
-    for want in ["slot  1  console", "slot  2  upper", "irq 4", "ports 0x3f8-0x3ff", "protocol pipe", "needs p0"] {
+    for want in ["slot  1  console", "slot  2  upper", "irq 4", "ports 0x3f8-0x3ff", "protocol pipe", "needs p0",
+                 "network         asked   \"to fetch pages\"", "clock           listed"] {
         assert!(text.contains(want), "kxinfo output lacks {want:?}:\n{text}");
     }
 }
@@ -164,6 +172,41 @@ fn manifest_blob_round_trips() {
     assert!(Manifest::from_blob(&blob).is_err());
     blob.truncate(30);
     assert!(Manifest::from_blob(&blob).is_err());
+    // A 1.0 blob ("KXM1": no requests count) still reads.
+    let mut old = manifest();
+    old.requests.clear();
+    let mut v1 = old.to_blob();
+    v1[..4].copy_from_slice(b"KXM1");
+    v1.drain(12..14);
+    assert_eq!(Manifest::from_blob(&v1).unwrap(), old);
+}
+
+#[test]
+fn permission_requests() {
+    assert_eq!(kx::permission_id("network"), Some(1));
+    assert_eq!(kx::permission(7).map(|p| p.name), Some("random"));
+    assert!(kx::permission(0).is_none() && kx::permission(8).is_none());
+    let mut m = Manifest::default();
+    let err = |m: &mut Manifest, w: &[(&str, &str)]| m.request_all(w).unwrap_err();
+    assert!(err(&mut m, &[("internet", "x")]).contains("no permission 'internet' (there are: network, documents"));
+    assert!(err(&mut m, &[("disk", "a"), ("disk", "b")]).contains("asked for twice"));
+    assert!(err(&mut m, &[("documents", " ")]).contains("needs a reason"));
+    assert!(err(&mut m, &[("power", &"x".repeat(81))]).contains("longer than 80 bytes"));
+    assert!(m.requests.is_empty(), "a refused list adds nothing");
+    // Any order in; ascending out.
+    m.request_all(&[("random", ""), ("start-programs", "to run your commands"), ("disk", "to read the disk")]).unwrap();
+    let mut img = sample();
+    img.manifest.requests = m.requests;
+    img.manifest.strings.extend_from_slice(&m.strings);
+    let mut want = Manifest::default();
+    want.request_all(&[("random", ""), ("start-programs", "to run your commands"), ("disk", "to read the disk")]).unwrap();
+    let k_bytes = Image { manifest: want, ..sample() }.build().unwrap();
+    let k = kx::validate(&k_bytes).unwrap();
+    assert_eq!(k.requests().map(|q| q.id).collect::<Vec<_>>(), [3, 4, 7]);
+    // No requests: an empty table, as a 1.0 image has.
+    let none = Image { manifest: Manifest::default(), ..sample() }.build().unwrap();
+    assert_eq!(kx::validate(&none).unwrap().requests().count(), 0);
+    assert_eq!(&none[kx::hdr::REQUESTS_COUNT..kx::hdr::REQUESTS + 4], &[0; 6]);
 }
 
 // ---------------------------------------------------------------------------
@@ -188,7 +231,11 @@ fn check2_header() {
     assert_eq!(check_bytes(|b| b[kx::hdr::ARCH] = 2), Err(Error::Arch));
     assert_eq!(check_bytes(|b| b[kx::hdr::HEADER_SIZE] = 64), Err(Error::HeaderSize));
     assert_eq!(check_bytes(|b| b[kx::hdr::FLAGS] = 1), Err(Error::Flags));
-    assert_eq!(check_bytes(|b| b[kx::hdr::RESERVED + 5] = 1), Err(Error::Reserved));
+    // 1.0's reserved bytes are 1.1's permission table: an empty one, with an offset.
+    let mut b = Image { manifest: Manifest::default(), ..sample() }.write();
+    b[kx::hdr::REQUESTS + 3] = 1;
+    kx::rehash(&mut b);
+    assert_eq!(kx::validate(&b).map(|_| ()), Err(Error::EmptyTableOffset(Table::Requests)));
 }
 
 #[test]
@@ -342,6 +389,23 @@ fn poke(t: Table, entry: usize, k: usize, v: u8) -> Result<(), Error> {
         let (off, _) = table_loc(b, t);
         b[off + entry * t.entry_size() + k] = v;
     })
+}
+
+#[test]
+fn check8_requests() {
+    // sample(): network (1, "to fetch pages"), then clock (6, no reason).
+    assert_eq!(poke(Table::Requests, 0, 2, 1), Err(Error::EntryReserved));
+    assert_eq!(poke(Table::Requests, 0, 0, 0), Err(Error::Permission), "no permission 0");
+    assert_eq!(poke(Table::Requests, 1, 0, 8), Err(Error::Permission), "no permission 8");
+    assert_eq!(poke(Table::Requests, 0, 0, 6), Err(Error::Permission), "a repeat");
+    assert_eq!(poke(Table::Requests, 0, 0, 7), Err(Error::Permission), "out of order");
+    assert_eq!(poke(Table::Requests, 0, 0, 5), Ok(()), "power, with the same reason");
+    assert_eq!(poke(Table::Requests, 0, 6, 0), Err(Error::PermissionReason), "an asked one without a reason");
+    assert_eq!(poke(Table::Requests, 0, 6, 81), Err(Error::PermissionReason), "a reason too long");
+    assert_eq!(poke(Table::Requests, 1, 6, 3), Ok(()), "a listed one may give a reason");
+    assert_eq!(check_bytes(|b| b[kx::hdr::REQUESTS_COUNT + 1] = 0xFF), Err(Error::TableBounds(Table::Requests)));
+    assert_eq!(check_bytes(|b| { let v = kx::u32_at(b, kx::hdr::REQUESTS).unwrap() + 2; put32(b, kx::hdr::REQUESTS, v) }),
+               Err(Error::TableAlign(Table::Requests)));
 }
 
 #[test]
@@ -551,6 +615,20 @@ fn programs_take_a_manifest() {
     assert_eq!(k.stack_pages, 32);
     assert_eq!(k.imports().count(), 2);
     assert_eq!(k.str(k.exports().next().unwrap().protocol), "pipe");
+}
+
+#[test]
+fn programs_carry_their_permissions() {
+    // fetch's Cargo.toml asks for network and random: build-support put
+    // them in its ELF file's .kx.manifest section.
+    let elf = std::fs::read(pie_dir().join("fetch")).unwrap();
+    let k_bytes = kx::elf2kx(&elf, &kx::Options::default()).expect("fetch has a manifest");
+    let k = kx::validate(&k_bytes).unwrap();
+    let q: Vec<_> = k.requests().map(|q| (q.permission().name, k.str(q.reason))).collect();
+    assert_eq!(q, [("network", "to get the pages you ask for"), ("random", "")]);
+    // A program without the table has no section.
+    let ping = std::fs::read(pie_dir().join("ping")).unwrap();
+    assert!(kx::elf2kx(&ping, &kx::Options::default()).unwrap_err().contains("no .kx.manifest"));
 }
 
 #[test]

@@ -139,7 +139,9 @@ The server serves:
 
 `index` is UTF-8 text. Its first line is `tpkg-index 1`. Then one block per
 package, blocks separated by an empty line, each with the package's
-metadata (the same keys and values as in its `.tpk`) and three more:
+metadata (the same keys and values as in its `.tpk`) and three more, then an
+`asks` line for each program that asks for something the user is asked about
+(`tpkg-server index` reads them from the programs' KX manifests):
 
 ```
 tpkg-index 1
@@ -152,6 +154,7 @@ app: Hello | hello-net | 200 80
 file: packages/hello-net-1.2.0.tpk
 size: 48213
 sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+asks: hello-net: network, documents
 ```
 
 The index may hold several versions of one package; tpkg takes the
@@ -238,12 +241,16 @@ reads `/disk/var/tpkg/*` for `app` lines after `/etc/apps`.
 
 **remove `<name>`**: refused if another installed package depends on it
 (the refusal names them). Otherwise delete the package's files, then
-empty `share/<name>/` directories, then its record. Packages installed
-only as dependencies stay; `tpkg list` marks them.
+empty `share/<name>/` directories, then its record. Then the shell's side
+of the app: its grants (`/disk/var/grants/<name>`, so a reinstall asks
+again) and its data (`/disk/var/apps/<name>/`), unless `--keep-data` is
+given. Packages installed only as dependencies stay; `tpkg list` marks
+them.
 
 **list**: the installed packages (name, version, whether asked for or a
 dependency, size on disk), then the index's packages that aren't
-installed, or are at a newer version than the installed one.
+installed, or are at a newer version than the installed one, each with
+what its programs ask for (`asks`), so you see it before an install.
 
 ## 5. On the disk
 

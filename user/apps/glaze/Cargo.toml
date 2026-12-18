@@ -15,6 +15,7 @@ hw.workspace = true
 abi.workspace = true
 ulib.workspace = true
 calendar.workspace = true
+kx.workspace = true
 
 [build-dependencies]
 build-support.workspace = true

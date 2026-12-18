@@ -205,7 +205,8 @@ fn index(o: &Opts) -> Res<()> {
         if file != format!("packages/{}", pkg.meta.file_name()) {
             return Err(format!("{}: should be called {}", p.display(), pkg.meta.file_name()));
         }
-        offers.push(tpk::Offer { meta: pkg.meta, file, size: b.len() as u64, sha256: pkg.sha256 });
+        let asks = tpk::asks(&pkg.files);
+        offers.push(tpk::Offer { meta: pkg.meta, file, size: b.len() as u64, sha256: pkg.sha256, asks });
     }
     offers.sort_by(|a, b| (&a.meta.name, a.meta.version).cmp(&(&b.meta.name, b.meta.version)));
     let text = tpk::write_index(&offers);

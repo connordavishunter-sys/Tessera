@@ -15,7 +15,15 @@ abi.workspace = true
 ulib.workspace = true
 ulib-http.workspace = true
 tpk.workspace = true
+kx.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 
 [build-dependencies]
 build-support.workspace = true
+
+[package.metadata.kiln]
+permissions = [
+    { name = "network", reason = "to get packages from the server" },
+    { name = "disk", reason = "to install them in /disk" },
+    { name = "random" },
+]

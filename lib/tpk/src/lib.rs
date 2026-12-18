@@ -525,6 +525,32 @@ pub struct Offer {
     pub file: String,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// What each program asks the user for (`asks:` lines), so a list can
+    /// show it before an install.
+    pub asks: Vec<Ask>,
+}
+
+/// The permissions (by name, the ones the user is asked about) one
+/// program of a package asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub program: String,
+    pub permissions: Vec<String>,
+}
+
+/// What the programs in `files` ask for, in path order: only programs
+/// that ask for something the user is asked about.
+pub fn asks(files: &[File]) -> Vec<Ask> {
+    let mut out = Vec::new();
+    for f in files.iter().filter(|f| f.kind == KIND_PROGRAM) {
+        let Ok(k) = kx::validate(f.data) else { continue };
+        let permissions: Vec<String> = k.requests().map(|r| r.permission()).filter(|p| p.asked).map(|p| p.name.to_string()).collect();
+        let program = f.path.rsplit('/').next().unwrap_or(f.path).trim_end_matches(".kx");
+        if !permissions.is_empty() {
+            out.push(Ask { program: program.to_string(), permissions });
+        }
+    }
+    out
 }
 
 pub fn read_index(text: &str) -> Result<Vec<Offer>, Error> {
@@ -537,8 +563,17 @@ pub fn read_index(text: &str) -> Result<Vec<Offer>, Error> {
     for block in rest.split("\n\n").map(str::trim).filter(|b| !b.is_empty()) {
         let meta = Meta::parse(block)?;
         let (mut file, mut size, mut sha) = (None, None, None);
+        let mut asks = Vec::new();
         for (k, v) in fields(block) {
             match k {
+                "asks" => {
+                    let (program, list) = v.split_once(':').ok_or_else(|| Error(format!("index: bad asks '{}'", v)))?;
+                    let permissions: Vec<String> = list.split(',').map(|n| n.trim().to_string()).collect();
+                    if program.trim().is_empty() || permissions.iter().any(|n| kx::permission_id(n).is_none()) {
+                        return err(format!("index: bad asks '{}'", v));
+                    }
+                    asks.push(Ask { program: program.trim().to_string(), permissions });
+                }
                 "file" => file = Some(v.to_string()),
                 "size" => size = v.parse::<u64>().ok(),
                 "sha256" => sha = unhex32(v),
@@ -554,7 +589,7 @@ pub fn read_index(text: &str) -> Result<Vec<Offer>, Error> {
         if offers.iter().any(|o: &Offer| o.meta.name == meta.name && o.meta.version == meta.version) {
             return err(format!("index: {} {} twice", meta.name, meta.version));
         }
-        offers.push(Offer { meta, file, size, sha256 });
+        offers.push(Offer { meta, file, size, sha256, asks });
     }
     Ok(offers)
 }
@@ -564,6 +599,9 @@ pub fn write_index(offers: &[Offer]) -> String {
     s.push('\n');
     for o in offers {
         s += &format!("\n{}file: {}\nsize: {}\nsha256: {}\n", o.meta.text(), o.file, o.size, hex(&o.sha256));
+        for a in &o.asks {
+            s += &format!("asks: {}: {}\n", a.program, a.permissions.join(", "));
+        }
     }
     s
 }

@@ -15,5 +15,16 @@ abi.workspace = true
 ulib.workspace = true
 toolkit.workspace = true
 
+# What the terminal's glaze can do for you, so it asks for it all; it is in
+# the image, which the shell trusts, so nothing is asked of the user.
+[package.metadata.kiln]
+permissions = [
+    { name = "network", reason = "so programs you run can reach the network" },
+    { name = "disk", reason = "for /disk, where packages are installed" },
+    { name = "start-programs", reason = "to run the programs you type" },
+    { name = "clock" },
+    { name = "random" },
+]
+
 [build-dependencies]
 build-support.workspace = true

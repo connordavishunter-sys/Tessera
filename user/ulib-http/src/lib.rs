@@ -44,7 +44,21 @@ pub fn use_rng(h: u64) {
 
 /// My handle `argN` (spawn's extra handles) that speaks `protocol`: the
 /// `nth` one, counting from 0.
+///
+/// A program started by glaze's permission popup, or by the shell, gets
+/// its handles by what they mean instead (`ulib::permission`, `root`): the
+/// first of each is found that way before looking at `argN`.
 pub fn arg_handle(protocol: &str, nth: usize) -> u64 {
+    let named = match (protocol, nth) {
+        ("net", 0) => permission("network").unwrap_or(0),
+        ("rng", 0) => permission("random").unwrap_or(0),
+        ("fs", 0) => handle("root"),
+        ("fs", 1) => permission("disk").unwrap_or(0),
+        _ => 0,
+    };
+    if named != 0 {
+        return named;
+    }
     let mut seen = 0;
     for i in 1..=8u8 {
         let mut name = String::from("arg");
