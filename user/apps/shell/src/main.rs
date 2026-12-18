@@ -1,4 +1,5 @@
-//! shell: the desktop. `shell [clay|ember]`, started with the right to
+//! shell: the desktop. `shell [clay|ember]`, started by init (DESKTOP_AT_BOOT)
+//! or with the right to
 //! spawn (`start -s`), given the display server (with `R_SHOW`), the root
 //! directory (the fonts, the apps and `/etc/apps`) and, if it may, the
 //! time service (for the clock), the ACPI server (to power off) and
@@ -900,6 +901,9 @@ fn main() {
     let name = args.split_whitespace().next().unwrap_or("clay");
     let Some(theme) = Theme::by_name(name) else { return println!("shell: no theme {}", name) };
     let (disp, root) = (arg_handle("display", 0), arg_handle("fs", 0));
+    // Started at boot (DESKTOP_AT_BOOT) nobody has run `display on`; if it
+    // is on already, this changes nothing.
+    let _ = display::on(disp);
     let mut ui = match toolkit::load_font(root, "fonts/inter.ttf") {
         Ok(f) => f,
         Err(e) => return println!("shell: fonts/inter.ttf: {}", e),

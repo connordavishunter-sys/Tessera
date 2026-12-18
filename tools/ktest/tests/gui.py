@@ -10,6 +10,7 @@ from ktest.check import check
 from ktest.kiln import ROOT
 from ktest.qemu import hmp, qmp, screendump
 from ktest.screen import check_screen, read_screen
+from ktest.session import PROMPT
 from ktest.shell import since
 from ktest.tests.drivers import sendkeys
 from ktest.tests.tpkg import add_netapp, tpkg
@@ -1160,3 +1161,60 @@ def test_permissions(m, st):
     out = tpkg(m, st, "remove netapp")
     check("removed netapp" in out, "remove netapp", out)
     check(m.run("display off") == "display: off\n", "display off")
+
+
+def test_glaze_permission_popup(m, st):
+    """glaze's permission popup: with the screen on, `run netapp` (an
+    installed program that asks for the network) shows `permask`: the
+    popup as the host draws it, over the screen. Don't start leaves the
+    program not started; Allow starts it, with the network. With the
+    screen off, glaze only says what it asks for and starts it."""
+    add_netapp(st)
+    out = tpkg(m, st, "install netapp")
+    check("netapp asks for: network" in out, "install netapp", out)
+    out = m.run("run netapp")
+    check("run: netapp asks for network (not given)\n" in out and "popup" not in out, "screen off: only said", out)
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        at(w - 1, h - 1)
+
+    def ask():
+        """Start `run netapp`; the popup's geometry."""
+        start = len(m.text())
+        m.type("run netapp\r")
+        f = since(m, start, r"permask: netapp asks at (\d+),(\d+) (\d+)x(\d+): allow (\d+),(\d+),(\d+),(\d+) deny (\d+),(\d+),(\d+),(\d+)\n", 10)
+        return start, [int(f[i]) for i in range(1, 13)]
+
+    mid = lambda r: ((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+    at(w - 1, h - 1)
+    start, g = ask()
+    x, y, pw, ph = g[:4]
+    allow, deny = tuple(g[4:8]), tuple(g[8:12])
+    time.sleep(0.3)
+    rw, rh, ref = gfxref("prompt", "-", "netapp", "Also uses: random", "Use the network=to get the pages you ask for")
+    check((rw, rh) == (pw, ph), "the reference as large as the popup", (rw, rh, pw, ph))
+    compare_at(st, x, y, rw, rh, ref, "glaze's permission popup")
+    click(*mid(deny))
+    m.expect(re.escape(PROMPT), 10)
+    out = m.text()[start:]
+    check("netapp not started" in out and "exited" not in out, "Don't start", out)
+    start, g = ask()
+    time.sleep(0.3)
+    click(*mid(tuple(g[4:8])))
+    m.expect(re.escape(PROMPT), 15)
+    out = m.text()[start:]
+    check(re.search(r"permask: allowed\n", out) and re.search(r"task \d+ 'netapp' exited", out), "Allow starts it", out)
+    check(m.run("display off") == "display: off\n", "display off")
+    out = tpkg(m, st, "remove netapp")
+    check("removed netapp" in out, "remove netapp", out)

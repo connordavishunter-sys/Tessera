@@ -1,0 +1,11 @@
+
+# The desktop (DESKTOP_AT_BOOT): the shell, with what its apps are given,
+# each handle found by what it speaks (the first fs is the root, the
+# second /disk). It may spawn tasks, and it turns the display on itself.
+# Restarted by the kernel if it crashes: its apps live on.
+desktop  -         shell    restart private spawn mem=64
+         console=@console/call,grant,trace
+         arg1=@display/call,grant,trace,SHOW  arg2=@fs/call,grant,trace
+         arg3=@diskfs/call,grant,trace,WRITE  arg4=time/call,grant,trace
+         arg5=@acpi/call,grant,trace,POWER  arg6=@net/call,grant,trace
+         arg7=@rng/call,grant,trace

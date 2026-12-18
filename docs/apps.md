@@ -105,9 +105,15 @@ replaces the `/etc/apps` handle list proposed earlier.
 
 ### Everywhere else
 
-- **glaze `run`/`start`**: no prompt. You are the operator, and `+net` is
-  already an explicit grant. If a program asks for more than it was given,
-  glaze prints `run: widgets asks for network (not given)`.
+- **glaze `run`/`start`**: `+net` and the like are still explicit grants.
+  If a program asks for more than it was given and the display server has
+  the screen, glaze shows the same prompt (the `permask` program, which
+  reads the program's manifest itself): Allow gives it a handle for each
+  thing it asks for that glaze holds, by name (`net`, `disk`, `documents`,
+  `acpi`, `time`, `rng`, and `root`), as the shell would; Don't start, a
+  click outside, or no answer in two minutes leaves it not started. With
+  the screen off, glaze prints `run: widgets asks for network (not
+  given)` and starts it.
 - **Apps that start programs** (`start-programs`): a child gets at most what
   its parent has. Its own manifest can't widen that, and the shell isn't
   involved.
@@ -260,9 +266,9 @@ Each step leaves `make test` passing.
 7. **Categories and pins**: the grouped, scrolling menu; pinning to the
    desktop.
 
-Separately, and small: the `DESKTOP_AT_BOOT` option (init starts the shell,
-which turns the display on), off by default so the tests keep booting to
-glaze.
+Separately, and small: the `DESKTOP_AT_BOOT` option (*done*: init starts the
+shell, from `initrd/etc/init.desktop`, and the shell turns the display on),
+off by default so the tests keep booting to glaze.
 
 ## Decisions
 

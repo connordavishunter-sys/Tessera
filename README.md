@@ -83,7 +83,8 @@ You need:
 ```bash
 make            # builds the ESP in build/esp: the loader, kernel and boot programs
 make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet), serial log here
-                # the GUI: in glaze, `display on`, then
+                # the GUI: with DESKTOP_AT_BOOT (make config) init starts the desktop;
+                # or in glaze, `display on`, then
                 # `start -s +display +fs +time +acpi +diskfs shell` (the desktop:
                 # icons, the taskbar and the start menu, which starts the apps:
                 # Terminal is glaze in a window; installed packages add theirs)

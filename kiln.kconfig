@@ -136,6 +136,16 @@ config INITRD_HELLO
     bool "hello (the test program)"
     default y
 
+config DESKTOP_AT_BOOT
+    bool "start the desktop at boot"
+    default n
+    help
+      init starts the shell (the desktop: icons, taskbar, start menu)
+      with the handles its apps are given, and it turns the display on.
+      glaze still runs on the serial console. Off by default, so the
+      tests (and `make run-serial`) boot to glaze alone. Needs the
+      display server.
+
 endmenu
 
 menu "File system"

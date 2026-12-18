@@ -151,7 +151,19 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
         Ok(n) => n,
         Err(e) => return println!("{}: {}: {}", cmd, prog, err_name(e)),
     };
-    note_requests(cmd, name, &buf[..len], &extra_names[..n_extra], opts.flags);
+    // What it asks for and wasn't given: with the screen on, ask the user
+    // (a popup, `permask`), and give what it asks for if they allow it;
+    // otherwise only say so, and start it anyway.
+    let mut approved = Approved::default();
+    let missing = missing_requests(&buf[..len], &extra_names[..n_extra], opts.flags);
+    if !missing.is_empty() && display_on() {
+        if !ask_user(name, dir, file) {
+            return println!("{}: {} not started: you didn't allow what it asks for ({})", cmd, name, missing.join(", "));
+        }
+        approved = approve(&buf[..len], &extra_names[..n_extra]);
+    } else {
+        note_requests(cmd, name, &buf[..len], &extra_names[..n_extra], opts.flags);
+    }
     let (svc, mut ep, mut client) = (if let Mode::Serve(n, _) = mode { n } else { name }, 0, 0);
     if let Mode::Serve(sname, proto) = mode {
         let Some(p) = protocol_index(proto) else {
@@ -196,8 +208,13 @@ pub(crate) fn spawn_cmd(mut rest: &str, mode: Mode, opts: Opts) {
         a.handles[3 + i] = h;
         a.names[3 + i] = u64::from_le_bytes(name);
     }
+    a.flags |= approved.flags;
+    for (i, &(h, name)) in approved.handles.iter().enumerate() {
+        a.handles[3 + n_extra + i] = h as u32;
+        a.names[3 + n_extra + i] = handle_name(name);
+    }
     let h = spawn(&a);
-    for c in [out, names] {
+    for c in [out, names].into_iter().chain(approved.handles.iter().map(|x| x.0)) {
         if !is_err(c) {
             handle_close(c); // the child has its own copies
         }
@@ -245,6 +262,110 @@ fn permission_given(name: &str, given: &[&str], flags: u64) -> bool {
         "start-programs" => flags & SPAWN_MAY_SPAWN != 0,
         _ => true, // clock and random are only listed
     }
+}
+
+/// The permissions (names) the user is asked about that `image` asks for
+/// and wasn't given.
+fn missing_requests(image: &[u8], given: &[&str], flags: u64) -> ulib::alloc::vec::Vec<&'static str> {
+    let Ok(k) = kx::validate(image) else { return ulib::alloc::vec::Vec::new() };
+    k.requests().map(|r| r.permission()).filter(|p| p.asked && !permission_given(p.name, given, flags)).map(|p| p.name).collect()
+}
+
+/// Whether the display server has the screen: a popup would be seen.
+fn display_on() -> bool {
+    let h = handle("display");
+    h != 0 && proto::display::info(h).is_ok_and(|i| i.on)
+}
+
+/// How long the popup waits for an answer.
+const ASK_MS: u64 = 120_000;
+
+/// Show `permask` for the program `file` (in `dir`) and wait: whether the
+/// user allowed what it asks for. No answer in time, or the popup failing,
+/// is no.
+fn ask_user(name: &str, dir: u64, file: &str) -> bool {
+    use ulib::alloc::vec::Vec;
+    let mut image: Vec<u8> = Vec::new();
+    image.resize(IMAGE_MAX as usize / 4, 0); // permask is about 600 KiB
+    let n = match files::read(handle("fs"), "bin/permask.kx", &mut image) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("run: the permission popup: {}", err_name(e));
+            return false;
+        }
+    };
+    let dup = |h: u64, rights: u64| if h == 0 { 0 } else { handle_dup(h, rights) };
+    let out = output_copy();
+    let ro = R_CLIENT & !proto::fs::R_WRITE;
+    let mine = [
+        (if is_err(out) { 0 } else { out }, "console"),
+        (dup(handle("display"), R_CLIENT | proto::display::R_SHOW), "display"),
+        (dup(handle("fs"), ro), "root"),
+        (dup(dir, ro), "src"),
+    ];
+    let mut args = ulib::alloc::string::String::new();
+    args.push_str(file);
+    args.push(' ');
+    args.push_str(name);
+    let mut a = spawn_args(&image[..n], "permask", args.as_bytes());
+    for (i, &(h, hname)) in mine.iter().enumerate() {
+        a.handles[1 + i] = if is_err(h) { 0 } else { h as u32 };
+        a.names[1 + i] = handle_name(hname);
+    }
+    let t = spawn(&a);
+    for &(h, _) in &mine {
+        if h != 0 && !is_err(h) {
+            handle_close(h);
+        }
+    }
+    if is_err(t) {
+        println!("run: the permission popup: {}", err_name(t));
+        return false;
+    }
+    println!("run: {} asks for more than it was given: see the popup", name);
+    let status = task_wait(t, ASK_MS);
+    if status == E_TIMEOUT {
+        task_kill(t);
+        println!("run: nobody answered the popup");
+    }
+    handle_close(t);
+    status == 1
+}
+
+/// The handles and flags an allowed program gets, closed after the spawn.
+#[derive(Default)]
+struct Approved {
+    handles: ulib::alloc::vec::Vec<(u64, &'static str)>,
+    flags: u64,
+}
+
+/// What an allowed program gets: a handle for each thing it asks for
+/// that I hold and haven't been told to pass (`given`), as the shell does,
+/// by name (`ulib::permission`), and the root as `root`.
+fn approve(image: &[u8], given: &[&str]) -> Approved {
+    let mut ok = Approved::default();
+    let Ok(k) = kx::validate(image) else { return ok };
+    let has = |n: &str| given.contains(&n);
+    let mut add = |h: u64, name: &'static str| {
+        if h != 0 && !is_err(h) {
+            ok.handles.push((h, name));
+        }
+    };
+    add(handle_dup(handle("fs"), R_CLIENT & !proto::fs::R_WRITE), "root");
+    let disk = handle("diskfs");
+    for r in k.requests() {
+        match r.permission().name {
+            "network" if !has("net") && handle("net") != 0 => add(handle_dup(handle("net"), R_CLIENT), "net"),
+            "documents" if !has("diskfs") && disk != 0 => add(proto::fs::open_rw(disk, "home", proto::fs::CREATE | proto::fs::DIR).map_or(0, |(h, _)| h), "documents"),
+            "disk" if !has("diskfs") && disk != 0 => add(handle_dup(disk, R_CLIENT), "disk"),
+            "power" if !has("acpi") && handle("acpi") != 0 => add(handle_dup(handle("acpi"), R_CLIENT), "acpi"),
+            "clock" if !has("time") && handle("time") != 0 => add(handle_dup(handle("time"), R_CLIENT & !proto::time::R_SET), "time"),
+            "random" if !has("rng") && handle("rng") != 0 => add(handle_dup(handle("rng"), R_CLIENT), "rng"),
+            "start-programs" => ok.flags |= SPAWN_MAY_SPAWN,
+            _ => {}
+        }
+    }
+    ok
 }
 
 /// Say which of the permissions a program asks for it was not given. It
