@@ -21,7 +21,7 @@
 //!   selects one, a double click starts it.
 //!
 //! An app is started with my output as its console, the display server
-//! as `arg1` and the root as `arg2`, and the arguments `/etc/apps` gives
+//! as `display` and the root as `root`, and the arguments `/etc/apps` gives
 //! it; I say when it ends. The display server keeps the taskbar above the
 //! windows and leaves its band out of maximized ones, and tells me when
 //! the windows change; I list them again then. Killed, the shell's
@@ -61,6 +61,9 @@ struct App {
     may_spawn: bool,
     /// Its program is in /disk/bin (a package's), not the ramdisk's /bin.
     on_disk: bool,
+    /// The package it came from (`image` for `/etc/apps`'s): its `data` and
+    /// `files` folders are named for it.
+    package: String,
 }
 
 /// One of my surfaces: its window at the display server, what I draw on,
@@ -203,7 +206,7 @@ fn read_apps(root: u64) -> Vec<App> {
         if prog.is_empty() {
             continue;
         }
-        apps.push(App { name: String::from(name), prog: String::from(prog), args: String::from(args.trim()), may_spawn, on_disk: false });
+        apps.push(App { name: String::from(name), prog: String::from(prog), args: String::from(args.trim()), may_spawn, on_disk: false, package: String::from("image") });
     }
     apps
 }
@@ -228,7 +231,7 @@ fn package_apps(disk: u64) -> Vec<App> {
         let Ok(text) = read_file(disk, &path) else { continue };
         for (k, v) in tpk::fields(core::str::from_utf8(&text).unwrap_or("")) {
             if let (true, Ok(a)) = (k == "app", tpk::App::parse(v)) {
-                apps.push(App { name: a.title, prog: a.program, args: a.args, may_spawn: false, on_disk: true });
+                apps.push(App { name: a.title, prog: a.program, args: a.args, may_spawn: false, on_disk: true, package: n.clone() });
             }
         }
     }
@@ -402,14 +405,24 @@ impl Shell {
             a.flags |= SPAWN_MAY_SPAWN;
         }
         let out = handle_dup(console::output(), R_CALL | R_GRANT);
-        let given = [(0, "self"), (if is_err(out) { 0 } else { out }, "console"), (self.disp, "arg1"), (self.root, "arg2")];
+        let mut given = vec![(0, "self"), (if is_err(out) { 0 } else { out }, "console")];
+        // What every app gets, by name (docs/apps.md): the display server
+        // without SHOW, the root read-only, its own folder on /disk and its
+        // package's read-only data. Copies of mine, closed once it has its own.
+        let mut mine = Vec::new();
+        for (h, name) in self.app_handles(app) {
+            mine.push(h);
+            given.push((h, name));
+        }
         for (k, (h, name)) in given.into_iter().enumerate() {
             a.handles[k] = h as u32;
             a.names[k] = handle_name(name);
         }
         let h = spawn(&a);
-        if !is_err(out) {
-            handle_close(out); // the app has its own copy
+        for c in mine.into_iter().chain([out]) {
+            if !is_err(c) {
+                handle_close(c); // the app has its own copy
+            }
         }
         if is_err(h) {
             return println!("shell: {}: {}", app.name, err_name(h));
@@ -417,6 +430,49 @@ impl Shell {
         println!("shell: started {}", app.name);
         let name = app.name.clone();
         self.tasks.push((h, name));
+    }
+
+    /// The handles app `app` is started with besides `self` and `console`,
+    /// new ones to close afterwards: `display`, `root`, and when `/disk` is
+    /// there `data` (`var/apps/<package>`, made if missing) and `files`
+    /// (`share/<package>`, if the package has any).
+    fn app_handles(&self, app: &App) -> Vec<(u64, &'static str)> {
+        let mut v = Vec::new();
+        let d = handle_dup(self.disp, R_CLIENT & !display::R_SHOW);
+        if !is_err(d) {
+            v.push((d, "display"));
+        }
+        let r = handle_dup(self.root, R_CLIENT & !fs::R_WRITE);
+        if !is_err(r) {
+            v.push((r, "root"));
+        }
+        if self.disk != 0 {
+            // Each level of var/apps/<package>; the last is its `data`.
+            let mut path = String::new();
+            for part in ["var", "apps", app.package.as_str()] {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(part);
+                match fs::open_rw(self.disk, &path, fs::CREATE | fs::DIR) {
+                    Ok((h, _)) if part == app.package => v.push((h, "data")),
+                    Ok((h, _)) => {
+                        handle_close(h);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mut share = String::from("share/");
+            share.push_str(&app.package);
+            if let Ok((h, _)) = fs::open(self.disk, &share) {
+                let ro = handle_dup(h, R_CLIENT & !fs::R_WRITE);
+                handle_close(h);
+                if !is_err(ro) {
+                    v.push((ro, "files"));
+                }
+            }
+        }
+        v
     }
 
     fn power_off(&mut self) {

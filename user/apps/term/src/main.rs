@@ -232,7 +232,7 @@ fn main() {
         [_, _, x, y, ..] => (x, y),
         _ => (120, 60),
     };
-    let (disp, root) = (handle("arg1"), handle("arg2"));
+    let (disp, root) = (app_handle("display", 1), app_handle("root", 2));
     let (ui, mono) = match (toolkit::load_font(root, "fonts/inter.ttf"), toolkit::load_font(root, "fonts/mono.ttf")) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return println!("term: {}", e),

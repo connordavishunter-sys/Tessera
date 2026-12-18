@@ -100,6 +100,33 @@ pub fn handle(name: &str) -> u64 {
     if is_err(r) { 0 } else { r }
 }
 
+/// A handle my spawner gave me for what the app is: `name` (`display`,
+/// `root`, `data`, `files`: how the shell names them, `docs/apps.md`), or,
+/// for a program started from glaze with `+h`, the `n`th of those (`argN`).
+/// 0 if I have none.
+pub fn app_handle(name: &str, n: usize) -> u64 {
+    match handle(name) {
+        0 => handle(["arg0", "arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7", "arg8"].get(n).copied().unwrap_or("")),
+        h => h,
+    }
+}
+
+/// The handle that is the permission `name` (`kx::PERMISSIONS`), if I was
+/// given it: `network` is `net`, `documents` is `documents`, `disk`,
+/// `power` is `acpi`, `clock` is `time`, `random` is `rng`. `None` if the
+/// shell didn't grant it (or it isn't a handle: `start-programs`).
+pub fn permission(name: &str) -> Option<u64> {
+    let handle_name = match name {
+        "network" => "net",
+        "documents" | "disk" => name,
+        "power" => "acpi",
+        "clock" => "time",
+        "random" => "rng",
+        _ => return None,
+    };
+    Some(handle(handle_name)).filter(|&h| h != 0)
+}
+
 static SERVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The owner handle of my own endpoint (`self`), which a server receives

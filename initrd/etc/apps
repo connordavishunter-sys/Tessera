@@ -1,7 +1,8 @@
 # The apps the shell's start menu and desktop show (user/apps/shell).
 # name     program     arguments
 #
-# Each gets the display server (arg1) and the root directory (arg2);
+# Each gets the display server (`display`) and the root directory (`root`),
+# and with /disk its own `data` folder (docs/apps.md);
 # `-s` before the program lets it start programs of its own. Installed
 # packages add theirs (tpkg install demo, fonts, widgets).
 Terminal   -s term     80 24 120 60

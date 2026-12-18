@@ -53,7 +53,7 @@ fn main() {
     };
     let frames = num().unwrap_or(0).max(0) as u64;
     let (w, h) = (w as usize, h as usize);
-    let disp = handle("arg1");
+    let disp = app_handle("display", 1);
     // My endpoint, where the display server says a frame is on screen.
     let ep = ep_create(proto::protocol_index("ping").unwrap_or(0));
     let to = if is_err(ep) { ep } else { handle_mint(ep, R_SEND | R_GRANT, 0) };

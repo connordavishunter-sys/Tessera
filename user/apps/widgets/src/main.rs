@@ -26,13 +26,13 @@ fn main() {
     };
     let name = args.split_whitespace().nth(2).unwrap_or("clay");
     let Some(t) = Theme::by_name(name) else { return println!("widgets: no theme {}", name) };
-    let ui = match toolkit::load_font(handle("arg2"), "fonts/inter.ttf") {
+    let ui = match toolkit::load_font(app_handle("root", 2), "fonts/inter.ttf") {
         Ok(f) => f,
         Err(e) => return println!("widgets: {}", e),
     };
     let mut g = Gallery::new();
     let (w, h) = g.size(&ui, &t);
-    let mut app = match App::new(handle("arg1"), t, ui, gallery::TITLE, w, h, x, y) {
+    let mut app = match App::new(app_handle("display", 1), t, ui, gallery::TITLE, w, h, x, y) {
         Ok(app) => app,
         Err(e) => return println!("widgets: {}", err_name(e)),
     };

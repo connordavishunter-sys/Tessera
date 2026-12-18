@@ -955,6 +955,9 @@ def test_terminal(m, st):
     x, y = control(TERM_X, width, 1)
     expect_after(lambda: click(x, TERM_Y + y), r"term: closed\n", r"shell: Terminal ended\n")
     check(m.run("ps").count(" glaze ") == tasks, "its glaze ended too", m.run("ps"))
+    # The shell started it with its own `data` folder on /disk, made then.
+    out = m.run("ls /disk/var/apps")
+    check("image" in out, "the terminal's data folder", out)
     check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")

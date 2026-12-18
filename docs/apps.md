@@ -237,6 +237,13 @@ Each step leaves `make test` passing.
 2. **Named handles and the "always" set**: the shell spawns apps with
    `display`, `data`, `files` and `root` by name; ulib's `permission()`;
    apps move off positional `arg1`/`arg2`. No prompts yet.
+   *Done*: the shell gives `display` (without `SHOW`), `root` (read-only),
+   and with `/disk` `data` (`var/apps/<package>/`, made if missing; `image`
+   for `/etc/apps`'s) and `files` (`share/<package>/`, read-only, if there
+   is one); ulib has `app_handle(name, n)`, which falls back to `argN` for
+   programs glaze starts with `+h`, and `permission(name)` (the handle for
+   network, documents, disk, power, clock, random). demo, term, fonts and
+   widgets use them. `files` is untested: no package app has a `share/` yet.
 3. **Grants and the prompt**: the grants file, the prompt surface (with a
    `gfxref prompt` reference for the GUI test), Allow and Don't start, image
    apps trusted. The terminal gets net, `/disk` and the rest, which fixes
