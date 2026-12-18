@@ -905,7 +905,10 @@ impl Net {
 /// smoltcp's port numbers, sequence numbers and DHCP and DNS IDs: hard
 /// to guess, not secret.)
 fn random_u64() -> u64 {
-    for _ in 0..10 {
+    // CPUID leaf 1, ECX bit 30: without it (QEMU's qemu64 under TCG) RDRAND
+    // is an invalid opcode.
+    let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+    for _ in 0..if has_rdrand { 10 } else { 0 } {
         let mut v = 0u64;
         if unsafe { core::arch::x86_64::_rdrand64_step(&mut v) } == 1 {
             return v;
