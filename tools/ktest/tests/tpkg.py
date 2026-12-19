@@ -115,12 +115,12 @@ def test_tpkg_list(m, st):
     out = tpkg(m, st, "list")
     want = ("installed:\n  (nothing)\navailable:\n"
             "  broken 1.0           Not what the index says (a test package)\n"
-            "  demo 1.0             A display client: a picture in a window, still or animated\n"
-            "  fetch 1.0            Get a web page over HTTP or HTTPS\n"
+            "  demo 1.1             A display client: a picture in a window, still or animated\n"
+            "  fetch 1.1            Get a web page over HTTP or HTTPS\n"
             "                         fetch asks for: network\n"
-            "  fonts 1.0            The toolkit's sample scene: text at several sizes, a button, a field\n"
+            "  fonts 1.1            The toolkit's sample scene: text at several sizes, a button, a field\n"
             "  greet 0.3.1          Says hello (a test package)\n"
-            "  widgets 1.0          The toolkit's widgets in a guest book: fields, buttons, labels\n")
+            "  widgets 1.1          The toolkit's widgets in a guest book: fields, buttons, labels\n")
     check(out == want, "tpkg list", out)
 
 
@@ -131,7 +131,7 @@ def test_tpkg_install(m, st):
     package the server hasn't, or one whose bytes aren't what the index
     says, is refused, and the last writes nothing."""
     out = tpkg(m, st, "install greet")
-    check(re.fullmatch(r"tpkg: installed demo 1\.0 \(a dependency\) \(1 file, \d+ bytes\)\n"
+    check(re.fullmatch(r"tpkg: installed demo 1\.1 \(a dependency\) \(1 file, \d+ bytes\)\n"
                        r"tpkg: installed greet 0\.3\.1 \(2 files, \d+ bytes\)\n", out), "tpkg install greet", out)
     out = m.run("ls /disk/var/tpkg")
     check(re.fullmatch(r" +\d+  demo\n +\d+  greet\n", out), "ls /disk/var/tpkg", out)
@@ -148,7 +148,7 @@ def test_tpkg_install(m, st):
     check(out == "tpkg: packages/broken-1.0.tpk: not what the index says (size or SHA-256)\n", "a package unlike the index", out)
     check("broken" not in m.run("ls /disk/share") and "broken" not in m.run("ls /disk/var/tpkg"), "broken left files")
     out = tpkg(m, st, "list")
-    check(out.startswith("installed:\n  demo 1.0             A display client: a picture in a window, still or animated (a dependency)\n"
+    check(out.startswith("installed:\n  demo 1.1             A display client: a picture in a window, still or animated (a dependency)\n"
                          "  greet 0.3.1          Says hello (a test package)\navailable:\n  broken 1.0 "), "tpkg list after", out)
     check("  demo " not in out.split("available:")[1] and "  greet " not in out.split("available:")[1], "installed ones not offered", out)
 
@@ -174,7 +174,7 @@ def test_tpkg_upgrade(m, st):
     out = tpkg(m, st, "list")
     check(f"  {'greet 0.4':<20} Says hello, and the news (a test package) (newer than the installed 0.3.1)\n" in out, "list offers 0.4", out)
     out = tpkg(m, st, "upgrade")
-    check(re.fullmatch(r"tpkg: installed fonts 1\.0 \(a dependency\) \(1 file, \d+ bytes\)\n"
+    check(re.fullmatch(r"tpkg: installed fonts 1\.1 \(a dependency\) \(1 file, \d+ bytes\)\n"
                        r"tpkg: upgraded greet 0\.3\.1 to 0\.4 \(2 files, \d+ bytes\)\n", out), "tpkg upgrade", out)
     check(m.run("cat /disk/share/greet/news") == "greet 0.4 is out\n", "0.4's new file")
     out = m.run("ls /disk/share/greet")
@@ -230,7 +230,7 @@ def test_tpkg_remove(m, st):
     out = m.run("ls /disk/var/grants") + m.run("ls /disk/var/apps")
     check("greet" not in out and "fonts" in out, "remove greet took its grants and data", out)
     out = tpkg(m, st, "remove --keep-data fonts")
-    check(out == "tpkg: removed fonts 1.0 (1 file)\ntpkg: kept its data in /disk/var/apps/fonts\n", "remove fonts", out)
+    check(out == "tpkg: removed fonts 1.1 (1 file)\ntpkg: kept its data in /disk/var/apps/fonts\n", "remove fonts", out)
     check("sub" in m.run("ls /disk/var/apps/fonts"), "fonts' data kept")
     m.run("rm /disk/var/apps/fonts/sub/note")
     m.run("rm /disk/var/apps/fonts/sub")
@@ -244,7 +244,7 @@ def test_tpkg_remove(m, st):
     # A file missing: undone.
     m.run("rm /disk/bin/demo.kx")
     out = tpkg(m, st, "list")
-    check(out.startswith("tpkg: demo 1.0 was installed only in part: undoing it\ninstalled:\n  (nothing)\n"), "an install undone", out)
+    check(out.startswith("tpkg: demo 1.1 was installed only in part: undoing it\ninstalled:\n  (nothing)\n"), "an install undone", out)
     check(tpkg(m, st, "remove demo") == "tpkg: demo isn't installed\n", "demo undone")
 
 
@@ -255,7 +255,7 @@ def test_tpkg_install_all(m, st):
         out = tpkg(m, st, f"install {name}", timeout=120)
         # fetch asks for the network (its KX manifest), and install says so.
         asks = "tpkg: fetch asks for: network\n" if name == "fetch" else ""
-        check(re.fullmatch(rf"{asks}tpkg: installed {name} 1\.0 \(1 file, \d+ bytes\)\n", out), f"tpkg install {name}", out)
+        check(re.fullmatch(rf"{asks}tpkg: installed {name} 1\.1 \(1 file, \d+ bytes\)\n", out), f"tpkg install {name}", out)
     out = m.run("ls /disk/bin")
     check(all(f"{p}.kx" in out for p in PACKAGES), "ls /disk/bin", out)
     # run says what a program asks for that it wasn't given, and starts it
