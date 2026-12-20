@@ -297,6 +297,25 @@ pub const SYS_THREAD_CREATE: u64 = 45;
 /// the same as `exit`: the task ends, and every thread with it, as it does
 /// when any thread calls `exit` or faults.
 pub const SYS_THREAD_EXIT: u64 = 46;
+/// `futex_wait(addr, expected, timeout_ms)`: if the 32-bit word at `addr`
+/// (4-aligned, in the caller's memory) still holds `expected`, block until
+/// another thread of the task calls `futex_wake` on `addr` (returns 0) or
+/// the timeout passes (`E_TIMEOUT`; `TIMEOUT_NEVER` waits for good). If it
+/// holds anything else, returns `E_AGAIN` without blocking. The check and
+/// the block are one step, so a wake can't slip between them.
+pub const SYS_FUTEX_WAIT: u64 = 47;
+/// `futex_wake(addr, count)`: wake up to `count` threads of this task
+/// blocked in `futex_wait` on `addr`; returns how many it woke.
+pub const SYS_FUTEX_WAKE: u64 = 48;
+/// `set_tls(base)`: set the calling thread's thread pointer (the x86_64 FS
+/// base, what `%fs:0` reads) to `base`, a user address below 2^47. Each
+/// thread has its own and starts with 0; the kernel keeps it across
+/// context switches. Nothing else touches it: the program builds its own
+/// TLS block (from the `.tdata` and `.tbss` that `user/pie.ld` brackets
+/// with `__tls_*` symbols) and points the register at it, as a C library's
+/// `__set_thread_area` does. `E_INVAL` for a non-user address,
+/// `E_UNSUPPORTED` where the kernel has no such register (`um`).
+pub const SYS_SET_TLS: u64 = 49;
 /// Threads a task may have besides its first.
 pub const MAX_THREADS: usize = 16;
 /// The largest stack `thread_create` maps (1 MiB).
@@ -368,6 +387,8 @@ pub const E_IO: u64 = -16i64 as u64;
 /// The task's memory limit (`TaskInfo::mem_limit`) doesn't leave room for
 /// it.
 pub const E_LIMIT: u64 = -17i64 as u64;
+/// `futex_wait`: the word no longer held the expected value.
+pub const E_AGAIN: u64 = -18i64 as u64;
 
 pub fn is_err(v: u64) -> bool {
     (v as i64) < 0
@@ -392,6 +413,7 @@ pub fn err_name(v: u64) -> &'static str {
         E_FULL => "E_FULL",
         E_IO => "E_IO",
         E_LIMIT => "E_LIMIT",
+        E_AGAIN => "E_AGAIN",
         _ if is_err(v) => "error",
         _ => "ok",
     }
@@ -564,6 +586,7 @@ pub const TASK_WAIT_REPLY: u64 = 5;
 pub const TASK_ZOMBIE: u64 = 6;
 pub const TASK_SLEEPING: u64 = 7;
 pub const TASK_WAITING: u64 = 8;
+pub const TASK_FUTEX: u64 = 9;
 
 pub fn task_state_name(s: u64) -> &'static str {
     match s {
@@ -576,6 +599,7 @@ pub fn task_state_name(s: u64) -> &'static str {
         TASK_ZOMBIE => "zombie",
         TASK_SLEEPING => "sleeping",
         TASK_WAITING => "wait-blocked",
+        TASK_FUTEX => "futex-blocked",
         _ => "?",
     }
 }

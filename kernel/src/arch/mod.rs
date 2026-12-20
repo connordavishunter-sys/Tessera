@@ -30,6 +30,8 @@
 //!     `idle` (wait for an interrupt, in the idle task), and the user FPU
 //!     state: `fpu_reset` (a task starts with clean registers) and
 //!     `fpu_switch` (the next task's registers, on a task switch).
+//!     and the thread pointer: `tls_reset`, `tls_switch` and `tls_set` (the
+//!     FS base of x86_64; `um` has none and refuses `set_tls`).
 //!   * Memory: `PHYS_OFFSET` (where the kernel sees physical memory),
 //!     `IMAGE_VIRT` (the window for copies of task images),
 //!     `read_cr3`/`write_cr3` (the current address space's top table),

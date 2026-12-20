@@ -1,0 +1,5 @@
+[package]
+name = "edit-model"
+version = "0.1.0"
+edition = "2024"
+description = "The model of a text editor: lines, cursor, selection, undo, find"

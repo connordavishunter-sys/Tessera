@@ -89,6 +89,9 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_INITRD_READ => initrd_read(a, b, c),
         SYS_THREAD_CREATE => thread_create(a, b, c),
         SYS_THREAD_EXIT => task::exit_thread(a & 0xFF),
+        SYS_FUTEX_WAIT => futex_wait(a, b, c),
+        SYS_FUTEX_WAKE => futex_wake(a, b),
+        SYS_SET_TLS => set_tls(a),
         _ => E_INVAL,
     };
     f.set_syscall_result(ret);

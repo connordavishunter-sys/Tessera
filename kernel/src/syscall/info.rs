@@ -111,6 +111,7 @@ pub(super) fn task_info(tid: u64, uptr: u64) -> u64 {
             State::Zombie => TASK_ZOMBIE,
             State::Sleeping => TASK_SLEEPING,
             State::Waiting => TASK_WAITING,
+            State::Futex => TASK_FUTEX,
         },
         name: th.name,
         cpu_ns: th.cpu_ns,

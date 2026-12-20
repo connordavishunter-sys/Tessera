@@ -49,6 +49,7 @@ pub fn schedule() {
         program_timer();
     }
     arch::fpu_switch(next);
+    arch::tls_switch(next);
     let old = &mut kk.tasks[cur].ksp as *mut u64;
     let new = kk.tasks[next].ksp;
     unsafe { switch_context(old, new) };
@@ -114,7 +115,7 @@ pub(super) fn expire_timeouts(now: u64) {
         }
     }
     for t in kk.tasks.iter_mut() {
-        let blocked = matches!(t.state, State::Sending | State::Receiving | State::WaitReply | State::Sleeping | State::Waiting);
+        let blocked = matches!(t.state, State::Sending | State::Receiving | State::WaitReply | State::Sleeping | State::Waiting | State::Futex);
         if t.deadline == 0 || !blocked {
             continue;
         }
@@ -125,7 +126,7 @@ pub(super) fn expire_timeouts(now: u64) {
         match t.state {
             // The other side never sees it: a sender is simply no longer
             // blocked on it, and a late reply gets E_NOT_WAITING.
-            State::Sending | State::Receiving | State::WaitReply | State::Waiting => t.status = E_TIMEOUT,
+            State::Sending | State::Receiving | State::WaitReply | State::Waiting | State::Futex => t.status = E_TIMEOUT,
             State::Sleeping => t.status = 0,
             _ => continue,
         }

@@ -439,11 +439,19 @@ pub fn elf2kx(elf: &[u8], opts: &Options) -> Result<Vec<u8>, String> {
     if phdrs.iter().any(|p| p.kind == PT_INTERP) {
         return Err("the program asks for a dynamic linker (PT_INTERP); link with --no-dynamic-linker".into());
     }
-    if phdrs.iter().any(|p| p.kind == PT_TLS) {
-        return Err("thread-local storage (PT_TLS) is not supported".into());
-    }
     let mut loads: Vec<Phdr> = phdrs.iter().copied().filter(|p| p.kind == PT_LOAD && p.memsz > 0).collect();
     loads.sort_by_key(|p| p.vaddr);
+    // Thread-local storage needs nothing from the image: the template
+    // (.tdata) is in a loaded segment like any data, .tbss takes no space,
+    // and the program makes each thread's block itself and points the
+    // thread pointer at it (`set_tls`; user/pie.ld says where the template
+    // is). So a PT_TLS header is accepted, as long as its template is in
+    // what gets loaded.
+    for t in phdrs.iter().filter(|p| p.kind == PT_TLS && p.filesz > 0) {
+        if !loads.iter().any(|l| t.vaddr >= l.vaddr && t.vaddr + t.filesz <= l.vaddr + l.filesz) {
+            return Err("the thread-local template (.tdata) isn't in a loaded segment".into());
+        }
+    }
     let first = loads.first().ok_or("no loadable segments")?;
     let base = first.vaddr & !(kx::PAGE as u64 - 1);
     let page = kx::PAGE as u64;

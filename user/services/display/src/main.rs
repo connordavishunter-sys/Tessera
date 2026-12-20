@@ -427,6 +427,11 @@ struct Resize {
 }
 
 struct Display {
+    /// The clipboard, its generation (changes with it), and a clip that is
+    /// still arriving.
+    clip: ulib::alloc::vec::Vec<u8>,
+    clip_gen: u64,
+    clip_new: ulib::alloc::vec::Vec<u8>,
     screen: Option<Screen>,
     on: bool,
     pointer: (usize, usize),
@@ -463,6 +468,32 @@ struct Display {
 const NONE: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
 impl Display {
+    /// A piece of a clip (`CLIP_SET`).
+    fn clip_set(&mut self, m: &Message) -> u64 {
+        let (off, total) = (m.args[0] as usize, m.args[1] as usize);
+        if total > CLIP_MAX {
+            self.clip_new.clear();
+            return E_FULL;
+        }
+        if off == 0 {
+            self.clip_new.clear();
+        }
+        let n = (m.len as usize).min(MSG_DATA);
+        if off != self.clip_new.len() || off + n > total {
+            self.clip_new.clear();
+            return E_INVAL;
+        }
+        self.clip_new.extend_from_slice(&m.data[..n]);
+        if self.clip_new.len() == total {
+            core::mem::swap(&mut self.clip, &mut self.clip_new);
+            self.clip_new.clear();
+            self.clip_gen += 1;
+        } else if n == 0 {
+            self.clip_new.clear();
+            return E_INVAL; // no progress
+        }
+        0
+    }
     fn turn_on(&mut self) -> u64 {
         let Some(s) = self.screen.as_ref() else { return E_INVAL };
         if self.on {
@@ -1320,6 +1351,9 @@ fn main() {
     let mut hi = HandleInfo::default();
     handle_info(service(), &mut hi);
     let mut d = Display {
+        clip: ulib::alloc::vec::Vec::new(),
+        clip_gen: 0,
+        clip_new: ulib::alloc::vec::Vec::new(),
         screen,
         on: false,
         pointer,
@@ -1428,6 +1462,15 @@ fn main() {
                 } else {
                     E_NOENT
                 }
+            }
+            CLIP_SET => d.clip_set(&m),
+            CLIP_GET => {
+                let off = (m.args[0] as usize).min(d.clip.len());
+                let n = (d.clip.len() - off).min(MSG_DATA);
+                out.set_bytes(&d.clip[off..off + n]);
+                out.args[0] = d.clip.len() as u64;
+                out.args[1] = d.clip_gen;
+                0
             }
             _ => E_INVAL, // the kernel lets nothing else through
         };

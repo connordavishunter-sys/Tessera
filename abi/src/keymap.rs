@@ -5,6 +5,8 @@
 /// left and right Ctrl, left and right Shift.
 pub const MOD_CTRL: u8 = 0x11;
 pub const MOD_SHIFT: u8 = 0x22;
+/// Either Alt.
+pub const MOD_ALT: u8 = 0x44;
 /// The first modifier key's usage (`0xE0` to `0xE7`: Ctrl, Shift, Alt, GUI;
 /// left, then right).
 pub const KEY_MODS: u16 = 0xE0;

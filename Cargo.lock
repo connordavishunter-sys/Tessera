@@ -44,6 +44,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 
 [[package]]
+name = "browse"
+version = "0.1.0"
+dependencies = [
+ "calendar",
+]
+
+[[package]]
 name = "build-support"
 version = "0.1.0"
 dependencies = [
@@ -160,6 +167,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "edit"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "build-support",
+ "edit-model",
+ "toolkit",
+ "ulib",
+]
+
+[[package]]
+name = "edit-model"
+version = "0.1.0"
+
+[[package]]
 name = "edu"
 version = "0.1.0"
 dependencies = [
@@ -174,6 +196,16 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "explorer"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "build-support",
+ "toolkit",
+ "ulib",
+]
 
 [[package]]
 name = "fetch"
@@ -765,6 +797,7 @@ name = "toolkit"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "browse",
  "gfx",
  "ulib",
 ]

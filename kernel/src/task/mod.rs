@@ -47,6 +47,8 @@ pub enum State {
     Sleeping,
     /// In `task_wait` until task `target` (serial `wait_serial`) ends.
     Waiting,
+    /// In `futex_wait` on `futex_addr` until woken or `deadline`.
+    Futex,
 }
 
 pub struct Task {
@@ -86,6 +88,8 @@ pub struct Task {
     pub exit_code: u64,
     /// The serial number of the task this one waits for (`Waiting`).
     pub wait_serial: u64,
+    /// The address (in its task's memory) a `Futex` thread waits on.
+    pub futex_addr: u64,
     /// The argument string it was spawned with.
     pub args: [u8; ARGS_MAX],
     pub args_len: usize,
@@ -195,6 +199,7 @@ impl Task {
         handle_serial: 0,
         exit_code: 0,
         wait_serial: 0,
+        futex_addr: 0,
         args: [0; ARGS_MAX],
         args_len: 0,
         image: &[],
@@ -368,5 +373,6 @@ use arch::switch_context;
 /// first switched to, with clean FPU registers.
 pub(super) fn init_kstack(tid: usize, tf: TrapFrame) -> u64 {
     arch::fpu_reset(tid);
+    arch::tls_reset(tid);
     arch::init_user_kstack(kstack_top(tid), tf)
 }

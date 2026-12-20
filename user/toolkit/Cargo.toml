@@ -12,3 +12,4 @@ doctest = false
 abi.workspace = true
 ulib.workspace = true
 gfx.workspace = true
+browse.workspace = true

@@ -8,6 +8,7 @@ use crate::*;
 /// their surfaces again. `display activate <surface>`: shown if minimized,
 /// raised and given the keyboard. `display minimize <surface>`: hidden.
 /// `display list`: the windows, bottom to top, with their titles.
+/// `display clip [text]`: the shared clipboard, or put text on it.
 pub(crate) fn display(mut parts: core::str::SplitWhitespace) {
     let h = handle("display");
     let r = match parts.next() {
@@ -40,7 +41,17 @@ pub(crate) fn display(mut parts: core::str::SplitWhitespace) {
             None => return println!("usage: display minimize <surface>"),
         },
         Some("list") => list(h),
-        _ => return println!("usage: display [on|off|crash|activate <surface>|minimize <surface>|list]"),
+        // `display clip`: the clipboard's text; `display clip <text>` sets it.
+        Some("clip") => {
+            let rest: ulib::alloc::vec::Vec<&str> = parts.collect();
+            if rest.is_empty() {
+                proto::display::clip_get(h).map(|s| println!("display: clipboard: {} bytes\n{}", s.len(), s))
+            } else {
+                let text = rest.join(" ");
+                proto::display::clip_set(h, &text).map(|_| println!("display: clipboard set, {} bytes", text.len()))
+            }
+        }
+        _ => return println!("usage: display [on|off|crash|activate <surface>|minimize <surface>|list|clip [text]]"),
     };
     if let Err(e) = r {
         println!("display: {}", e);

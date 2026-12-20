@@ -1,0 +1,29 @@
+[package]
+name = "explorer"
+version = "0.1.0"
+edition = "2024"
+description = "A file explorer"
+
+[[bin]]
+name = "explorer"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi.workspace = true
+ulib.workspace = true
+toolkit.workspace = true
+
+# It browses what it is given: your documents, the disk, and the system's
+# files (read-only). It is in the image, which the shell trusts, so nothing
+# is asked of the user. Opening a file starts the editor on it.
+[package.metadata.kiln]
+permissions = [
+    { name = "documents", reason = "to browse and change your files" },
+    { name = "disk", reason = "to browse the disk" },
+    { name = "start-programs", reason = "to open a file in the editor" },
+]
+
+[build-dependencies]
+build-support.workspace = true

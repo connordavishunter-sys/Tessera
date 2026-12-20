@@ -546,3 +546,36 @@ fn gallery() {
     assert!(matches!(g.input(Input::Release(r.x0 + 2, r.y0 + 2), &f, &t), Some(Done::Cleared)));
     assert_eq!(g.ui.text(g.name), "");
 }
+
+#[test]
+fn grid_selects_and_copies() {
+    use gfx::grid::Grid;
+    let mut g = Grid::new(10, 4);
+    g.write(b"hello world\r\nfoo bar\r\n");
+    assert_eq!(g.selected_text(), None);
+    // A drag over "lo wor" (the first line wraps at 10 columns: "hello worl", "d").
+    g.select_start(0, 3);
+    g.select_to(0, 8);
+    assert!(g.has_selection());
+    assert_eq!(g.selected_text().as_deref(), Some("lo wor"));
+    // Backwards is the same.
+    g.select_start(0, 8);
+    g.select_to(0, 3);
+    assert_eq!(g.selected_text().as_deref(), Some("lo wor"));
+    // Over lines: blanks at the end of a line are left off.
+    g.select_start(1, 0);
+    g.select_to(2, 2);
+    assert_eq!(g.selected_text().as_deref(), Some("d\nfoo"));
+    // A word, a line.
+    g.select_word(2, 5);
+    assert_eq!(g.selected_text().as_deref(), Some("bar"));
+    g.select_line(0);
+    assert_eq!(g.selected_text().as_deref(), Some("hello worl"));
+    // Only the cell pressed on is not a selection to keep.
+    g.select_start(0, 1);
+    assert!(!g.has_selection());
+    // Output takes it away.
+    g.select_word(2, 1);
+    g.write(b"x");
+    assert_eq!(g.selected_text(), None);
+}

@@ -1,0 +1,8 @@
+[package]
+name = "browse"
+version = "0.1.0"
+edition = "2024"
+description = "The model of a file explorer and a file picker: places, folders, a listing, a selection, and the rules for names"
+
+[dependencies]
+calendar.workspace = true

@@ -586,7 +586,7 @@ START_X = BAR_PAD + 20
 MENU_W, ITEM_H, MENU_PAD, MENU_SEP = 240, 36, 8, 9
 CELL_W, CELL_H, DESK_PAD = 96, 100, 16
 # initrd/etc/apps's, then the installed packages' (tests.tpkg), by name.
-APPS = ("Terminal", "Demo", "Fonts", "Widgets")
+APPS = ("Terminal", "Editor", "Files", "Demo", "Fonts", "Widgets")
 FONTS = APPS.index("Fonts")
 
 
@@ -814,8 +814,8 @@ def test_desktop(m, st):
     # A click selects an icon; a double click starts its app.
     click(*icon(FONTS))
     check_icons(FONTS, "an icon selected")
-    click(*icon(3))
-    check_icons(3, "another icon selected")
+    click(*icon(len(APPS) - 1))
+    check_icons(len(APPS) - 1, "another icon selected")
     time.sleep(0.6)  # not a double click with the last
     _, f, _ = expect_after(lambda: (click(*icon(FONTS), away=False), click(*icon(FONTS))),
                            r"shell: started Fonts\n", r"fonts: surface (\d+), 520x240 at 200,80 ", r"shell: 'Fonts' focused\n")
@@ -966,6 +966,259 @@ def test_terminal(m, st):
     check_screen(m, st, "after the terminal")
 
 
+EDIT_X, EDIT_Y, EDIT_COLS, EDIT_ROWS = 160, 80, 90, 28  # initrd/etc/apps
+
+
+def test_editor(m, st):
+    """The text editor, `edit`, started from its desktop icon (it is in the
+    image, so the shell gives it the documents folder, /disk/home, without
+    asking). Typed text is kept: Ctrl+S asks for a name in the status line,
+    saves there (written beside, then renamed), and the file is what was
+    typed, with a final newline. Ctrl+O opens it again, two lines. Changed
+    text is not lost to Ctrl+Q without an answer: n keeps the window, y ends
+    it."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        w, h, _ = shot(st)
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.05)
+
+    def click(x, y):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time +diskfs shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    icon = (DESK_PAD + CELL_W // 2, DESK_PAD + 30 + APPS.index("Editor") * CELL_H)
+    expect_after(lambda: (click(*icon), click(*icon)),
+                 r"shell: started Editor\n", rf"edit: surface (\d+), {EDIT_COLS}x{EDIT_ROWS} cells at \d+,\d+ \(clay\)\n", timeout=10)
+    time.sleep(0.5)
+    # Typed, and saved under a name asked for in the status line.
+    type_text(st, "Hello kiln\nsecond line")
+    expect_after(lambda: (sendkeys(st, "ctrl-s"), time.sleep(0.3), type_text(st, "note.txt\n")),
+                 r"edit: saved note.txt \(23 bytes\)\n")
+    out = m.run("cat /disk/home/note.txt")
+    check(out == "Hello kiln\nsecond line\n", "the saved file", out)
+    check("note.txt.tmp~" not in m.run("ls /disk/home"), "the temporary file is gone", m.run("ls /disk/home"))
+    # Opened again (the text is saved, so nothing is asked first).
+    expect_after(lambda: (sendkeys(st, "ctrl-o"), time.sleep(0.3), type_text(st, "note.txt\n")),
+                 r"edit: opened note.txt \(2 lines\)\n")
+    # Save as, over the name it has: the picker asks before replacing it
+    # (the first Enter), and saves on the second.
+    type_text(st, "!")
+    sendkeys(st, "ctrl-shift-s")
+    time.sleep(0.4)
+    start_ = len(m.text())
+    sendkeys(st, "ret")
+    time.sleep(0.6)
+    check("edit: saved" not in m.text()[start_:], "the picker asks before replacing a file")
+    expect_after(lambda: sendkeys(st, "ret"), r"edit: saved note.txt \(\d+ bytes\)\n")
+    # A change and Ctrl+Q: asked; n keeps the window, y closes it.
+    type_text(st, "x")
+    sendkeys(st, "ctrl-q")
+    time.sleep(0.3)
+    type_text(st, "n")
+    time.sleep(0.5)
+    check("edit: closed" not in m.text()[start:], "n keeps the window")
+    expect_after(lambda: (sendkeys(st, "ctrl-q"), time.sleep(0.3), type_text(st, "y")),
+                 r"edit: closed\n", r"shell: Editor ended\n")
+    check(m.run("cat /disk/home/note.txt") == "Hello kiln\nsecond line\n", "the file is as saved, not as discarded")
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the editor")
+
+
+def test_clipboard(m, st):
+    """The clipboard the display server keeps, shared by every program.
+    Text copied in the editor (select all, Ctrl+C) is what `display clip`
+    says; text put there with `display clip` is pasted into the editor by
+    Ctrl+V (and saved). In the terminal a triple click selects a line
+    (drawn highlighted) and Ctrl+Shift+C copies it; Ctrl+Shift+V types the
+    clipboard into the terminal's glaze, which runs it."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.02)
+
+    def click(x, y, away=True):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        if away:
+            at(w - 1, h - 1)
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    check(m.run("display clip").startswith("display: clipboard: 0 bytes"), "starts empty", m.run("display clip"))
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time +diskfs shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    # The editor: copy out, paste in.
+    icon = (DESK_PAD + CELL_W // 2, DESK_PAD + 30 + APPS.index("Editor") * CELL_H)
+    expect_after(lambda: (click(*icon, away=False), click(*icon)), r"edit: surface \d+, ", timeout=10)
+    time.sleep(0.5)
+    type_text(st, "from editor")
+    sendkeys(st, "ctrl-a ctrl-c")
+    out = wait_until(m, "display clip", lambda o: "from editor" in o)
+    check(out == "display: clipboard: 11 bytes\nfrom editor\n", "the editor's copy", out)
+    check(m.run("display clip pasted text") == "display: clipboard set, 11 bytes\n", "set from glaze")
+    sendkeys(st, "ctrl-a ctrl-v ctrl-s")
+    time.sleep(0.3)
+    expect_after(lambda: type_text(st, "p.txt\n"), r"edit: saved p.txt \(12 bytes\)\n")
+    check(m.run("cat /disk/home/p.txt") == "pasted text\n", "the editor pasted", m.run("cat /disk/home/p.txt"))
+    expect_after(lambda: sendkeys(st, "ctrl-q"), r"edit: closed\n")
+    # The terminal: select a line, copy; paste a command, run it.
+    icon = (DESK_PAD + CELL_W // 2, DESK_PAD + 30)
+    expect_after(lambda: (click(*icon, away=False), click(*icon)), r"term: surface \d+, ", timeout=10)
+    time.sleep(1)
+    type_text(st, "echo selectme\n")
+    time.sleep(0.5)
+    open("build/test-sample-term.bin", "wb").write(b"x")
+    rw, rh, _ = gfxref("term", "clay", "focused", TERM_COLS, TERM_ROWS, "build/test-sample-term.bin")
+    ch = rh // TERM_ROWS
+    gx, gy = TERM_X + TERM_PAD, TERM_Y + TITLE_H + TERM_PAD
+    row = 4  # the banner's 3 lines, the prompt's, then what echo printed
+    px_, py_ = gx + 10, gy + row * ch + ch // 2
+    for _ in range(3):
+        at(px_, py_, btn("left", True))
+        at(px_, py_, btn("left", False))
+    _, _, px = shot(st)
+    far = gx + 600  # a cell past the text, in the selected row
+    check(px(far, py_) != px(far, gy + (row + 3) * ch + ch // 2), "the selected line is drawn highlighted")
+    sendkeys(st, "ctrl-shift-c")
+    out = wait_until(m, "display clip", lambda o: "selectme" in o)
+    check(out == "display: clipboard: 8 bytes\nselectme\n", "the terminal's copy", out)
+    at(w - 1, h - 1)
+    m.run("echo here > /disk/clipfile")
+    check("clipfile" in m.run("ls /disk"), "a file to remove")
+    check(m.run("display clip rm /disk/clipfile") == "display: clipboard set, 17 bytes\n", "set a command")
+    click(TERM_X + 300, TERM_Y + TITLE_H + 100)
+    sendkeys(st, "ctrl-shift-v")
+    time.sleep(0.2)
+    type_text(st, "\n")
+    out = wait_until(m, "ls /disk", lambda o: "clipfile" not in o, timeout=5)
+    check("clipfile" not in out, "the terminal pasted a command and ran it", out)
+    x, y = control(TERM_X, rw + 2 * TERM_PAD, 1)
+    expect_after(lambda: click(x, TERM_Y + y), r"term: closed\n", r"shell: Terminal ended\n")
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the clipboard")
+
+
+EXPLORER_X, EXPLORER_Y = 180, 100  # initrd/etc/apps
+
+
+def test_explorer(m, st):
+    """The file explorer, `explorer`, started from its desktop icon (it is
+    in the image, so the shell gives it the documents folder and the disk,
+    and may start programs). It lists the documents; Ctrl+Shift+N makes a
+    folder named in its row; F2 renames a file; Ctrl+C, Ctrl+V copies it, and
+    Ctrl+X, Ctrl+V moves the copy into another folder; Enter on a file starts the
+    editor on it; Delete asks, and y removes it; the System place is
+    read-only. Ctrl+Q ends it."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.03)
+
+    def click(x, y, away=True):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        if away:
+            at(w - 1, h - 1)
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    m.run("echo hello > /disk/home/aa.txt")
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time +diskfs shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    icon = (DESK_PAD + CELL_W // 2, DESK_PAD + 30 + APPS.index("Files") * CELL_H)
+    expect_after(lambda: (click(*icon, away=False), click(*icon)), r"explorer: surface \d+, 720x460 at \d+,\d+ \(clay\)\n", timeout=10)
+    time.sleep(0.5)
+    # A folder, named where it is.
+    sendkeys(st, "ctrl-shift-n")
+    time.sleep(0.3)
+    for _ in range(len("New folder")):
+        sendkeys(st, "backspace", gap=0.02)
+    type_text(st, "photos")
+    sendkeys(st, "ret")
+    out = wait_until(m, "ls /disk/home", lambda o: "photos/" in o)
+    check("New folder" not in out, "the folder was named", out)
+    # Down to aa.txt (folders come first, then names), rename it.
+    sendkeys(st, "down f2")
+    time.sleep(0.3)
+    for _ in range(len("aa.txt")):
+        sendkeys(st, "backspace", gap=0.02)
+    type_text(st, "todo.txt")
+    sendkeys(st, "ret")
+    out = wait_until(m, "ls /disk/home", lambda o: "todo.txt" in o)
+    check("aa.txt" not in out, "the file was renamed", out)
+    # Copy it where it is (a new name), then move the copy into photos.
+    expect_after(lambda: sendkeys(st, "ctrl-c ctrl-v"), r"explorer: copied todo copy.txt\n")
+    check("todo copy.txt" in m.run("ls /disk/home"), "the copy", m.run("ls /disk/home"))
+    sendkeys(st, "ctrl-x home ret")  # the copy is selected; photos is first
+    time.sleep(0.3)
+    expect_after(lambda: sendkeys(st, "ctrl-v"), r"explorer: moved todo copy.txt\n")
+    check("todo copy.txt" in m.run("ls /disk/home/photos"), "moved into photos", m.run("ls /disk/home/photos"))
+    check("todo copy.txt" not in m.run("ls /disk/home"), "and gone from where it was", m.run("ls /disk/home"))
+    sendkeys(st, "backspace end")  # up a folder; the last file is todo.txt
+    time.sleep(0.3)
+    # Enter opens it in the editor.
+    expect_after(lambda: sendkeys(st, "ret"), r"explorer: opened todo.txt in the editor\n", r"edit: opened todo.txt \(1 lines\)\n", timeout=10)
+    time.sleep(0.5)
+    expect_after(lambda: sendkeys(st, "ctrl-q"), r"edit: closed\n")
+    # Delete asks first: n keeps it, y removes it.
+    sendkeys(st, "delete")
+    time.sleep(0.2)
+    type_text(st, "n")
+    time.sleep(0.3)
+    check("todo.txt" in m.run("ls /disk/home"), "n keeps the file")
+    sendkeys(st, "delete")
+    time.sleep(0.2)
+    type_text(st, "y")
+    wait_until(m, "ls /disk/home", lambda o: "todo.txt" not in o)
+    expect_after(lambda: sendkeys(st, "ctrl-q"), r"explorer: closed\n", r"shell: Files ended\n")
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the explorer")
+
+
 WIDGETS_X, WIDGETS_Y = 240, 140  # initrd/etc/apps
 
 
@@ -1113,7 +1366,7 @@ def test_permissions(m, st):
     add_netapp(st)
     out = tpkg(m, st, "install netapp")
     check("tpkg: netapp asks for: network\n" in out, "tpkg says what it asks for", out)
-    apps = ("Terminal", "Demo", "Fonts", "Netapp", "Widgets")  # the packages by name
+    apps = ("Terminal", "Editor", "Files", "Demo", "Fonts", "Netapp", "Widgets")  # the packages by name
     at(w - 1, h - 1)
     start = len(m.text())
     out = m.run("start -s +display +fs +time +diskfs +net +rng shell")
