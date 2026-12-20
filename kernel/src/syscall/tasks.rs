@@ -92,6 +92,60 @@ pub(super) fn task_wait(h: u64, ms: u64) -> u64 {
     task::k().tasks[cur].status
 }
 
+/// Block the calling thread on the word at `addr` if it still holds
+/// `expected` (see `SYS_FUTEX_WAIT`). One CPU and no preemption inside a
+/// system call: nothing can change the word or call `futex_wake` between
+/// the check and the block.
+pub(super) fn futex_wait(addr: u64, expected: u64, ms: u64) -> u64 {
+    if addr & 3 != 0 {
+        return E_INVAL;
+    }
+    match read_user::<u32>(addr) {
+        None => return E_FAULT,
+        Some(v) if v as u64 != expected as u32 as u64 => return E_AGAIN,
+        Some(_) => {}
+    }
+    if ms == 0 {
+        return E_TIMEOUT;
+    }
+    let k = task::k();
+    let cur = k.current;
+    let me = &mut k.tasks[cur];
+    me.state = State::Futex;
+    me.futex_addr = addr;
+    me.status = 0;
+    me.deadline = deadline(ms);
+    task::schedule();
+    task::k().tasks[cur].status
+}
+
+/// Set the calling thread's thread pointer (see `SYS_SET_TLS`).
+pub(super) fn set_tls(base: u64) -> u64 {
+    if base >= 1 << 47 {
+        return E_INVAL; // not canonical user space: the register would fault
+    }
+    if arch::tls_set(task::current(), base) { 0 } else { E_UNSUPPORTED }
+}
+
+/// Wake up to `count` threads of this task waiting on `addr`.
+pub(super) fn futex_wake(addr: u64, count: u64) -> u64 {
+    let k = task::k();
+    let leader = k.tasks[k.current].leader;
+    let mut woken = 0;
+    for t in k.tasks.iter_mut() {
+        if woken >= count {
+            break;
+        }
+        if t.state == State::Futex && t.leader == leader && t.futex_addr == addr {
+            t.status = 0;
+            t.deadline = 0;
+            t.state = State::Ready;
+            woken += 1;
+        }
+    }
+    woken
+}
+
 /// End the task behind task handle `h` (it may be the caller itself).
 pub(super) fn task_kill(h: u64) -> u64 {
     let hd = match task_handle(h, R_TASK_KILL) {

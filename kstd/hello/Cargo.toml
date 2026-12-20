@@ -1,0 +1,17 @@
+[package]
+name = "hello-std"
+version = "0.1.0"
+edition = "2024"
+description = "A kiln program that uses std: the first one, to check the target"
+
+[[bin]]
+name = "hello-std"
+path = "src/main.rs"
+
+# Not part of the kiln workspace: it builds for x86_64-unknown-kiln, with std
+# built from kstd (`make std-hello`).
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2

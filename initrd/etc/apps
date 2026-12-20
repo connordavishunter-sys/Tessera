@@ -7,3 +7,4 @@
 # terminal gets what it asks for with no prompt. Installed packages add
 # theirs (tpkg install demo, fonts, widgets).
 Terminal   term        80 24 120 60
+Editor     edit        90 28 160 80

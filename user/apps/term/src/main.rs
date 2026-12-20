@@ -8,7 +8,11 @@
 //! print (`WRITE`, `CLEAR`) goes into a `gfx::grid::Grid`, drawn in
 //! JetBrains Mono, and keys typed in the window go to glaze's `READ`s, as
 //! the USB keyboard's go to the console (the same keymap, with repeat).
-//! The wheel scrolls back through what scrolled off. That glaze has the
+//! The wheel scrolls back through what scrolled off. A drag selects text (a
+//! double click a word, a triple click a line); Ctrl+Shift+C (or
+//! Ctrl+Insert) copies it to the clipboard every program shares, and
+//! Ctrl+Shift+V (or Shift+Insert) types what is on it. Ctrl+C alone is
+//! still the interrupt. That glaze has the
 //! root as `fs` and the display server as `display`, nothing else; the
 //! kernel restarts it if it crashes or `exit`s, and the window's close
 //! button ends it with the terminal. Resizing the window changes the grid's
@@ -19,7 +23,7 @@
 use toolkit::gfx::grid::{Grid, Metrics, PAD};
 use toolkit::gfx::{Font, Theme};
 use toolkit::{App, Event};
-use abi::keymap::Keys;
+use abi::keymap::{Keys, MOD_CTRL, MOD_SHIFT};
 use ulib::alloc::collections::VecDeque;
 use ulib::alloc::vec;
 use ulib::alloc::vec::Vec;
@@ -35,6 +39,15 @@ const REPEAT_US: u64 = 33_000;
 const WHEEL_LINES: i32 = 3;
 /// Readers waiting at once, at most.
 const READERS: usize = 8;
+/// Typed or pasted bytes kept for glaze to read.
+const TYPED_MAX: usize = 64 * 1024;
+/// Two presses this close (ns, pixels) are a double click, three a triple.
+const MULTI_NS: u64 = 450_000_000;
+const MULTI_PX: i32 = 4;
+// HID usages: the keys of copy and paste.
+const K_C: u16 = 0x06;
+const K_V: u16 = 0x19;
+const K_INSERT: u16 = 0x49;
 
 struct Term {
     app: App,
@@ -50,6 +63,10 @@ struct Term {
     held: Option<(u16, u8, u64)>,
     /// A `present` is not on screen yet.
     in_flight: bool,
+    /// The button is down, selecting.
+    selecting: bool,
+    /// The last press: when, where, and how many in a row.
+    click: (u64, i32, i32, u32),
 }
 
 impl Term {
@@ -123,15 +140,83 @@ impl Term {
 
     fn typed(&mut self, c: u8) {
         self.typed.push_back(c);
-        if self.typed.len() > 4096 {
+        if self.typed.len() > TYPED_MAX {
             self.typed.pop_front();
         }
+        self.grid.clear_selection();
         self.grid.to_bottom();
         self.hand_over();
     }
 
+    /// Copy the selection to the clipboard, shared with the other programs.
+    fn copy(&mut self) {
+        if let Some(text) = self.grid.selected_text().filter(|_| self.grid.has_selection()) {
+            if !self.app.copy(&text) {
+                println!("term: the clipboard is unavailable");
+            }
+        }
+    }
+
+    /// Type what is on the clipboard, as if it were typed: lines end with
+    /// a newline, and what isn't text (or a tab) is left out.
+    fn paste(&mut self) {
+        let Some(text) = self.app.paste() else { return };
+        for &b in text.as_bytes() {
+            match b {
+                b'\r' => {}
+                b'\n' | b'\t' | 0x20..=0x7E | 0x80..=0xFF => self.typed.push_back(b),
+                _ => {}
+            }
+        }
+        while self.typed.len() > TYPED_MAX {
+            self.typed.pop_front();
+        }
+        self.grid.clear_selection();
+        self.grid.to_bottom();
+        self.hand_over();
+    }
+
+    /// The grid's row and column under a point of the window's content.
+    fn cell_at(&self, x: i32, y: i32) -> (usize, usize) {
+        let col = ((x - PAD).max(0) / self.m.w) as usize;
+        let row = ((y - PAD).max(0) / self.m.h) as usize;
+        (row.min(self.grid.rows() - 1), col.min(self.grid.cols() - 1))
+    }
+
+    fn button(&mut self, down: bool, x: i32, y: i32) {
+        if !down {
+            self.selecting = false;
+            if !self.grid.has_selection() {
+                self.grid.clear_selection(); // a click, not a drag
+            }
+            return;
+        }
+        let (row, col) = self.cell_at(x, y);
+        let now = now_ns();
+        let (t, cx, cy, n) = self.click;
+        let again = now.saturating_sub(t) < MULTI_NS && (x - cx).abs() <= MULTI_PX && (y - cy).abs() <= MULTI_PX;
+        let n = if again { n % 3 + 1 } else { 1 };
+        self.click = (now, x, y, n);
+        match n {
+            1 => {
+                self.grid.select_start(row, col);
+                self.selecting = true;
+            }
+            2 => self.grid.select_word(row, col),
+            _ => self.grid.select_line(row),
+        }
+    }
+
     fn key(&mut self, code: u16, down: bool) {
+        let ctrl = self.keys.mods & MOD_CTRL != 0;
+        let shift = self.keys.mods & MOD_SHIFT != 0;
         let c = self.keys.key(code, down);
+        if down && ((ctrl && shift && code == K_C) || (ctrl && code == K_INSERT)) {
+            return self.copy(); // Ctrl+C alone is still the interrupt
+        }
+        if down && ((ctrl && shift && code == K_V) || (shift && code == K_INSERT)) {
+            return self.paste();
+        }
         if down {
             if let Some(c) = c {
                 self.typed(c);
@@ -266,6 +351,8 @@ fn main() {
         keys: Keys::default(),
         held: None,
         in_flight: false,
+        selecting: false,
+        click: (0, 0, 0, 0),
     };
     term.draw_all();
     term.show();
@@ -295,9 +382,15 @@ fn main() {
             Event::Input(e) => match e.kind {
                 input::KEY => term.key(e.code, e.value != 0),
                 input::WHEEL => term.grid.scroll(e.value * WHEEL_LINES),
+                input::BUTTON if e.code == 1 => term.button(e.value != 0, e.x, e.y),
+                display::POINTER if term.selecting => {
+                    let (row, col) = term.cell_at(e.x, e.y);
+                    term.grid.select_to(row, col);
+                }
                 display::FOCUS => {
                     if e.value == 0 {
                         term.stop_repeat();
+                        term.selecting = false;
                     }
                     term.grid.redraw(); // the cursor, filled or not
                 }

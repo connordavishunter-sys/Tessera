@@ -391,6 +391,11 @@ pub fn kernel_page_mapped(va: u64, pa: u64) {
 /// do here.
 pub fn fpu_reset(_tid: usize) {}
 pub fn fpu_switch(_to: usize) {}
+pub fn tls_reset(_tid: usize) {}
+pub fn tls_switch(_to: usize) {}
+pub fn tls_set(_tid: usize, _base: u64) -> bool {
+    false
+}
 
 pub fn thread_gone(pml4: u64, tid: usize) {
     process::thread_gone(pml4, tid);

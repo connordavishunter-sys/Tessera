@@ -160,6 +160,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "edit"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "build-support",
+ "edit-model",
+ "toolkit",
+ "ulib",
+]
+
+[[package]]
+name = "edit-model"
+version = "0.1.0"
+
+[[package]]
 name = "edu"
 version = "0.1.0"
 dependencies = [

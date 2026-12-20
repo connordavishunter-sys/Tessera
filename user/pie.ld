@@ -13,6 +13,7 @@ PHDRS
     text    PT_LOAD FLAGS(5);   /* R X */
     rodata  PT_LOAD FLAGS(4);   /* R   */
     data    PT_LOAD FLAGS(6);   /* R W */
+    tls     PT_TLS FLAGS(4);    /* the template of each thread's TLS block */
     dynamic PT_DYNAMIC FLAGS(4);
 }
 
@@ -34,7 +35,23 @@ SECTIONS
     .hash         : { *(.hash) } :rodata
     .gnu.hash     : { *(.gnu.hash) } :rodata
 
+    /* What a thread's TLS block is made from (see kstd's pal/kiln/tls.rs,
+       or a libc's startup): three plain numbers, so nothing here moves with
+       the load base. The template itself, .tdata, is at __tdata_begin. */
+    .tls_info     : {
+        __tls_info = .;
+        QUAD(SIZEOF(.tdata))                                   /* initialised bytes */
+        QUAD(ADDR(.tbss) + SIZEOF(.tbss) - ADDR(.tdata))       /* the whole block */
+        QUAD(MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)))             /* its alignment */
+    } :rodata
+
     . = ALIGN(4K);
+    /* Thread-local variables: .tdata starts each thread's copy, .tbss is
+       zeros after it. Only the template is in the image (.tbss takes no
+       space); each thread gets a block of its own, below its thread pointer. */
+    .tdata  : { __tdata_begin = .; *(.tdata .tdata.*) } :data :tls
+    .tbss   : { *(.tbss .tbss.*) *(.tcommon) } :data :tls
+
     .data   : { *(.data .data.*) } :data
     .bss    : { *(.bss .bss.*) *(COMMON) } :data
 

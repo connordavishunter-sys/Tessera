@@ -12,6 +12,37 @@ mod serial;
 pub mod trap;
 
 pub use fpu::{reset as fpu_reset, switch as fpu_switch};
+
+/// IA32_FS_BASE: the thread pointer of user code (`%fs:0`). The kernel is
+/// built without thread-locals and never uses FS, and user mode can't write
+/// it (CR4.FSGSBASE stays off): `set_tls` is the only way, so the value
+/// kept here per thread is the truth.
+const IA32_FS_BASE: u32 = 0xC000_0100;
+static TLS_BASE: crate::KCell<[u64; crate::task::MAX_TASKS]> = crate::KCell::new([0; crate::task::MAX_TASKS]);
+/// What the register holds now.
+static TLS_LOADED: crate::KCell<u64> = crate::KCell::new(0);
+
+/// Thread `tid` starts afresh: no thread pointer.
+pub fn tls_reset(tid: usize) {
+    TLS_BASE.get()[tid] = 0;
+}
+
+/// Thread `tid` (the running one) sets its thread pointer.
+pub fn tls_set(tid: usize, base: u64) -> bool {
+    TLS_BASE.get()[tid] = base;
+    tls_switch(tid);
+    true
+}
+
+/// The scheduler is switching to thread `to` (0, the idle task, runs only
+/// kernel code and leaves the register as it is).
+pub fn tls_switch(to: usize) {
+    let want = TLS_BASE.get()[to];
+    if to != 0 && *TLS_LOADED.get() != want {
+        wrmsr(IA32_FS_BASE, want);
+        *TLS_LOADED.get() = want;
+    }
+}
 pub use serial::{console_init, console_putc};
 pub use trap::TrapFrame;
 

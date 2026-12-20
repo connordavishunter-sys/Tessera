@@ -424,6 +424,43 @@ pub mod display {
         Ok(n)
     }
 
+    /// Put `text` on the clipboard (cut to `CLIP_MAX` bytes, at a
+    /// character), sent in pieces.
+    pub fn clip_set(h: u64, text: &str) -> Result<()> {
+        let b = cut(text, CLIP_MAX).as_bytes();
+        let mut off = 0;
+        loop {
+            let end = (off + MSG_DATA).min(b.len());
+            call_in(h, &mut request(CLIP_SET, &[off as u64, b.len() as u64], &b[off..end]), 5_000)?;
+            off = end;
+            if off >= b.len() {
+                return Ok(());
+            }
+        }
+    }
+    /// The clipboard's text (what is not UTF-8 is dropped), read again if
+    /// another program changed it meanwhile.
+    pub fn clip_get(h: u64) -> Result<alloc::string::String> {
+        'again: for _ in 0..4 {
+            let mut data = alloc::vec::Vec::new();
+            let mut seen = None;
+            loop {
+                let mut m = request(CLIP_GET, &[data.len() as u64], b"");
+                call_in(h, &mut m, 5_000)?;
+                let (total, g) = (m.args[0] as usize, m.args[1]);
+                if *seen.get_or_insert(g) != g {
+                    continue 'again;
+                }
+                data.extend_from_slice(m.bytes());
+                if data.len() >= total || m.bytes().is_empty() {
+                    break;
+                }
+            }
+            return Ok(alloc::string::String::from_utf8_lossy(&data).into_owned());
+        }
+        Err(Error::new(E_AGAIN))
+    }
+
     /// A surface that outlives the display server: it remembers its memory,
     /// size and place, and when the server has been restarted (a call says
     /// `E_NOENT` or `E_DEAD`, or `check` finds the endpoint's epoch moved

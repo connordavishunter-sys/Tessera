@@ -205,6 +205,29 @@ impl App {
         self.frame.draw(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
     }
 
+    /// Put `text` on the clipboard, shared with every program.
+    pub fn copy(&self, text: &str) -> bool {
+        ulib::proto::display::clip_set(self.disp, text).is_ok()
+    }
+
+    /// The clipboard's text, if the display server has any.
+    pub fn paste(&self) -> Option<String> {
+        ulib::proto::display::clip_get(self.disp).ok().filter(|s| !s.is_empty())
+    }
+
+    /// Change the window's title (the title bar's, and the taskbar's): the
+    /// bar is drawn again, so `present` shows it.
+    pub fn set_title(&mut self, title: &str) {
+        if self.title == title {
+            return;
+        }
+        self.title = String::from(title);
+        self.frame.draw(&mut self.canvas, &self.theme, &mut self.ui, &self.title, self.focused);
+        if let Some(w) = self.win.as_mut() {
+            let _ = w.set_title(title);
+        }
+    }
+
     /// Take the window away (the program may go on, or end).
     pub fn close(&mut self) {
         if let Some(w) = self.win.take() {

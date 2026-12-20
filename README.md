@@ -87,7 +87,8 @@ make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet),
                 # or in glaze, `display on`, then
                 # `start -s +display +fs +time +acpi +diskfs shell` (the desktop:
                 # icons, the taskbar and the start menu, which starts the apps:
-                # Terminal is glaze in a window; installed packages add theirs)
+                # Terminal is glaze in a window, Editor edits text files in your
+                # documents; installed packages add theirs)
 make serve-packages # the package server, for tpkg in make run's kiln (another terminal):
                 # then in glaze `tpkg list`, `tpkg install widgets` (or demo,
                 # fonts, fetch), `tpkg remove widgets`; packages go to /disk
@@ -534,6 +535,18 @@ typed in the window and printed back (`cat etc/apps`, `run hello hi`:
 its glaze may spawn), glaze restarted by the kernel after `exit`, and
 the same lines after the window is maximized and put back; its close
 button ends its glaze too.
+`editor` starts the editor from its icon, types two lines, saves them (Ctrl+S, a name
+asked in the status line) and checks the file on /disk/home (written beside and
+renamed, with a final newline), opens it again with Ctrl+O, and finds that a
+change is not lost to Ctrl+Q until the question is answered: n keeps the window,
+y closes it. The editor's text model (`lib/edit`) has host tests, among them a
+randomized one that undoes and redoes 200 operations on 300 seeds and checks the
+text comes back exactly.
+`clipboard` checks the shared clipboard: text copied in the editor is what
+`display clip` prints, text set with `display clip <text>` is pasted into the
+editor (and saved), and in the terminal a triple click selects a line, drawn
+highlighted, Ctrl+Shift+C copies it, and Ctrl+Shift+V types the clipboard
+into the terminal's glaze, which runs it.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -848,6 +861,9 @@ lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the ke
                   checkpoints, roll-forward, cleaning) and the GUID partition table (gpt.rs)
   calendar/       dates BC and AD for any i64 of seconds, and the CMOS clock's registers
   heap/           the allocator ulib makes global
+  edit/           the text editor's model (no_std): lines, the cursor and selection,
+                  tabs, auto-indent, word movement, undo and redo in groups, find,
+                  and loading and saving UTF-8 with LF or CRLF
   gfx/            the toolkit's drawing: a canvas (tiny-skia), text (fontdue, with GPOS
                   kerning), the theme (Clay, Ember), widgets and their layout, and the
                   sample scenes (fonts' and the guest book)
@@ -947,6 +963,8 @@ user/        user space, a crate per program
     hello/       the test program, for run and start
     shell/       the desktop: icons, the taskbar, the start menu
     term/        the terminal: a glaze of its own, its console a text grid in a window
+    edit/        the text editor: a window on lib/edit with line numbers, a status line
+                 that also asks for names, Ctrl+S/O/N/Z/Y/F/G/L; saves to /disk/home
     tpkg/        the package manager: install, remove, list
     (packages, built by make packages from server/recipes, not in the image:)
     demo/        a display client: a surface in shared memory, still or animated
@@ -959,6 +977,9 @@ server/      tpkg-server (built on its own, std): FORMAT.md (the design), recipe
 initrd/      files for the initial ramdisk besides the programs: etc/init, etc/apps,
              etc/tpkg.conf (the package server; its CA, server/state/ca.pem, goes to
              /etc/tpkg/ca.pem)
+kstd/        Rust's std on kiln (x86_64-unknown-kiln), for programs that need it: the target,
+             the platform layer std gets (overlay/), its build (setup.sh, build.sh) and
+             hello/, a program that uses it; built only with KSTD=1 (see kstd/README.md)
 third_party/uacpi/ uACPI 7.0.0 (MIT), unchanged: include/ and source/ (see VERSION)
 third_party/fonts/ Inter 4.1 and JetBrains Mono 2.304 (OFL), unchanged (see README.md there)
 tools/acpi/        the test SSDT: a battery, an AC adapter and a lid
@@ -999,7 +1020,7 @@ build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ra
                                  (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init, the fonts in
                                  /fonts and, in /bin, glaze, ping, filter, time, wasm, hello (wasm
-                                 and hello unless left out), shell, term and tpkg
+                                 and hello unless left out), shell, term, edit and tpkg
 ```
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
@@ -1168,6 +1189,9 @@ struct definitions. It does the following:
 | 44 | `timer(h, first_us, period_us)` | arms the endpoint behind owner handle `h` to receive `IRQ_BADGE \| TIMER_IRQ` (34) after `first_us`, then every `period_us` (0: once; at least 100 µs), with the ticks since the last such message in `args[0]`, when the last of them was due in `args[1]` and when the next is in `args[2]` (ns since boot); the owner runs next when a tick wakes it; `TIMEOUT_NEVER` disarms it, as does the owner's death |
 | 45 | `thread_create(entry, arg, stack_pages)` | another thread in the caller's task, at `entry` with `arg` in its first argument register, on a stack of its own (at most 256 pages, a guard below it); returns a task handle naming the thread (see Threads) |
 | 46 | `thread_exit(code)` | ends the calling thread; from a task's first thread, the task |
+| 47 | `futex_wait(addr, expected, timeout_ms)` | if the 32-bit word at `addr` (4-aligned) still holds `expected`, blocks until a thread of the task calls `futex_wake` on `addr` (0) or the timeout passes (`E_TIMEOUT`; `TIMEOUT_NEVER` waits for good); `E_AGAIN` at once if it holds anything else. The check and the block are one step |
+| 48 | `futex_wake(addr, count)` | wakes up to `count` threads of the caller's task blocked in `futex_wait` on `addr`; returns how many |
+| 49 | `set_tls(base)` | sets the calling thread's thread pointer (x86_64 FS base, what `%fs:0` reads) to `base`, a user address below 2^47; each thread has its own, starting at 0, kept across context switches. The program makes the block itself (`user/pie.ld` brackets `.tdata`/`.tbss` and has a `__tls_info` table); `E_UNSUPPORTED` under `um` |
 
 Timeouts are in milliseconds. A wait lasts at least the timeout, and ends
 as soon after as the one-shot timer's interrupt can be taken (well under a
@@ -1919,6 +1943,16 @@ hours and minutes from the time service. A restarted display server gets
 the panel back, and the windows their titles: `display::Window` gives
 both again with the surface.
 
+The display server also keeps the clipboard (`CLIP_SET`, `CLIP_GET`): UTF-8
+text up to 256 KiB, passed in pieces, with a generation number so a reader
+that sees it change meanwhile reads again. Any client of the display server
+may read and write it (it is not tied to the focused window), and it is lost
+if the server restarts. The editor's Ctrl+C/X/V use it, and so does the
+terminal: a drag selects (a double click a word, a triple click a line),
+Ctrl+Shift+C or Ctrl+Insert copies, Ctrl+Shift+V or Shift+Insert pastes, and
+Ctrl+C alone is still the interrupt. `display clip [text]` in glaze shows or
+sets it.
+
 Behind the windows is the shell's desktop surface (role `DESKTOP`, below
 every window): an icon for each app `/etc/apps` lists (a name, a
 program and its arguments), a tile in the accent colour with the app's
@@ -2354,8 +2388,9 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   pages carved for small blocks stay with their size class; no alignment
   above a page; one lock for all of a task's threads.
 - Threads: one CPU, so a task's threads never run at once; 16 per task,
-  each taking a task slot; stacks of at most 1 MiB, fixed at creation; no
-  thread-local storage. Only ulib's heap and console are safe from any
+  each taking a task slot; stacks of at most 1 MiB, fixed at creation; the
+  kernel keeps a thread pointer for each, but only programs that set one up
+  (kstd's std does; ulib's don't) have thread-local storage. Only ulib's heap and console are safe from any
   thread: a program's own statics, and the toolkit's `App`, are the
   program's to guard. A task handle to a thread can't be passed (it has
   no `grant`).

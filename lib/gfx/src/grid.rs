@@ -80,6 +80,10 @@ pub struct Grid {
     dirty: Vec<bool>,
     /// Where the cursor was drawn (view row, column), if it was.
     drawn_cursor: Option<(usize, usize)>,
+    /// The selection: (line, column) of where it began and where it is now,
+    /// the lines counted from the oldest kept. Gone when the lines change
+    /// under it (`write`, `clear`, `resize`).
+    sel: Option<((usize, usize), (usize, usize))>,
 }
 
 impl Grid {
@@ -99,6 +103,7 @@ impl Grid {
             view: 0,
             dirty: vec![true; rows],
             drawn_cursor: None,
+            sel: None,
         }
     }
 
@@ -145,6 +150,7 @@ impl Grid {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
+        self.clear_selection();
         for &b in bytes {
             self.put(b);
         }
@@ -152,6 +158,7 @@ impl Grid {
 
     /// Clear the screen (not the scrollback), the cursor to the top left.
     pub fn clear(&mut self) {
+        self.clear_selection();
         for y in 0..self.rows {
             self.screen_line(y).clear();
         }
@@ -283,6 +290,7 @@ impl Grid {
     /// it if there are fewer.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(1), rows.max(1));
+        self.clear_selection();
         let mut at = self.lines.len() - self.rows + self.cy;
         // At most rows - 1 lines below the cursor's.
         self.lines.truncate((at + rows).min(self.lines.len()));
@@ -301,6 +309,87 @@ impl Grid {
         self.view = 0;
         self.dirty = vec![true; rows];
         self.drawn_cursor = None;
+    }
+
+    // ---- Selection
+
+    /// The (line, column) of view row `row`, column `col`.
+    fn at(&self, row: usize, col: usize) -> (usize, usize) {
+        (self.lines.len() - self.rows - self.view + row.min(self.rows - 1), col.min(self.cols - 1))
+    }
+
+    /// Start selecting at view row `row`, column `col` (a press).
+    pub fn select_start(&mut self, row: usize, col: usize) {
+        let p = self.at(row, col);
+        self.sel = Some((p, p));
+        self.all_dirty();
+    }
+
+    /// Extend the selection to view row `row`, column `col` (a drag).
+    pub fn select_to(&mut self, row: usize, col: usize) {
+        let p = self.at(row, col);
+        if let Some((a, _)) = self.sel {
+            self.sel = Some((a, p));
+            self.all_dirty();
+        }
+    }
+
+    /// Select the word at view row `row`, column `col`: the run of cells
+    /// that aren't blank (a blank selects itself).
+    pub fn select_word(&mut self, row: usize, col: usize) {
+        let (line, col) = self.at(row, col);
+        let blank = |c: usize| self.lines[line].get(c).is_none_or(|x| x.ch == b' ');
+        let (mut a, mut b) = (col, col);
+        if !blank(col) {
+            while a > 0 && !blank(a - 1) {
+                a -= 1;
+            }
+            while b + 1 < self.cols && !blank(b + 1) {
+                b += 1;
+            }
+        }
+        self.sel = Some(((line, a), (line, b)));
+        self.all_dirty();
+    }
+
+    /// Select the whole of view row `row`.
+    pub fn select_line(&mut self, row: usize) {
+        let (line, _) = self.at(row, 0);
+        self.sel = Some(((line, 0), (line, self.cols - 1)));
+        self.all_dirty();
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.sel.take().is_some() {
+            self.all_dirty();
+        }
+    }
+
+    /// Something is selected, and it is more than the cell pressed on.
+    pub fn has_selection(&self) -> bool {
+        self.sel.is_some_and(|(a, b)| a != b)
+    }
+
+    /// The selection, first cell to last (both included).
+    fn range(&self) -> Option<((usize, usize), (usize, usize))> {
+        self.sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+    }
+
+    /// The selected text: a line's blanks at its end left off, lines
+    /// joined with `\n`.
+    pub fn selected_text(&self) -> Option<alloc::string::String> {
+        let ((l0, c0), (l1, c1)) = self.range()?;
+        let mut out = alloc::string::String::new();
+        for l in l0..=l1 {
+            let from = if l == l0 { c0 } else { 0 };
+            let to = if l == l1 { c1 } else { self.cols - 1 };
+            let s: alloc::string::String = (from..=to).map(|c| self.lines[l].get(c).map_or(' ', |x| x.ch as char)).collect();
+            if l != l0 {
+                out.push('\n');
+            }
+            out.push_str(if l == l1 && c1 + 1 < self.cols { &s } else { s.trim_end() });
+        }
+        Some(out)
     }
 
     /// Back to the bottom (a key was typed).
@@ -339,6 +428,14 @@ impl Grid {
             let ry = y + r as i32 * m.h;
             cv.fill_rect(Rect::new(x, ry, self.cols as i32 * m.w, m.h), t.window);
             let line = &self.lines[first + r];
+            if let Some(((l0, c0), (l1, c1))) = self.range()
+                && (l0..=l1).contains(&(first + r))
+            {
+                let from = if first + r == l0 { c0 } else { 0 };
+                let to = if first + r == l1 { c1 } else { self.cols - 1 };
+                let c = if focused { crate::widget::mix(t.window, t.accent, 90) } else { crate::widget::mix(t.window, t.muted, 60) };
+                cv.fill_rect(Rect::new(x + from as i32 * m.w, ry, (to + 1 - from) as i32 * m.w, m.h), c);
+            }
             let cur = cursor.filter(|&(cr, _)| cr == r).map(|(_, c)| c);
             if let Some(c) = cur {
                 let cell = Rect::new(x + c as i32 * m.w, ry, m.w, m.h);

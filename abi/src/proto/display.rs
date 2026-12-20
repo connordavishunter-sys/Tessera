@@ -48,6 +48,11 @@
 //! minimized, it is neither shown nor given input until it is activated
 //! (`ACTIVATE`).
 //!
+//! The server also keeps the clipboard, for every client: text (UTF-8) put
+//! there with `CLIP_SET` and read with `CLIP_GET`, so copy and paste work
+//! between programs. It is `CLIP_MAX` bytes at most, passed in pieces (a
+//! message carries `MSG_DATA`), and it is gone if the server is restarted.
+//!
 //! The shell (`R_SHOW`) makes its taskbar a panel (`SET_ROLE`): kept above
 //! the windows, never given the keyboard, and the band it takes along the
 //! screen's top or bottom edge left out of maximized windows (they are
@@ -146,6 +151,19 @@ pub const TITLE: u64 = 17;
 /// `args[0]` any window: minimized (as its own `SET_STATE` would). Needs
 /// `R_SHOW`.
 pub const MINIMIZE: u64 = 18;
+/// Put text on the clipboard, in pieces: `args[0]` where this piece goes
+/// (0 starts a new clip, and drops one half sent), `args[1]` the whole
+/// length; `data` the piece. The pieces come in order, and the clipboard
+/// is replaced when the last one has arrived (a length of 0 empties it).
+/// `E_FULL` past `CLIP_MAX`, `E_INVAL` for a piece out of order.
+pub const CLIP_SET: u64 = 19;
+/// Read the clipboard, in pieces: `args[0]` where to read from. Reply
+/// `args[0]` its whole length, `args[1]` its generation (it changes when
+/// the clipboard does: a reader that sees it change reads again), `data`
+/// up to `MSG_DATA` bytes from there (`len` says how many).
+pub const CLIP_GET: u64 = 20;
+/// The most the clipboard holds, in bytes.
+pub const CLIP_MAX: usize = 256 * 1024;
 
 /// `SET_ROLE`'s roles.
 pub const WINDOW: u64 = 0;
@@ -238,6 +256,8 @@ pub const PROTOCOL: Protocol = Protocol {
         ("LIST", LIST),
         ("TITLE", TITLE),
         ("MINIMIZE", MINIMIZE),
+        ("CLIP_SET", CLIP_SET),
+        ("CLIP_GET", CLIP_GET),
     ],
     rules: &[
         rule(0, ON, OP_CALL, R_SHOW, 0),
@@ -258,5 +278,7 @@ pub const PROTOCOL: Protocol = Protocol {
         rule(0, LIST, OP_CALL | OP_REPLAY, R_SHOW, 0),
         rule(0, TITLE, OP_CALL | OP_REPLAY, R_SHOW, 0),
         rule(0, MINIMIZE, OP_CALL, R_SHOW, 0),
+        rule(0, CLIP_SET, OP_CALL, 0, 0),
+        rule(0, CLIP_GET, OP_CALL | OP_REPLAY, 0, 0),
     ],
 };
