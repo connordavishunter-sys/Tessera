@@ -35,6 +35,9 @@ pub trait Source {
     fn rename(&mut self, place: usize, from: &str, to: &str) -> Result<(), String>;
     /// A file, or an empty folder.
     fn remove(&mut self, place: usize, path: &str) -> Result<(), String>;
+    /// Write the file `from` (in place `from_place`) as `to` (in `to_place`),
+    /// whole; `to` is new.
+    fn copy_file(&mut self, from_place: usize, from: &str, to_place: usize, to: &str) -> Result<(), String>;
     fn writable(&self, place: usize) -> bool;
 }
 
@@ -93,6 +96,66 @@ pub fn format_time(ns: u64) -> String {
 fn order(a: &Entry, b: &Entry) -> core::cmp::Ordering {
     let key = |e: &Entry| e.name.bytes().map(|c| c.to_ascii_lowercase()).collect::<Vec<u8>>();
     b.dir.cmp(&a.dir).then_with(|| key(a).cmp(&key(b))).then_with(|| a.name.cmp(&b.name))
+}
+
+/// What Copy or Cut took: an entry, to be put in a folder by `Browser::paste`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub place: usize,
+    pub path: String,
+    pub dir: bool,
+    /// Cut: it moves, rather than being copied.
+    pub cut: bool,
+}
+
+/// `name`, or if `entries` has it, "name copy", "name copy 2", ... (before
+/// the extension: "a copy.txt").
+pub fn unique_name(entries: &[Entry], name: &str) -> String {
+    let taken = |n: &str| entries.iter().any(|e| e.name == n);
+    if !taken(name) {
+        return String::from(name);
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let mut n = 1;
+    loop {
+        let cand = if n == 1 { format!("{} copy{}", stem, ext) } else { format!("{} copy {}{}", stem, n, ext) };
+        if !taken(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// How deep a folder tree may be copied or removed.
+const DEPTH_MAX: usize = 32;
+
+fn copy_tree(src: &mut dyn Source, fp: usize, from: &str, dir: bool, tp: usize, to: &str, depth: usize) -> Result<(), String> {
+    if depth > DEPTH_MAX {
+        return Err(String::from("folders nested too deeply"));
+    }
+    if !dir {
+        return src.copy_file(fp, from, tp, to);
+    }
+    src.mkdir(tp, to)?;
+    for e in src.list(fp, from)? {
+        copy_tree(src, fp, &join(from, &e.name), e.dir, tp, &join(to, &e.name), depth + 1)?;
+    }
+    Ok(())
+}
+
+fn remove_tree(src: &mut dyn Source, place: usize, path: &str, dir: bool, depth: usize) -> Result<(), String> {
+    if depth > DEPTH_MAX {
+        return Err(String::from("folders nested too deeply"));
+    }
+    if dir {
+        for e in src.list(place, path)? {
+            remove_tree(src, place, &join(path, &e.name), e.dir, depth + 1)?;
+        }
+    }
+    src.remove(place, path)
 }
 
 pub struct Browser {
@@ -258,6 +321,50 @@ impl Browser {
         self.refresh(src);
         self.select_name(new);
         Ok(())
+    }
+
+    /// Take entry `i` for `paste`: copied, or (`cut`) moved.
+    pub fn take(&self, i: usize, cut: bool) -> Option<Clip> {
+        let e = self.entries.get(i)?;
+        Some(Clip { place: self.place, path: self.full(&e.name), dir: e.dir, cut })
+    }
+
+    /// Put what `clip` holds in this folder, under a new name if the name
+    /// is taken (`unique_name`); a cut one is moved (a rename within a
+    /// place, else a copy and then the removal of the original, so a
+    /// failure leaves the original). The new entry is selected; its name.
+    pub fn paste(&mut self, src: &mut dyn Source, clip: &Clip) -> Result<String, String> {
+        if !src.writable(self.place) {
+            return Err(String::from("this place is read-only"));
+        }
+        if clip.cut && !src.writable(clip.place) {
+            return Err(String::from("can't move out of a read-only place: copy instead"));
+        }
+        let same = clip.place == self.place;
+        if same && clip.dir && (self.path == clip.path || self.path.starts_with(&format!("{}/", clip.path))) {
+            return Err(String::from("can't put a folder inside itself"));
+        }
+        let (parent, name) = split(&clip.path);
+        if same && clip.cut && parent == self.path {
+            self.select_name(name);
+            return Ok(String::from(name)); // already here
+        }
+        let new = unique_name(&self.entries, name);
+        let to = self.full(&new);
+        if clip.cut && same {
+            src.rename(self.place, &clip.path, &to)?;
+        } else {
+            if let Err(e) = copy_tree(src, clip.place, &clip.path, clip.dir, self.place, &to, 0) {
+                let _ = remove_tree(src, self.place, &to, clip.dir, 0); // not half a copy
+                return Err(e);
+            }
+            if clip.cut {
+                remove_tree(src, clip.place, &clip.path, clip.dir, 0)?;
+            }
+        }
+        self.refresh(src);
+        self.select_name(&new);
+        Ok(new)
     }
 
     /// Remove entry `i` (a folder must be empty); the selection stays near.

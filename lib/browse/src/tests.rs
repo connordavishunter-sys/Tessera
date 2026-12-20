@@ -39,6 +39,12 @@ impl Source for Mem {
     fn rename(&mut self, _: usize, from: &str, to: &str) -> Result<(), String> {
         let n = self.nodes.remove(from).ok_or("no such file")?;
         self.nodes.insert(to.to_string(), n);
+        // Whatever is below moves with it.
+        let below: Vec<String> = self.nodes.keys().filter(|k| k.starts_with(&format!("{}/", from))).cloned().collect();
+        for k in below {
+            let v = self.nodes.remove(&k).unwrap();
+            self.nodes.insert(format!("{}{}", to, &k[from.len()..]), v);
+        }
         Ok(())
     }
     fn remove(&mut self, _: usize, path: &str) -> Result<(), String> {
@@ -49,6 +55,14 @@ impl Source for Mem {
     }
     fn writable(&self, _: usize) -> bool {
         !self.read_only
+    }
+    fn copy_file(&mut self, _: usize, from: &str, _: usize, to: &str) -> Result<(), String> {
+        let n = *self.nodes.get(from).ok_or("no such file")?;
+        if self.nodes.contains_key(to) {
+            return Err("exists".to_string());
+        }
+        self.nodes.insert(to.to_string(), n);
+        Ok(())
     }
 }
 
@@ -189,4 +203,76 @@ fn line_edit() {
     e.home();
     e.backspace(); // at the start: nothing
     assert_eq!(e.text, "élo");
+}
+
+#[test]
+fn unique_names() {
+    let e = |n: &str| Entry { name: n.to_string(), dir: false, size: 0, mtime: 0 };
+    assert_eq!(unique_name(&[e("a.txt")], "b.txt"), "b.txt");
+    assert_eq!(unique_name(&[e("a.txt")], "a.txt"), "a copy.txt");
+    assert_eq!(unique_name(&[e("a.txt"), e("a copy.txt")], "a.txt"), "a copy 2.txt");
+    assert_eq!(unique_name(&[e("docs")], "docs"), "docs copy");
+    assert_eq!(unique_name(&[e(".rc")], ".rc"), ".rc copy");
+}
+
+#[test]
+fn copy_and_move() {
+    let mut m = Mem::with(&[("a.txt", false), ("d", true), ("d/x", false), ("d/sub", true), ("d/sub/y", false), ("dest", true)]);
+    let mut b = browser();
+    b.go(&mut m, 0, "");
+    let i = b.entries.iter().position(|e| e.name == "a.txt").unwrap();
+    let clip = b.take(i, false).unwrap();
+    // Copy into the same folder: a new name.
+    assert_eq!(b.paste(&mut m, &clip).unwrap(), "a copy.txt");
+    assert!(m.nodes.contains_key("a.txt") && m.nodes.contains_key("a copy.txt"));
+    // A folder with things in it, into another folder.
+    let i = b.entries.iter().position(|e| e.name == "d").unwrap();
+    let clip = b.take(i, false).unwrap();
+    b.go(&mut m, 0, "dest");
+    assert_eq!(b.paste(&mut m, &clip).unwrap(), "d");
+    for p in ["dest/d", "dest/d/x", "dest/d/sub", "dest/d/sub/y"] {
+        assert!(m.nodes.contains_key(p), "{p}");
+    }
+    assert_eq!(b.selected().unwrap().name, "d");
+    // Not into itself.
+    b.go(&mut m, 0, "");
+    let i = b.entries.iter().position(|e| e.name == "d").unwrap();
+    let clip = b.take(i, false).unwrap();
+    b.go(&mut m, 0, "d/sub");
+    assert!(b.paste(&mut m, &clip).unwrap_err().contains("inside itself"));
+    // Move a file: it is gone from where it was.
+    b.go(&mut m, 0, "");
+    let i = b.entries.iter().position(|e| e.name == "a copy.txt").unwrap();
+    let clip = b.take(i, true).unwrap();
+    b.go(&mut m, 0, "dest");
+    assert_eq!(b.paste(&mut m, &clip).unwrap(), "a copy.txt");
+    assert!(m.nodes.contains_key("dest/a copy.txt") && !m.nodes.contains_key("a copy.txt"));
+    // Moving into the folder it is in changes nothing.
+    let i = b.entries.iter().position(|e| e.name == "a copy.txt").unwrap();
+    let clip = b.take(i, true).unwrap();
+    assert_eq!(b.paste(&mut m, &clip).unwrap(), "a copy.txt");
+    assert_eq!(m.nodes.keys().filter(|k| k.contains("copy")).count(), 1);
+}
+
+#[test]
+fn moving_a_folder_takes_all_of_it() {
+    let mut m = Mem::with(&[("d", true), ("d/x", false), ("d/sub", true), ("d/sub/y", false), ("dest", true)]);
+    let mut b = browser();
+    b.go(&mut m, 0, "");
+    let i = b.entries.iter().position(|e| e.name == "d").unwrap();
+    let clip = b.take(i, true).unwrap();
+    b.go(&mut m, 0, "dest");
+    b.paste(&mut m, &clip).unwrap();
+    assert!(m.nodes.contains_key("dest/d/sub/y") && !m.nodes.contains_key("d"));
+}
+
+#[test]
+fn read_only_places_stay_whole() {
+    let mut m = Mem::with(&[("a", false), ("dest", true)]);
+    let mut b = browser();
+    b.go(&mut m, 0, "");
+    let clip = b.take(0, true).unwrap();
+    m.read_only = true;
+    assert!(b.paste(&mut m, &clip).is_err());
+    assert!(m.nodes.contains_key("a"));
 }

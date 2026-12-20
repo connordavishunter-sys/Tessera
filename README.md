@@ -548,8 +548,8 @@ editor (and saved), and in the terminal a triple click selects a line, drawn
 highlighted, Ctrl+Shift+C copies it, and Ctrl+Shift+V types the clipboard
 into the terminal's glaze, which runs it.
 `explorer` starts the file explorer from its icon: it makes a folder and
-names it in its row, renames a file, opens it in the editor (which it
-starts), and removes it after asking; the editor test also checks that the
+names it in its row, renames a file, copies it, moves the copy into the folder
+it made, opens it in the editor (which it starts), and removes it after asking; the editor test also checks that the
 file picker asks before replacing a file.
 `console_input_right`
 checks that glaze can't type into the console itself.
@@ -867,7 +867,7 @@ lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the ke
   heap/           the allocator ulib makes global
   browse/         the model of the file explorer and the file picker: places, a
                   folder's sorted entries, the selection, making, renaming and
-                  removing, the rules for names, and a one-line text editor
+                  copying and moving (folders with all in them), removing, the rules for names, and a one-line text editor
   edit/           the text editor's model (no_std): lines, the cursor and selection,
                   tabs, auto-indent, word movement, undo and redo in groups, find,
                   and loading and saving UTF-8 with LF or CRLF
@@ -971,7 +971,7 @@ user/        user space, a crate per program
     shell/       the desktop: icons, the taskbar, the start menu
     term/        the terminal: a glaze of its own, its console a text grid in a window
     explorer/    the file explorer: Documents, the disk and the system's files as a
-                 list; makes, renames and removes; opens a file in the editor
+                 list; makes, renames, copies, moves and removes; opens a file in the editor
     edit/        the text editor: a window on lib/edit with line numbers, a status line
                  that also asks for names, Ctrl+S/O/N/Z/Y/F/G/L; saves to /disk/home
     tpkg/        the package manager: install, remove, list

@@ -1136,7 +1136,8 @@ def test_explorer(m, st):
     """The file explorer, `explorer`, started from its desktop icon (it is
     in the image, so the shell gives it the documents folder and the disk,
     and may start programs). It lists the documents; Ctrl+Shift+N makes a
-    folder named in its row; F2 renames a file; Enter on a file starts the
+    folder named in its row; F2 renames a file; Ctrl+C, Ctrl+V copies it, and
+    Ctrl+X, Ctrl+V moves the copy into another folder; Enter on a file starts the
     editor on it; Delete asks, and y removes it; the System place is
     read-only. Ctrl+Q ends it."""
     check(m.run("display on").startswith("display: on"), "display on")
@@ -1187,6 +1188,16 @@ def test_explorer(m, st):
     sendkeys(st, "ret")
     out = wait_until(m, "ls /disk/home", lambda o: "todo.txt" in o)
     check("aa.txt" not in out, "the file was renamed", out)
+    # Copy it where it is (a new name), then move the copy into photos.
+    expect_after(lambda: sendkeys(st, "ctrl-c ctrl-v"), r"explorer: copied todo copy.txt\n")
+    check("todo copy.txt" in m.run("ls /disk/home"), "the copy", m.run("ls /disk/home"))
+    sendkeys(st, "ctrl-x home ret")  # the copy is selected; photos is first
+    time.sleep(0.3)
+    expect_after(lambda: sendkeys(st, "ctrl-v"), r"explorer: moved todo copy.txt\n")
+    check("todo copy.txt" in m.run("ls /disk/home/photos"), "moved into photos", m.run("ls /disk/home/photos"))
+    check("todo copy.txt" not in m.run("ls /disk/home"), "and gone from where it was", m.run("ls /disk/home"))
+    sendkeys(st, "backspace end")  # up a folder; the last file is todo.txt
+    time.sleep(0.3)
     # Enter opens it in the editor.
     expect_after(lambda: sendkeys(st, "ret"), r"explorer: opened todo.txt in the editor\n", r"edit: opened todo.txt \(1 lines\)\n", timeout=10)
     time.sleep(0.5)
@@ -1203,7 +1214,6 @@ def test_explorer(m, st):
     wait_until(m, "ls /disk/home", lambda o: "todo.txt" not in o)
     expect_after(lambda: sendkeys(st, "ctrl-q"), r"explorer: closed\n", r"shell: Files ended\n")
     check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
-    m.run("rm /disk/home/photos")
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the explorer")

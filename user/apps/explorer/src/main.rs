@@ -10,11 +10,16 @@
 //! Backspace or "Up" to go up. A folder can be made (Ctrl+Shift+N, or the
 //! button), and a file or folder renamed (F2) or removed (Delete, then y;
 //! a folder must be empty). F5 lists the folder again, Ctrl+H shows or
-//! hides names that begin with a dot, Ctrl+Q quits.
+//! hides names that begin with a dot, Ctrl+Q quits. Ctrl+C or Ctrl+X takes
+//! the selected file or folder (a folder with all in it), and Ctrl+V puts it
+//! in the folder being shown: a copy, or (cut) a move, under a new name if
+//! the name is taken. Between places it copies and then removes; within one
+//! it renames. (The copy is made while the window waits.)
 #![no_std]
 #![no_main]
 
 use abi::keymap::{Keys, MOD_CTRL, MOD_SHIFT};
+use toolkit::browse::Clip;
 use toolkit::fileview::{Act, FileView, Key};
 use toolkit::fsource::FsSource;
 use toolkit::gfx::widget::mix;
@@ -37,6 +42,8 @@ const K_C: u16 = 0x06;
 const K_H: u16 = 0x0B;
 const K_N: u16 = 0x11;
 const K_Q: u16 = 0x14;
+const K_V: u16 = 0x19;
+const K_X: u16 = 0x1B;
 const K_ENTER: u16 = 0x28;
 const K_ESC: u16 = 0x29;
 const K_BACKSPACE: u16 = 0x2A;
@@ -63,10 +70,20 @@ enum Place {
 enum Button {
     NewFolder,
     Rename,
+    Copy,
+    Cut,
+    Paste,
     Delete,
 }
 
-const BUTTONS: [(Button, &str); 3] = [(Button::NewFolder, "New folder"), (Button::Rename, "Rename"), (Button::Delete, "Delete")];
+const BUTTONS: [(Button, &str); 6] = [
+    (Button::NewFolder, "New folder"),
+    (Button::Rename, "Rename"),
+    (Button::Copy, "Copy"),
+    (Button::Cut, "Cut"),
+    (Button::Paste, "Paste"),
+    (Button::Delete, "Delete"),
+];
 
 struct Win {
     app: App,
@@ -77,6 +94,8 @@ struct Win {
     msg: String,
     /// The entry Delete asked about: y removes it.
     confirm: Option<String>,
+    /// What Copy or Cut took, for Paste.
+    clip: Option<Clip>,
     keys: Keys,
     held: Option<(u16, u64)>,
     in_flight: bool,
@@ -128,6 +147,7 @@ impl Win {
             x = r.x0 - 6;
             let on = match b {
                 Button::NewFolder => true,
+                Button::Paste => self.clip.is_some(),
                 _ => self.view.b.sel.is_some(),
             };
             cv.stroke_round_rect(r, t.control_radius, t.border);
@@ -212,6 +232,21 @@ impl Win {
         self.dirty = true;
     }
 
+    fn paste(&mut self) {
+        let Some(clip) = self.clip.clone() else { return self.say("nothing was copied or cut") };
+        match self.view.b.paste(&mut self.src, &clip) {
+            Ok(name) => {
+                self.view.follow();
+                if clip.cut {
+                    self.clip = None; // moved: it isn't where it was
+                }
+                println!("explorer: {} {}", if clip.cut { "moved" } else { "copied" }, name);
+                self.say(&format!("{} {}", if clip.cut { "moved" } else { "pasted" }, name));
+            }
+            Err(e) => self.say(&format!("can't paste: {}", e)),
+        }
+    }
+
     fn delete(&mut self) {
         match self.view.b.selected() {
             Some(e) => self.confirm = Some(e.name.clone()),
@@ -229,6 +264,20 @@ impl Win {
                     self.say("nothing is selected");
                 }
             }
+            Button::Copy | Button::Cut => {
+                let cut = b == Button::Cut;
+                match self.view.b.sel.and_then(|i| self.view.b.take(i, cut)) {
+                    Some(c) => {
+                        let name = toolkit::browse::split(&c.path).1;
+                        let what = if cut { "cut" } else { "copied" };
+                        let msg = format!("{} {}: open a folder and Paste", what, name);
+                        self.clip = Some(c);
+                        self.say(&msg);
+                    }
+                    None => self.say("nothing is selected"),
+                }
+            }
+            Button::Paste => self.paste(),
             Button::Delete => self.delete(),
         }
         self.dirty = true;
@@ -325,7 +374,9 @@ impl Win {
                 self.view.b.refresh(&mut self.src);
             }
             K_Q if ctrl => self.quit = true,
-            K_C if ctrl => {} // no copying files yet
+            K_C if ctrl => self.command(Button::Copy),
+            K_X if ctrl => self.command(Button::Cut),
+            K_V if ctrl => self.command(Button::Paste),
             _ => return false,
         }
         true
@@ -467,6 +518,7 @@ fn main() {
         handles: Handles { disp, root, docs, disk },
         msg: String::new(),
         confirm: None,
+        clip: None,
         keys: Keys::default(),
         held: None,
         in_flight: false,

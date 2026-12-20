@@ -63,6 +63,30 @@ impl Source for FsSource {
         fs::unlink(self.places[place].0, path).map_err(describe)
     }
 
+    fn copy_file(&mut self, from_place: usize, from: &str, to_place: usize, to: &str) -> Result<(), String> {
+        let (src, st) = fs::open(self.places[from_place].0, from).map_err(describe)?;
+        let out = (|| {
+            let (dst, _) = fs::open_rw(self.places[to_place].0, to, fs::CREATE | fs::TRUNC).map_err(describe)?;
+            let r = (|| {
+                let mut buf = [0u8; MSG_DATA];
+                let mut off = 0u64;
+                while off < st.size {
+                    let n = fs::read(src, off, &mut buf).map_err(describe)?;
+                    if n == 0 {
+                        break;
+                    }
+                    fs::write(dst, off, &buf[..n]).map_err(describe)?;
+                    off += n as u64;
+                }
+                Ok(())
+            })();
+            handle_close(dst);
+            r
+        })();
+        handle_close(src);
+        out
+    }
+
     fn writable(&self, place: usize) -> bool {
         self.places[place].1
     }
