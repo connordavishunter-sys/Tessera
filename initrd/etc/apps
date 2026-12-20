@@ -8,3 +8,4 @@
 # theirs (tpkg install demo, fonts, widgets).
 Terminal   term        80 24 120 60
 Editor     edit        90 28 160 80
+Files      explorer    720 460 180 100

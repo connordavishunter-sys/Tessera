@@ -90,7 +90,7 @@ BOOT_PROGRAMS := console $(call optional,PROG_EDU,edu) $(call optional,PROG_XHCI
   $(call optional,PROG_ACPI,acpi) ramdisk fs $(call optional,PROG_NVME,nvme) names init \
   $(call optional,PROG_RNG,rng) $(call optional,PROG_VBLK,vblk) input display $(call optional,PROG_NET,net)
 # Programs only spawned (by glaze), not started by init.
-SPAWNED    := hello demo fonts shell term edit widgets fetch tpkg permask
+SPAWNED    := hello demo fonts shell term edit explorer widgets fetch tpkg permask
 # Programs that use std (kstd/README.md): built from kstd/ for their own
 # target, with the nightly toolchain, so only with KSTD=1.
 KSTD          ?= 0
@@ -110,10 +110,10 @@ INITRD     := build/initrd.img
 # /etc/init: with DESKTOP_AT_BOOT, the shell's entry (initrd/etc/init.desktop)
 # is added to the end.
 INIT_FILE  := build/etc-init
-INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) shell term edit tpkg permask \
+INITRD_BIN := glaze ping filter time $(call optional,PROG_WASM,wasm) $(call optional,INITRD_HELLO,hello) shell term edit explorer tpkg permask \
   $(if $(filter 1,$(KSTD)),$(KSTD_PROGRAMS))
 INITRD_FONTS := third_party/fonts/Inter-Regular.ttf=/fonts/inter.ttf third_party/fonts/JetBrainsMono-Regular.ttf=/fonts/mono.ttf
-RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),12) << 20 )))
+RAMDISK_BYTES = $(shell echo $$(( $(or $(KILN_RAMDISK_MIB),16) << 20 )))
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kiln
 # User mode: the kernel built as a Linux program, and the boot programs it
 # reads (those without devices to drive) with the initial ramdisk.

@@ -32,6 +32,7 @@ abi = { path = "abi" }
 kx = { path = "lib/kx" }
 storage = { path = "lib/storage" }
 calendar = { path = "lib/calendar" }
+browse = { path = "lib/browse" }
 heap = { path = "lib/heap" }
 hw = { path = "lib/hw" }
 gfx = { path = "lib/gfx" }

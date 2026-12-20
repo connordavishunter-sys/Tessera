@@ -1,4 +1,5 @@
-//! edit: a text editor. `edit [<cols> <rows> [<x> <y>]] [clay|ember] [path]`,
+//! edit: a text editor. `edit [<cols> <rows> [<x> <y>]] [clay|ember] [path]` (or
+//! `... -- <path>` for a path with spaces or one that looks like a number),
 //! given the display server (`arg1`) and the root directory (`arg2`), as the
 //! shell's apps are, and the documents folder if it was allowed
 //! (`documents`).
@@ -15,7 +16,7 @@
 //! | arrows, Home, End, PgUp, PgDn | move (Ctrl: by word, to the ends of the text) |
 //! | Backspace, Delete | delete (Ctrl: a word) |
 //! | Tab, Shift+Tab | indent, or move the selected lines in or out |
-//! | Ctrl+S, Ctrl+O, Ctrl+N | save, open, new |
+//! | Ctrl+S, Ctrl+Shift+S, Ctrl+O, Ctrl+N | save, save as, open, new (a file picker asks which file) |
 //! | Ctrl+Z, Ctrl+Y (Shift+Ctrl+Z) | undo, redo |
 //! | Ctrl+A, C, X, V | select all, copy, cut, paste (the clipboard is shared with the other programs) |
 //! | Ctrl+F, Ctrl+G (Shift) | find; the next (previous) match |
@@ -32,6 +33,7 @@ mod files;
 use abi::keymap::{Keys, MOD_CTRL, MOD_SHIFT};
 use edit_model::{Editor, Pos, View, col_at_vcol, vcol};
 use files::Files;
+use toolkit::picker::{Mode, Picker, Poll};
 use toolkit::gfx::widget::mix;
 use toolkit::gfx::grid::Metrics;
 use toolkit::gfx::{Font, Rect, Theme, iround};
@@ -74,8 +76,6 @@ const K_UP: u16 = 0x52;
 /// What the status line is asking, while it is.
 #[derive(Clone, PartialEq, Eq)]
 enum Ask {
-    Open,
-    SaveAs,
     Find,
     Goto,
     /// Unsaved work is about to go: y to let it.
@@ -112,6 +112,8 @@ struct Win {
     ed: Editor,
     view: View,
     files: Files,
+    /// The file picker, while it is open (all input goes to it).
+    picker: Option<Picker>,
     /// The file being edited (None: not saved anywhere yet).
     path: Option<String>,
     prompt: Option<Prompt>,
@@ -268,8 +270,6 @@ impl Win {
         match &self.prompt {
             Some(p) => {
                 let label = match &p.ask {
-                    Ask::Open => "Open file: ",
-                    Ask::SaveAs => "Save as: ",
                     Ask::Find => "Find: ",
                     Ask::Goto => "Go to line: ",
                     Ask::Discard(_) => "",
@@ -308,6 +308,11 @@ impl Win {
         self.dirty = false;
         self.title();
         self.draw();
+        if let Some(p) = self.picker.as_mut() {
+            let c = self.app.content();
+            let t = self.app.theme;
+            p.draw(&mut self.app.canvas, c, &t, &mut self.app.ui);
+        }
         match self.app.present() {
             Ok(()) => self.in_flight = true,
             Err(e) => println!("edit: {}", err_name(e)),
@@ -355,7 +360,7 @@ impl Win {
     fn save(&mut self) {
         match self.path.clone() {
             Some(p) => self.save_to(&p),
-            None => self.ask(Ask::SaveAs, ""),
+            None => self.pick(Mode::Save),
         }
     }
 
@@ -395,23 +400,38 @@ impl Win {
     fn go(&mut self, then: Then) {
         match then {
             Then::New => self.new_text(),
-            Then::Open => {
-                // Start from the folder of the file being edited.
-                let dir = match self.path.as_deref().and_then(|p| p.rsplit_once('/')) {
-                    Some((d, _)) => format!("{}/", d),
-                    None => String::new(),
-                };
-                self.ask(Ask::Open, &dir);
-            }
+            Then::Open => self.pick(Mode::Open),
             Then::Quit => self.quit = true,
+        }
+    }
+
+    /// Open the file picker over the places the editor has, starting in
+    /// the folder of the file being edited.
+    fn pick(&mut self, mode: Mode) {
+        self.stop_repeat();
+        let (title, name) = match mode {
+            Mode::Open => ("Open a file", String::new()),
+            Mode::Save => ("Save as", self.path.as_deref().map_or(String::new(), |p| String::from(toolkit::browse::split(p).1))),
+        };
+        let (place, dir) = self.path.as_deref().map_or((0, String::new()), |p| self.files.locate(p));
+        let mut src = self.files.source();
+        let places = self.files.place_names();
+        self.picker = Some(Picker::new(mode, title, &mut src, places, place, &dir, &name));
+        self.dirty = true;
+    }
+
+    /// The picker's answer: the place and path it chose.
+    fn picked(&mut self, mode: Mode, place: usize, path: &str) {
+        let path = self.files.path_of(place, path);
+        match mode {
+            Mode::Open => self.open(&path),
+            Mode::Save => self.save_to(&path),
         }
     }
 
     fn answer(&mut self, p: Prompt) {
         let text = p.input.trim();
         match p.ask {
-            Ask::Open if !text.is_empty() => self.open(text),
-            Ask::SaveAs if !text.is_empty() => self.save_to(text),
             Ask::Find => {
                 if !text.is_empty() {
                     self.query = String::from(text);
@@ -542,6 +562,7 @@ impl Win {
     /// Ctrl+`key`; false: it doesn't repeat.
     fn command(&mut self, key: u8, shift: bool) -> bool {
         match key {
+            b's' if shift => self.pick(Mode::Save),
             b's' => self.save(),
             b'o' => self.guard(Then::Open),
             b'n' => self.guard(Then::New),
@@ -682,6 +703,9 @@ impl Win {
     fn input(&mut self, e: input::Event) {
         let c = self.app.content();
         let (x, y) = (e.x + c.x0, e.y + c.y0);
+        if self.picker.is_some() {
+            return self.picker_input(input::Event { x, y, ..e });
+        }
         match e.kind {
             input::KEY => self.key(e.code, e.value != 0),
             display::POINTER => self.drag_to(x, y),
@@ -709,6 +733,32 @@ impl Win {
     }
 }
 
+impl Win {
+    /// An event for the picker (positions in the canvas).
+    fn picker_input(&mut self, e: input::Event) {
+        self.dirty = true;
+        if e.kind == display::FOCUS {
+            return;
+        }
+        if e.kind == input::KEY {
+            // The editor's own key state sees the releases too, or Ctrl and
+            // Shift pressed to open the picker would stay down.
+            self.keys.key(e.code, e.value != 0);
+        }
+        let mut src = self.files.source();
+        let Some(p) = self.picker.as_mut() else { return };
+        let mode = p.mode;
+        match p.event(&mut src, &e, now_ns()) {
+            Poll::Pending => {}
+            Poll::Cancelled => self.picker = None,
+            Poll::Chosen(place, path) => {
+                self.picker = None;
+                self.picked(mode, place, &path);
+            }
+        }
+    }
+}
+
 fn digits(mut n: usize) -> usize {
     let mut d = 1;
     while n >= 10 {
@@ -723,6 +773,11 @@ fn main() {
     let args = core::str::from_utf8(task_args(&mut buf)).unwrap_or("");
     let mut nums = ulib::alloc::vec::Vec::new();
     let (mut theme, mut path) = ("clay", None);
+    // "... -- some path": everything after the "--" is the path, spaces and all.
+    let (args, dashed) = match args.split_once(" -- ") {
+        Some((a, p)) => (a, Some(p.trim())),
+        None => (args, None),
+    };
     for w in args.split_whitespace() {
         if let Ok(n) = w.parse::<i32>() {
             nums.push(n);
@@ -732,6 +787,7 @@ fn main() {
             path = Some(w);
         }
     }
+    let path = dashed.or(path);
     let Some(t) = Theme::by_name(theme) else { return };
     let (cols, rows) = match nums[..] {
         [c, r, ..] if c > 0 && r > 0 => (c as usize, r as usize),
@@ -764,6 +820,7 @@ fn main() {
         ed: Editor::new(),
         view: View::default(),
         files,
+        picker: None,
         path: None,
         prompt: None,
         msg: String::new(),

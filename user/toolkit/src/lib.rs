@@ -17,6 +17,11 @@
 #![no_std]
 
 pub use gfx;
+pub use browse;
+
+pub mod fileview;
+pub mod fsource;
+pub mod picker;
 
 use gfx::frame::Control;
 use gfx::{Canvas, Font, Frame, Rect, Theme};

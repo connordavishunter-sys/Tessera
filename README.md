@@ -88,7 +88,7 @@ make run        # QEMU window (framebuffer, PS/2 and USB keyboards, USB tablet),
                 # `start -s +display +fs +time +acpi +diskfs shell` (the desktop:
                 # icons, the taskbar and the start menu, which starts the apps:
                 # Terminal is glaze in a window, Editor edits text files in your
-                # documents; installed packages add theirs)
+                # documents, Files browses them; installed packages add theirs)
 make serve-packages # the package server, for tpkg in make run's kiln (another terminal):
                 # then in glaze `tpkg list`, `tpkg install widgets` (or demo,
                 # fonts, fetch), `tpkg remove widgets`; packages go to /disk
@@ -547,6 +547,10 @@ text comes back exactly.
 editor (and saved), and in the terminal a triple click selects a line, drawn
 highlighted, Ctrl+Shift+C copies it, and Ctrl+Shift+V types the clipboard
 into the terminal's glaze, which runs it.
+`explorer` starts the file explorer from its icon: it makes a folder and
+names it in its row, renames a file, opens it in the editor (which it
+starts), and removes it after asking; the editor test also checks that the
+file picker asks before replacing a file.
 `console_input_right`
 checks that glaze can't type into the console itself.
 
@@ -861,6 +865,9 @@ lib/     libraries, each tested on the host (lib/*/tests/) and no_std for the ke
                   checkpoints, roll-forward, cleaning) and the GUID partition table (gpt.rs)
   calendar/       dates BC and AD for any i64 of seconds, and the CMOS clock's registers
   heap/           the allocator ulib makes global
+  browse/         the model of the file explorer and the file picker: places, a
+                  folder's sorted entries, the selection, making, renaming and
+                  removing, the rules for names, and a one-line text editor
   edit/           the text editor's model (no_std): lines, the cursor and selection,
                   tabs, auto-indent, word movement, undo and redo in groups, find,
                   and loading and saving UTF-8 with LF or CRLF
@@ -940,7 +947,7 @@ user/        user space, a crate per program
   services/      the boot programs that serve the rest
     net/         the network server: the virtio network card (on ulib-virtio) as smoltcp's
                  device, DHCP, DNS, TCP connections as handles
-    ramdisk/     memory as a block device (12 MiB by default), its storage shared with fs
+    ramdisk/     memory as a block device (16 MiB by default), its storage shared with fs
     fs/          the fs server: storage::fs over the fs protocol, its log on the ramdisk; also
                  the disk fs, its log on a disk's kiln partition (virtio's first, else NVMe's)
     names/       the name server
@@ -963,6 +970,8 @@ user/        user space, a crate per program
     hello/       the test program, for run and start
     shell/       the desktop: icons, the taskbar, the start menu
     term/        the terminal: a glaze of its own, its console a text grid in a window
+    explorer/    the file explorer: Documents, the disk and the system's files as a
+                 list; makes, renames and removes; opens a file in the editor
     edit/        the text editor: a window on lib/edit with line numbers, a status line
                  that also asks for names, Ctrl+S/O/N/Z/Y/F/G/L; saves to /disk/home
     tpkg/        the package manager: install, remove, list
@@ -1020,7 +1029,7 @@ build/esp/kiln/*.kx              the boot programs: console, edu, xhci, acpi, ra
                                  (edu, xhci, acpi, nvme, rng and vblk unless the configuration leaves them out)
 build/esp/kiln/initrd.img        the initial ramdisk: a kiln volume holding /etc/init, the fonts in
                                  /fonts and, in /bin, glaze, ping, filter, time, wasm, hello (wasm
-                                 and hello unless left out), shell, term, edit and tpkg
+                                 and hello unless left out), shell, term, edit, explorer and tpkg
 ```
 
 The initial ramdisk is built by `mkvol` (`tools/kx`), which writes the
@@ -1953,6 +1962,16 @@ Ctrl+Shift+C or Ctrl+Insert copies, Ctrl+Shift+V or Shift+Insert pastes, and
 Ctrl+C alone is still the interrupt. `display clip [text]` in glaze shows or
 sets it.
 
+A program that needs a file name from the person uses the file picker
+(`toolkit::picker`): a dialog it draws over its own window, listing the
+places the program was given (not more: it is the program's own code, so it
+asks nothing the program couldn't), with a name field. `Picker::event` takes
+the program's input events and answers `Poll::Chosen(place, path)` or
+`Cancelled`; Open takes a click or a typed name, Save asks before replacing a
+file and refuses a read-only place. The editor uses it for Ctrl+O, Ctrl+S on
+a new file, and Ctrl+Shift+S. The explorer and the picker draw the same list
+(`toolkit::fileview`) over the same model (`lib/browse`, with host tests).
+
 Behind the windows is the shell's desktop surface (role `DESKTOP`, below
 every window): an icon for each app `/etc/apps` lists (a name, a
 program and its arguments), a tile in the accent colour with the app's
@@ -2102,7 +2121,7 @@ how much memory it uses, the SCI's IRQ, and how many warnings uACPI gave
 (the first eight are printed).
 
 **Files.** The file system is two servers. The `ramdisk` holds
-12 MiB of memory, twelve memory objects of 1 MiB, starting out with the
+16 MiB of memory, sixteen memory objects of 1 MiB, starting out with the
 initial ramdisk's volume (see Spawning tasks), and serves it over the
 block protocol: glaze may read it a 128-byte piece at a time. The `fs`
 server serves the fs protocol. It asks the ramdisk for handles
@@ -2337,7 +2356,7 @@ leaves 0x15/0x16 against real CPUs' values, since no VM takes that path.
   the disk has a kiln data partition (the test disk does; the laptop's
   doesn't, and making one there is the next step on real hardware). Each
   volume: at most 4096 nodes and 4 GiB of device, files up to 4 GiB; the
-  ramdisk's 12 MiB fills at about 8 MB of files (4 MB of them the programs and fonts), as some segments are
+  ramdisk's 16 MiB fills at about 10 MB of files (6 MB of them the programs and fonts), as some segments are
   kept back for the cleaner and it can't pack a volume tight; names up
   to 48 printable ASCII characters; one time per node (no access or
   creation time); a rename stays within the directory handle it is sent

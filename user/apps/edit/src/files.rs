@@ -10,6 +10,7 @@ use ulib::alloc::format;
 use ulib::alloc::string::String;
 use ulib::alloc::vec::Vec;
 use ulib::proto::{self, fs};
+use toolkit::fsource::FsSource;
 use ulib::*;
 
 pub struct Files {
@@ -34,7 +35,64 @@ fn describe(e: proto::Error) -> String {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Docs,
+    Disk,
+    Root,
+}
+
 impl Files {
+    /// The places the picker shows, in order: the documents, the disk, and
+    /// the system (the root, read-only), for those there are handles for.
+    fn places(&self) -> Vec<Place> {
+        let mut v = Vec::new();
+        if self.docs != 0 {
+            v.push(Place::Docs);
+        }
+        if self.disk != 0 {
+            v.push(Place::Disk);
+        }
+        v.push(Place::Root);
+        v
+    }
+
+    pub fn place_names(&self) -> Vec<String> {
+        self.places().iter().map(|p| String::from(match p { Place::Docs => "Documents", Place::Disk => "Disk", Place::Root => "System" })).collect()
+    }
+
+    /// The places as file systems to browse.
+    pub fn source(&self) -> FsSource {
+        FsSource {
+            places: self.places().iter().map(|p| match p { Place::Docs => (self.docs, true), Place::Disk => (self.disk, true), Place::Root => (self.root, false) }).collect(),
+        }
+    }
+
+    /// The place and folder (in it) of the file at `path`, as the editor
+    /// spells paths: a bare path is in the documents, "/disk/..." on the
+    /// disk, any other "/..." in the system.
+    pub fn locate(&self, path: &str) -> (usize, String) {
+        let (kind, rest) = match path.strip_prefix('/') {
+            Some(r) => match r.strip_prefix("disk/") {
+                Some(d) if self.disk != 0 => (Place::Disk, d),
+                _ => (Place::Root, r),
+            },
+            None if self.docs != 0 => (Place::Docs, path),
+            None => (Place::Root, path),
+        };
+        let place = self.places().iter().position(|&p| p == kind).unwrap_or(0);
+        (place, String::from(toolkit::browse::split(rest).0))
+    }
+
+    /// The editor's spelling of `path` in picker place `place`.
+    pub fn path_of(&self, place: usize, path: &str) -> String {
+        match self.places().get(place) {
+            Some(Place::Docs) => String::from(path),
+            Some(Place::Disk) => format!("/disk/{}", path),
+            _ => format!("/{}", path),
+        }
+    }
+
     /// The folder `path` is below, the rest of it, and whether it can be
     /// written there.
     fn resolve<'a>(&self, path: &'a str) -> Result<(u64, &'a str, bool), String> {

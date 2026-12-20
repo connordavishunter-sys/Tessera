@@ -586,7 +586,7 @@ START_X = BAR_PAD + 20
 MENU_W, ITEM_H, MENU_PAD, MENU_SEP = 240, 36, 8, 9
 CELL_W, CELL_H, DESK_PAD = 96, 100, 16
 # initrd/etc/apps's, then the installed packages' (tests.tpkg), by name.
-APPS = ("Terminal", "Editor", "Demo", "Fonts", "Widgets")
+APPS = ("Terminal", "Editor", "Files", "Demo", "Fonts", "Widgets")
 FONTS = APPS.index("Fonts")
 
 
@@ -1016,6 +1016,16 @@ def test_editor(m, st):
     # Opened again (the text is saved, so nothing is asked first).
     expect_after(lambda: (sendkeys(st, "ctrl-o"), time.sleep(0.3), type_text(st, "note.txt\n")),
                  r"edit: opened note.txt \(2 lines\)\n")
+    # Save as, over the name it has: the picker asks before replacing it
+    # (the first Enter), and saves on the second.
+    type_text(st, "!")
+    sendkeys(st, "ctrl-shift-s")
+    time.sleep(0.4)
+    start_ = len(m.text())
+    sendkeys(st, "ret")
+    time.sleep(0.6)
+    check("edit: saved" not in m.text()[start_:], "the picker asks before replacing a file")
+    expect_after(lambda: sendkeys(st, "ret"), r"edit: saved note.txt \(\d+ bytes\)\n")
     # A change and Ctrl+Q: asked; n keeps the window, y closes it.
     type_text(st, "x")
     sendkeys(st, "ctrl-q")
@@ -1117,6 +1127,86 @@ def test_clipboard(m, st):
     wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
     check(m.run("display off") == "display: off\n", "display off")
     check_screen(m, st, "after the clipboard")
+
+
+EXPLORER_X, EXPLORER_Y = 180, 100  # initrd/etc/apps
+
+
+def test_explorer(m, st):
+    """The file explorer, `explorer`, started from its desktop icon (it is
+    in the image, so the shell gives it the documents folder and the disk,
+    and may start programs). It lists the documents; Ctrl+Shift+N makes a
+    folder named in its row; F2 renames a file; Enter on a file starts the
+    editor on it; Delete asks, and y removes it; the System place is
+    read-only. Ctrl+Q ends it."""
+    check(m.run("display on").startswith("display: on"), "display on")
+    w, h, _ = shot(st)
+    use_tablet(st)
+
+    def at(x, y, *events):
+        qmp(st.qmp, "input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": -(-x * 32767 // (w - 1))}},
+                                                {"type": "abs", "data": {"axis": "y", "value": -(-y * 32767 // (h - 1))}},
+                                                *events])
+        time.sleep(0.03)
+
+    def click(x, y, away=True):
+        at(x, y, btn("left", True))
+        at(x, y, btn("left", False))
+        if away:
+            at(w - 1, h - 1)
+
+    def expect_after(action, *patterns, timeout=5):
+        start = len(m.text())
+        action()
+        return [since(m, start, p, timeout) for p in patterns]
+
+    m.run("echo hello > /disk/home/aa.txt")
+    start = len(m.text())
+    out = m.run("start -s +display +fs +time +diskfs shell")
+    job = re.search(r"start: job (\d+): task \d+ 'shell'\n", out)
+    check(job, "start shell", out)
+    since(m, start, rf"shell: desktop, {len(APPS)} apps\n", 10)
+    icon = (DESK_PAD + CELL_W // 2, DESK_PAD + 30 + APPS.index("Files") * CELL_H)
+    expect_after(lambda: (click(*icon, away=False), click(*icon)), r"explorer: surface \d+, 720x460 at \d+,\d+ \(clay\)\n", timeout=10)
+    time.sleep(0.5)
+    # A folder, named where it is.
+    sendkeys(st, "ctrl-shift-n")
+    time.sleep(0.3)
+    for _ in range(len("New folder")):
+        sendkeys(st, "backspace", gap=0.02)
+    type_text(st, "photos")
+    sendkeys(st, "ret")
+    out = wait_until(m, "ls /disk/home", lambda o: "photos/" in o)
+    check("New folder" not in out, "the folder was named", out)
+    # Down to aa.txt (folders come first, then names), rename it.
+    sendkeys(st, "down f2")
+    time.sleep(0.3)
+    for _ in range(len("aa.txt")):
+        sendkeys(st, "backspace", gap=0.02)
+    type_text(st, "todo.txt")
+    sendkeys(st, "ret")
+    out = wait_until(m, "ls /disk/home", lambda o: "todo.txt" in o)
+    check("aa.txt" not in out, "the file was renamed", out)
+    # Enter opens it in the editor.
+    expect_after(lambda: sendkeys(st, "ret"), r"explorer: opened todo.txt in the editor\n", r"edit: opened todo.txt \(1 lines\)\n", timeout=10)
+    time.sleep(0.5)
+    expect_after(lambda: sendkeys(st, "ctrl-q"), r"edit: closed\n")
+    # Delete asks first: n keeps it, y removes it.
+    sendkeys(st, "delete")
+    time.sleep(0.2)
+    type_text(st, "n")
+    time.sleep(0.3)
+    check("todo.txt" in m.run("ls /disk/home"), "n keeps the file")
+    sendkeys(st, "delete")
+    time.sleep(0.2)
+    type_text(st, "y")
+    wait_until(m, "ls /disk/home", lambda o: "todo.txt" not in o)
+    expect_after(lambda: sendkeys(st, "ctrl-q"), r"explorer: closed\n", r"shell: Files ended\n")
+    check("was killed" in m.run(f"kill {job[1]}"), "kill the shell")
+    m.run("rm /disk/home/photos")
+    wait_info(m, "no surfaces", lambda i: i["surfaces"] == 0)
+    check(m.run("display off") == "display: off\n", "display off")
+    check_screen(m, st, "after the explorer")
 
 
 WIDGETS_X, WIDGETS_Y = 240, 140  # initrd/etc/apps
@@ -1266,7 +1356,7 @@ def test_permissions(m, st):
     add_netapp(st)
     out = tpkg(m, st, "install netapp")
     check("tpkg: netapp asks for: network\n" in out, "tpkg says what it asks for", out)
-    apps = ("Terminal", "Editor", "Demo", "Fonts", "Netapp", "Widgets")  # the packages by name
+    apps = ("Terminal", "Editor", "Files", "Demo", "Fonts", "Netapp", "Widgets")  # the packages by name
     at(w - 1, h - 1)
     start = len(m.text())
     out = m.run("start -s +display +fs +time +diskfs +net +rng shell")

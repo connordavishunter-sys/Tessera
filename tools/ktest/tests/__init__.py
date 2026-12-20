@@ -118,6 +118,7 @@ SUITE = [
     gui.test_terminal,
     gui.test_editor,
     gui.test_clipboard,
+    gui.test_explorer,
     gui.test_permissions,
     gui.test_glaze_permission_popup,
     gui.test_widgets,
